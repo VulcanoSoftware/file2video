@@ -33,7 +33,7 @@ jobs:
   benchmark:
     name: Benchmark (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -97,8 +97,10 @@ jobs:
             binary="target/release/file2video.exe"
           fi
           mkdir -p perf
-          read -ra presets <<< "$PRESETS"
-          read -ra blocks <<< "$BLOCK_SIZES"
+          IFS=',' read -ra presets <<< "$PRESETS"
+          IFS=',' read -ra blocks <<< "$BLOCK_SIZES"
+          presets=("${presets[@]// /}")
+          blocks=("${blocks[@]// /}")
           for preset in "${presets[@]}"; do
             for block in "${blocks[@]}"; do
               scenario="${preset}-block${block}"
