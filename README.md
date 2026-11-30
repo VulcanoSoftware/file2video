@@ -363,5 +363,6 @@ CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 ## Releases
 
 - Every push to `main` that passes all platform builds publishes a release tagged `build-<commit>` with all five archives and their SHA-256 files. A rerun never creates a duplicate.
+- The [performance workflow](.github/workflows/performance.yml) measures encode/decode speed and MP4 size for several x264 presets and block sizes on Linux x64/ARM64, Windows x64 and macOS ARM64, and publishes the combined results as a workflow artifact. Run it from the Actions tab (with a custom payload size or preset list) or wait for the weekly scheduled run.
 - Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` publishes a numbered release.
 - Pull request builds are only available as temporary [Actions artifacts](https://github.com/VulcanoSoftware/file2video/actions/workflows/ci.yml).
