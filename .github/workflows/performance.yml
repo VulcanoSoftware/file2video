@@ -30,18 +30,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  setup:
+    name: Prepare scenario matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      payload: ${{ steps.inputs.outputs.payload }}
+      scenarios: ${{ steps.inputs.outputs.scenarios }}
+    steps:
+      - name: Split and validate inputs
+        id: inputs
+        env:
+          PAYLOAD_MIB: ${{ inputs.payload-size || '16' }}
+          PRESETS: ${{ inputs.presets || 'ultrafast,faster,veryslow' }}
+          BLOCK_SIZES: ${{ inputs.block-sizes || '8,12' }}
+        run: |
+          IFS=',' read -ra presets <<< "$PRESETS"
+          IFS=',' read -ra blocks <<< "$BLOCK_SIZES"
+          presets=("${presets[@]// /}")
+          blocks=("${blocks[@]// /}")
+          [[ "$PAYLOAD_MIB" =~ ^[0-9]+$ ]] || {
+            echo "::error::payload-size must be a number of MiB, found '$PAYLOAD_MIB'"
+            exit 1
+          }
+          for preset in "${presets[@]}"; do
+            case "$preset" in
+              ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow) ;;
+              *) echo "::error::invalid preset '$preset' (one of ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow)"; exit 1 ;;
+            esac
+          done
+          for block in "${blocks[@]}"; do
+            case "$block" in
+              8|10|12|16|20) ;;
+              *) echo "::error::invalid block size '$block' (one of 8, 10, 12, 16, 20)"; exit 1 ;;
+            esac
+            (( 1920 % block == 0 && 1080 % block == 0 )) || {
+              echo "::error::block size $block does not divide the default 1920x1080 grid; pass --width/--height in a code change or choose 8, 10, 12 or 20"
+              exit 1
+            }
+          done
+          json="[]"
+          for preset in "${presets[@]}"; do
+            for block in "${blocks[@]}"; do
+              json=$(jq -c --arg preset "$preset" --arg block "$block" \
+                '. + [{preset: $preset, block: $block}]' <<< "$json")
+            done
+          done
+          {
+            echo "payload=$PAYLOAD_MIB"
+            echo "scenarios<<__SCENARIOS__"
+            echo "$json"
+            echo "__SCENARIOS__"
+          } >> "$GITHUB_OUTPUT"
+
   benchmark:
-    name: Benchmark (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    name: Benchmark (${{ matrix.platform }} — ${{ matrix.scenario.preset }}-block${{ matrix.scenario.block }})
+    needs: setup
+    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-aarch64":"ubuntu-24.04-arm","windows-x86_64":"windows-2022","macos-aarch64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: ubuntu-24.04, platform: linux-x86_64}
-          - {runner: ubuntu-24.04-arm, platform: linux-aarch64}
-          - {runner: windows-2022, platform: windows-x86_64}
-          - {runner: macos-15, platform: macos-aarch64}
+        platform: [linux-x86_64, linux-aarch64, windows-x86_64, macos-aarch64]
+        scenario: ${{ fromJSON(needs.setup.outputs.scenarios) }}
     defaults:
       run:
         shell: bash
@@ -86,40 +137,35 @@ jobs:
       - name: Build release CLI
         run: cargo "+$RUST_VERSION" build --release --locked
 
-      - name: Run benchmark scenarios
+      - name: Run benchmark
         env:
-          PAYLOAD_MIB: ${{ inputs.payload-size || '16' }}
-          PRESETS: ${{ inputs.presets || 'ultrafast,faster,veryslow' }}
-          BLOCK_SIZES: ${{ inputs.block-sizes || '8,16' }}
+          PAYLOAD_MIB: ${{ needs.setup.outputs.payload }}
+          PRESET: ${{ matrix.scenario.preset }}
+          BLOCK_SIZE: ${{ matrix.scenario.block }}
         run: |
           binary="target/release/file2video"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="target/release/file2video.exe"
           fi
+          scenario="${PRESET}-block${BLOCK_SIZE}"
           mkdir -p perf
-          IFS=',' read -ra presets <<< "$PRESETS"
-          IFS=',' read -ra blocks <<< "$BLOCK_SIZES"
-          presets=("${presets[@]// /}")
-          blocks=("${blocks[@]// /}")
-          for preset in "${presets[@]}"; do
-            for block in "${blocks[@]}"; do
-              scenario="${preset}-block${block}"
-              echo "Running scenario $scenario (payload ${PAYLOAD_MIB} MiB, CPU backend)..."
-              "$binary" benchmark --size "$PAYLOAD_MIB" --preset "$preset" \
-                --block-size "$block" --gpu off --no-download \
-                --calibration "perf/${scenario}.conf" 2>&1 | tee "perf/${scenario}.log"
-              test "${PIPESTATUS[0]}" -eq 0
-            done
-          done
+          "$binary" benchmark --size "$PAYLOAD_MIB" --preset "$PRESET" \
+            --block-size "$BLOCK_SIZE" --gpu off --no-download \
+            --calibration "perf/${scenario}.conf" 2>&1 | tee "perf/${scenario}.log"
+          test "${PIPESTATUS[0]}" -eq 0
 
       - name: Round-trip check
+        env:
+          PRESET: ${{ matrix.scenario.preset }}
+          BLOCK_SIZE: ${{ matrix.scenario.block }}
         run: |
           binary="target/release/file2video"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="target/release/file2video.exe"
           fi
           head -c 4194304 /dev/urandom > perf/payload.bin
-          "$binary" encode perf/payload.bin perf/roundtrip.mp4 --no-password --no-download
+          "$binary" encode perf/payload.bin perf/roundtrip.mp4 --no-password --no-download \
+            --preset "$PRESET" --block-size "$BLOCK_SIZE"
           "$binary" decode perf/roundtrip.mp4 perf/restored.bin --no-download
           payload_hash=$(sha256sum perf/payload.bin | cut -d ' ' -f1)
           restored_hash=$(sha256sum perf/restored.bin | cut -d ' ' -f1)
@@ -137,7 +183,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: performance-${{ matrix.platform }}
+          name: performance-${{ matrix.platform }}-${{ matrix.scenario.preset }}-block${{ matrix.scenario.block }}
           path: perf/
           if-no-files-found: error
           retention-days: 30
@@ -161,9 +207,9 @@ jobs:
 
       - name: Merge results from all platforms
         run: |
-          find results -type d | sort
-          python scripts/benchmark_report.py results \
-            --csv performance-results.csv --markdown performance-summary.md
+          find results -name results.csv | sort | awk 'FNR == 1 && NR > 1 { next } 1' \
+            > performance-results.csv
+          find results -name summary.md | sort | xargs cat > performance-summary.md
           cat performance-summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
