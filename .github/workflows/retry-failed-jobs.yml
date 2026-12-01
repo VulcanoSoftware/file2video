@@ -1,15 +1,15 @@
-name: Retry failed benchmark jobs
+name: Retry failed workflow jobs
 
 on:
   workflow_run:
-    workflows: ['Performance benchmarks']
+    workflows: ['CI and release binaries', 'Performance benchmarks']
     types: [completed]
 
 permissions:
   actions: write
 
 concurrency:
-  group: retry-performance-${{ github.event.workflow_run.id }}
+  group: retry-failed-jobs-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
