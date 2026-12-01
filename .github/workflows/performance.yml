@@ -194,11 +194,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          persist-credentials: false
+          persist-credentials: true
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -211,6 +211,18 @@ jobs:
             > performance-results.csv
           find results -name summary.md | sort | xargs cat > performance-summary.md
           cat performance-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit results to the repository
+        if: github.ref_type == 'branch'
+        run: |
+          timestamp=$(date -u +%Y-%m-%dT%H-%M-%SZ)
+          cp performance-results.csv "benchmark-workflow-results-${timestamp}.csv"
+          cp performance-summary.md "benchmark-workflow-results-${timestamp}.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "benchmark-workflow-results-${timestamp}.csv" "benchmark-workflow-results-${timestamp}.md"
+          git commit -m "Record benchmark results (${timestamp}) [skip ci]"
+          git push origin "HEAD:${{ github.ref_name }}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
