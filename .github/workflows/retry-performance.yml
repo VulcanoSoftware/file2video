@@ -1,0 +1,62 @@
+name: Retry failed benchmark jobs
+
+on:
+  workflow_run:
+    workflows: ['Performance benchmarks']
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-performance-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Re-run jobs that never acquired a runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: github.event.workflow_run.conclusion == 'failure'
+    steps:
+      - name: Detect runner acquisition failures
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          if (( RUN_ATTEMPT >= 3 )); then
+            echo "Run is already on attempt $RUN_ATTEMPT of 3; not retrying again"
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          retry=false
+          while read -r job_id; do
+            [[ -z "$job_id" ]] && continue
+            if gh api "repos/{owner}/{repo}/check-runs/$job_id/annotations" \
+                 --jq '.[].message' | grep -qi 'was not acquired by'; then
+              retry=true
+              break
+            fi
+          done < <(gh run view "$RUN_ID" --json jobs \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .databaseId')
+          if [[ "$retry" == "true" ]]; then
+            echo "Found jobs that failed to acquire a hosted runner"
+          else
+            echo "No runner acquisition failures found; real failures are not retried"
+          fi
+          echo "retry=$retry" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for runner capacity
+        if: steps.detect.outputs.retry == 'true'
+        run: sleep 300
+
+      - name: Re-run failed jobs
+        if: steps.detect.outputs.retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --failed
