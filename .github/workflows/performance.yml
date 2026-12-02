@@ -137,6 +137,57 @@ jobs:
       - name: Build release CLI
         run: cargo "+$RUST_VERSION" build --release --locked
 
+      - name: Collect runner environment
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          binary="target/release/file2video"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            binary="target/release/file2video.exe"
+          fi
+          case "$(uname -s)" in
+            Linux)
+              os=$(. /etc/os-release && echo "$PRETTY_NAME")
+              cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+              cores=$(nproc)
+              mem=$(awk '/MemTotal/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo)
+              disk=$(df -h . | awk 'NR==2 {print $2" total, "$4" free"}')
+              ;;
+            Darwin)
+              os="macOS $(sw_vers -productVersion) ($(uname -m))"
+              cpu=$(sysctl -n machdep.cpu.brand_string)
+              cores=$(sysctl -n hw.ncpu)
+              mem="$(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
+              disk=$(df -h . | awk 'NR==2 {print $2" total, "$4" free"}')
+              ;;
+            *)
+              os=$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).Caption" | tr -d '\r')
+              cpu=$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r')
+              cores=${NUMBER_OF_PROCESSORS:-unknown}
+              mem=$(powershell.exe -NoProfile -Command "[string][math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1) + ' GiB'" | tr -d '\r')
+              disk=$(powershell.exe -NoProfile -Command "\$d=Get-PSDrive C; [string][math]::Round((\$d.Used+\$d.Free)/1GB,0) + ' GB total, ' + [string][math]::Round(\$d.Free/1GB,0) + ' GB free'" | tr -d '\r')
+              ;;
+          esac
+          ffmpeg_ver=$(ffmpeg -version 2>/dev/null | head -1 | cut -c1-100)
+          tool_ver=$("$binary" --version 2>/dev/null | head -1)
+          mkdir -p perf
+          {
+            echo "### Hardware — $PLATFORM"
+            echo
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            for entry in "Operating system=${os:-unknown}" "Kernel=$(uname -r)" \
+              "CPU=${cpu:-unknown}" "CPU cores=${cores:-unknown}" "Memory=${mem:-unknown}" \
+              "Disk (workspace)=${disk:-unknown}" "FFmpeg=${ffmpeg_ver:-unknown}" \
+              "file2video=${tool_ver:-unknown}"; do
+              key=${entry%%=*}
+              value=${entry#*=}
+              value=${value//|/'\|'}
+              value=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$value")
+              printf '| %s | %s |\n' "$key" "$value"
+            done
+          } > perf/hardware.md
+
       - name: Run benchmark
         env:
           PAYLOAD_MIB: ${{ needs.setup.outputs.payload }}
@@ -178,7 +229,9 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           python scripts/benchmark_report.py perf \
-            --csv perf/results.csv --markdown perf/summary.md --platform "$PLATFORM"
+            --markdown perf/summary.md --platform "$PLATFORM" \
+            --resolution 1920x1080 --meta "GPU acceleration=off" \
+            --hardware perf/hardware.md
           cat perf/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -206,29 +259,36 @@ jobs:
           path: results
 
       - name: Merge results from all platforms
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          find results -name results.csv | sort | awk 'FNR == 1 && NR > 1 { next } 1' \
-            > performance-results.csv
-          find results -name summary.md | sort | xargs cat > performance-summary.md
-          cat performance-summary.md >> "$GITHUB_STEP_SUMMARY"
+          hardware_args=""
+          for file in $(find results -name hardware.md | sort); do
+            hardware_args="$hardware_args --hardware $file"
+          done
+          python scripts/benchmark_report.py results \
+            --markdown benchmark-results.md \
+            --resolution 1920x1080 --meta "GPU acceleration=off" \
+            --meta "Source commit=${GITHUB_SHA}" \
+            --meta "Workflow run=${RUN_URL}" \
+            --meta "Trigger=${GITHUB_EVENT_NAME}" \
+            $hardware_args
+          cat benchmark-results.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit results to the repository
         if: github.ref_type == 'branch'
         run: |
           timestamp=$(date -u +%Y-%m-%dT%H-%M-%SZ)
-          cp performance-results.csv "benchmark-workflow-results-${timestamp}.csv"
-          cp performance-summary.md "benchmark-workflow-results-${timestamp}.md"
+          cp benchmark-results.md "benchmark-workflow-results-${timestamp}.md"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "benchmark-workflow-results-${timestamp}.csv" "benchmark-workflow-results-${timestamp}.md"
+          git add "benchmark-workflow-results-${timestamp}.md"
           git commit -m "Record benchmark results (${timestamp}) [skip ci]"
           git push origin "HEAD:${{ github.ref_name }}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: performance-results-all-platforms
-          path: |
-            performance-results.csv
-            performance-summary.md
+          path: benchmark-results.md
           if-no-files-found: error
           retention-days: 90
