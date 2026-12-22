@@ -1,11 +1,25 @@
+// These replace the standard macros in the whole crate, so that every message
+// also reaches the log (see `log.rs`). They must come before the modules.
+macro_rules! eprintln {
+    ($($text:tt)*) => { $crate::log::stderr(format_args!($($text)*)) };
+}
+macro_rules! println {
+    ($($text:tt)*) => { $crate::log::stdout(format_args!($($text)*)) };
+}
+
+mod ask;
 mod calibrate;
 mod config;
 mod crypto;
 mod diag;
 mod download;
+mod driver;
 mod ecc;
 mod format;
 mod gui;
+#[cfg(target_os = "linux")]
+mod linux;
+mod log;
 mod stealth;
 mod video;
 mod worker;
@@ -69,6 +83,17 @@ struct Cli {
     /// Do not download a full FFmpeg build automatically (default: download when missing).
     #[arg(long, global = true)]
     no_download: bool,
+    /// Also write everything to a text file (default: file2video-log.txt in
+    /// the working directory; choose another file with --log=PATH).
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = log::FILE_NAME
+    )]
+    log: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -142,6 +167,8 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
+    /// Check whether every GPU can encode, and offer to install the driver it needs.
+    Drivers,
     /// Benchmark encode/decode configurations on this machine (backend x mode).
     Benchmark {
         /// Use this input file instead of generated random payload.
@@ -529,9 +556,16 @@ fn encode(
     )?;
     drop(password);
     let ecc_header = layout.ecc_header(parity);
-    let mut written = None;
     let mut attempt = settings;
-    for round in 0..2 {
+    // What to try after a failure, the last one first.
+    let mut fallbacks = Vec::new();
+    if original_gpu == video::Gpu::Auto {
+        fallbacks.push((video::Gpu::Off, fallback.clone()));
+    }
+    if replaced {
+        fallbacks.push((original_gpu, fallback));
+    }
+    let written = loop {
         staged.rewind()?;
         let bytes = header.bytes();
         let attempt_frames = layout.frames(attempt.grid, attempt.cell_bits, attempt.chroma);
@@ -547,26 +581,25 @@ fn encode(
             layout.encrypted,
             &mut stream,
         ) {
-            Ok(tmp) => {
-                written = Some(tmp);
-                break;
-            }
+            Ok(tmp) => break tmp,
             Err(error) => {
-                if round == 0 && replaced && !worker::cancelled() {
+                if !worker::cancelled()
+                    && let Some((gpu, settings)) = fallbacks.pop()
+                {
                     eprintln!(
-                        "Warning: the optimised video mode failed ({error:#}); retrying with {} and {}.",
-                        original_gpu.short_name(),
-                        mode_name(fallback.intra, fallback.chroma),
+                        "Warning: encoding failed ({error:#}); retrying with {} and {}.",
+                        gpu.short_name(),
+                        mode_name(settings.intra, settings.chroma),
                     );
-                    attempt = fallback.clone();
-                    tools.gpu = original_gpu;
+                    attempt = settings;
+                    tools.gpu = gpu;
                 } else {
                     return Err(error);
                 }
             }
         }
-    }
-    publish(written.expect("a video write attempt succeeded"), output)?;
+    };
+    publish(written, output)?;
     Ok(frames)
 }
 
@@ -822,20 +855,34 @@ fn encode_stealth(
             &mut stream,
         )
     };
-    let tmp = match &measured {
-        None => write(&configured)?,
-        Some(best) => match write(best) {
-            Err(error) if !worker::cancelled() => {
-                eprintln!(
-                    "Warning: the optimised encoder failed ({error:#}); retrying with {} {}.",
-                    configured.gpu.short_name(),
-                    configured.preset
-                );
-                write(&configured)?
+    let mut attempts: Vec<StealthEncoder> = measured.into_iter().collect();
+    attempts.push(configured.clone());
+    if configured.gpu == video::Gpu::Auto {
+        attempts.push(StealthEncoder {
+            gpu: video::Gpu::Off,
+            ..configured
+        });
+    }
+    let last = attempts.len() - 1;
+    let mut tmp = None;
+    for (index, encoder) in attempts.iter().enumerate() {
+        match write(encoder) {
+            Ok(file) => {
+                tmp = Some(file);
+                break;
             }
-            result => result?,
-        },
-    };
+            Err(error) if index < last && !worker::cancelled() => {
+                let next = &attempts[index + 1];
+                eprintln!(
+                    "Warning: encoding failed ({error:#}); retrying with {} {}.",
+                    next.gpu.short_name(),
+                    next.preset
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let tmp = tmp.expect("a stealth write attempt succeeded");
     publish(tmp, output)?;
     Ok(frames)
 }
@@ -1858,38 +1905,55 @@ fn uses_video(cli: &Cli) -> bool {
     !matches!(cli.command, Operation::Estimate { .. })
 }
 
-fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> PathBuf {
+fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
     if let Some(path) = &cli.ffmpeg {
-        return path.clone();
+        return Ok(path.clone());
     }
     if cli.no_download {
-        return PathBuf::from(video::default_ffmpeg());
+        return Ok(PathBuf::from(video::default_ffmpeg()));
     }
     let default = PathBuf::from(video::default_ffmpeg());
-    let full_build = download::ffmpeg_works(&default)
-        && (gpu == video::Gpu::Off || download::has_hardware_encoders(&default));
-    if full_build {
-        return default;
+    if download::is_complete(&default, gpu != video::Gpu::Off) {
+        return Ok(default);
     }
     if !uses_video(cli) {
         // Estimation must never download; an existing cached build still
         // matches the fingerprint of a real encode run.
-        return download::cached().unwrap_or(default);
+        return Ok(download::cached().unwrap_or(default));
     }
-    match download::install() {
+    Ok(match download::install() {
         Ok(path) => path,
         // Not a failed download; the job itself stops at its first check.
         Err(_) if worker::cancelled() => default,
         Err(error) => {
+            // The download needs a common Linux; use the system's packages
+            // elsewhere, for example on Alpine.
+            #[cfg(target_os = "linux")]
+            if !download::is_complete(&default, false)
+                && linux::offer(
+                    &linux::Need::Ffmpeg,
+                    "file2video needs FFmpeg, and downloading it did not work.",
+                ) == linux::Offer::Installed
+                && download::is_complete(&default, false)
+            {
+                return Ok(default);
+            }
+            ensure!(
+                download::ffmpeg_works(&default),
+                "FFmpeg is missing: {error:#}. Install FFmpeg yourself, or pass its location with --ffmpeg and --ffprobe."
+            );
             eprintln!("Warning: {error:#}. Continuing with {}.", default.display());
             default
         }
-    }
+    })
 }
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
     worker::attach()?;
+    if let Some(path) = &cli.log {
+        log::open(path)?;
+    }
     let config = Config::load(cli.config.as_deref())?;
     let threads = cli.threads.or(config.threads).unwrap_or(0);
     let calibration = cli
@@ -1903,7 +1967,7 @@ fn run() -> Result<()> {
     };
     let with_video = uses_video(&cli);
     let tools = video::Tools {
-        ffmpeg: pick_ffmpeg(&cli, cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto)),
+        ffmpeg: pick_ffmpeg(&cli, cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto))?,
         ffprobe: cli.ffprobe,
         threads,
         gpu: cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto),
@@ -1915,6 +1979,18 @@ fn run() -> Result<()> {
     }
     if with_video {
         diag::print(&tools.ffmpeg);
+    }
+    if matches!(cli.command, Operation::Drivers) {
+        driver::improve(&tools, true);
+        return Ok(());
+    }
+    // Check before the work starts, so that this video already benefits.
+    if matches!(cli.command, Operation::Encode { .. })
+        && tools.gpu != video::Gpu::Off
+        && !cli.no_download
+    {
+        driver::improve(&tools, false);
+        worker::check()?;
     }
     let start = Instant::now();
     match cli.command {
@@ -1994,6 +2070,7 @@ fn run() -> Result<()> {
                 start.elapsed().as_secs_f64()
             );
         }
+        Operation::Drivers => unreachable!("handled above"),
         Operation::Estimate { input, settings } => estimate(&tools, &input, settings, &ctx)?,
         Operation::Benchmark {
             input,
@@ -2017,14 +2094,85 @@ fn window_file(arguments: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn open_window(file: Option<PathBuf>) -> std::result::Result<(), String> {
+    gui::run(file).map_err(|error| error.to_string())
+}
+
+/// Opens the window, and works around what usually goes wrong on Linux:
+/// missing libraries, a broken OpenGL driver and a broken Wayland session.
+/// A process can only try once, so every new attempt is a new process.
+#[cfg(target_os = "linux")]
+fn open_window(file: Option<PathBuf>) -> std::result::Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+    const ATTEMPT: &str = "FILE2VIDEO_WINDOW_ATTEMPT";
+
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if cfg!(target_feature = "crt-static") {
+        return Err("this build works on every Linux, but has no window".into());
+    }
+    if !set("DISPLAY") && !set("WAYLAND_DISPLAY") {
+        return Err(
+            "there is no graphical desktop (DISPLAY and WAYLAND_DISPLAY are not set)".into(),
+        );
+    }
+    ask::ON_DESKTOP.store(true, Ordering::Relaxed);
+    let again = |attempt: &str, change: &dyn Fn(&mut std::process::Command)| {
+        let mut command = std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|_| "file2video".into()),
+        );
+        command.args(&file).env(ATTEMPT, attempt);
+        change(&mut command);
+        format!("could not start again: {}", command.exec())
+    };
+    let attempt = std::env::var(ATTEMPT).unwrap_or_default();
+    let missing = linux::missing_window_libraries();
+    if !missing.is_empty() && attempt.is_empty() {
+        let reason = format!(
+            "The window needs libraries that are missing: {}.",
+            missing.join(", ")
+        );
+        if linux::offer(&linux::Need::Window, &reason) == linux::Offer::Installed {
+            return Err(again("installed", &|_| {}));
+        }
+    }
+    // The window library panics when a system library is missing.
+    let start = file.clone();
+    let failure = match std::panic::catch_unwind(move || gui::run(start)) {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) if !missing.is_empty() => format!("missing libraries: {}", missing.join(", ")),
+        Err(_) => "the window system does not work".to_owned(),
+    };
+    // Not a problem with opening the window.
+    if gui::was_shown() {
+        return Err(failure);
+    }
+    match attempt.as_str() {
+        "" | "installed" => Err(again("software", &|command| {
+            command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+        })),
+        "software" if set("WAYLAND_DISPLAY") && set("DISPLAY") => Err(again("x11", &|command| {
+            command.env_remove("WAYLAND_DISPLAY");
+            command.env_remove("WAYLAND_SOCKET");
+        })),
+        _ => Err(failure),
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(file) = window_file(&arguments) {
-        let Err(error) = gui::run(file) else {
+        let Err(error) = open_window(file) else {
             return std::process::ExitCode::SUCCESS;
         };
         #[cfg(windows)]
         gui::report_failure(&error);
+        #[cfg(target_os = "linux")]
+        ask::show_error(&format!(
+            "The window could not be opened: {error}\n\nfile2video still works from a terminal; run \"file2video --help\" there."
+        ));
         // Without a screen, for example over SSH, show how to use the tool.
         eprintln!("The window could not be opened: {error}\n");
         let _ = <Cli as clap::CommandFactory>::command().print_help();

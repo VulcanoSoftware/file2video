@@ -170,6 +170,7 @@ pub fn fingerprint(ffmpeg: &Path) -> String {
     } else {
         format!("gpus: {}", gpus.join("; "))
     });
+    parts.extend(crate::driver::state());
     if let Some(summary) = ffmpeg_summary(ffmpeg) {
         parts.push(summary);
     } else {
@@ -180,13 +181,27 @@ pub fn fingerprint(ffmpeg: &Path) -> String {
 
 fn probe_gpu() -> Option<Vec<String>> {
     if cfg!(target_os = "linux") {
-        command_output(Command::new("lspci").args(["-nn", "-d", "::03xx"])).map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
+        // `-d ::03xx` would be shorter, but older versions do not know it.
+        let listed: Vec<String> = command_output(Command::new("lspci").arg("-nn"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                ["[0300]", "[0302]", "[0380]"]
+                    .iter()
+                    .any(|c| line.contains(c))
+            })
+            .map(|line| line.trim().to_owned())
+            .collect();
+        if !listed.is_empty() {
+            return Some(listed);
+        }
+        // Small installations have no lspci.
+        Some(
+            crate::driver::cards()
+                .into_iter()
+                .map(|card| card.name)
+                .collect(),
+        )
     } else if cfg!(target_os = "macos") {
         command_output(Command::new("system_profiler").args([
             "SPDisplaysDataType",

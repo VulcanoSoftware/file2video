@@ -1229,6 +1229,7 @@ dependencies = [
  "eframe",
  "getrandom 0.3.4",
  "ghash",
+ "libloading",
  "pbkdf2",
  "pollster",
  "rayon",

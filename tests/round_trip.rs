@@ -1129,6 +1129,47 @@ fn a_closed_window_cancels_the_job_and_leaves_no_files() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn the_log_has_everything_except_the_password() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("in.bin"), b"some data").unwrap();
+    let password = "correct horse";
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "in.bin",
+            "out.mp4",
+            "--password",
+            password,
+            "--log",
+        ],
+    ));
+    let log = fs::read_to_string(dir.join("file2video-log.txt")).unwrap();
+    for part in ["=== file2video", "Running: ", "libx264", "--password ***"] {
+        assert!(log.contains(part), "{part} is missing in:\n{log}");
+    }
+
+    // A second run is added to the file, also when it fails.
+    let equals = format!("--password=wrong {password}");
+    let output = cli(
+        dir,
+        &[
+            "decode",
+            "out.mp4",
+            "back.bin",
+            &equals,
+            "--log=file2video-log.txt",
+        ],
+    );
+    assert!(!output.status.success());
+    let log = fs::read_to_string(dir.join("file2video-log.txt")).unwrap();
+    assert_eq!(log.matches("=== file2video").count(), 2);
+    assert!(log.contains("Error: ") && log.contains("authentication failed"));
+    assert!(!log.contains(password));
+}
+
+#[test]
 fn without_a_screen_the_help_is_shown() {
     let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
         .env_remove("DISPLAY")

@@ -68,6 +68,33 @@ pub fn has_hardware_encoders(path: &Path) -> bool {
     })
 }
 
+/// Whether this FFmpeg can do everything. Some distributions leave out
+/// libx264 or ship FFmpeg without ffprobe.
+pub fn is_complete(ffmpeg: &Path, needs_gpu: bool) -> bool {
+    let has_x264 = query(ffmpeg, "-encoders")
+        .is_ok_and(|list| list.split_whitespace().any(|word| word == "libx264"));
+    let ffprobe = ffmpeg.with_file_name(executable("ffprobe"));
+    has_x264 && ffmpeg_works(&ffprobe) && (!needs_gpu || knows_the_gpus(ffmpeg))
+}
+
+/// Has an encoder for every GPU in this computer.
+fn knows_the_gpus(ffmpeg: &Path) -> bool {
+    // Asking Windows for the GPUs is slow and changes nothing: only the
+    // builds of Linux distributions have some of the encoders.
+    #[cfg(target_os = "linux")]
+    {
+        let needed = crate::driver::encoders();
+        if !needed.is_empty() {
+            return query(ffmpeg, "-encoders").is_ok_and(|list| {
+                needed
+                    .iter()
+                    .all(|name| list.split_whitespace().any(|word| word == *name))
+            });
+        }
+    }
+    has_hardware_encoders(ffmpeg)
+}
+
 // Download a full FFmpeg build (ffmpeg + ffprobe, with every hardware H.264
 // encoder compiled in) into a per-user cache directory. Reuses a previous
 // download when present.
@@ -81,6 +108,21 @@ pub fn install() -> Result<PathBuf> {
         "FFmpeg was not found or lacks GPU encoders; downloading a full build to {}.",
         cache.display()
     );
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::{Need, has_program, offer, runs_downloads};
+        ensure!(
+            runs_downloads(),
+            "the FFmpeg download does not run on this system"
+        );
+        let can_fetch = has_program("curl") || has_program("wget");
+        if !(can_fetch && has_program("tar") && has_program("xz")) {
+            offer(
+                &Need::Download,
+                "Downloading FFmpeg needs curl, tar and xz.",
+            );
+        }
+    }
     fs::create_dir_all(&cache).with_context(|| {
         format!(
             "could not create the FFmpeg cache directory {}",
@@ -111,19 +153,31 @@ pub fn install() -> Result<PathBuf> {
 }
 
 fn fetch(url: &str, destination: &Path) -> Result<()> {
-    let mut command = Command::new("curl");
-    if crate::worker::active() {
-        command.arg("-sS");
+    let quiet = crate::worker::active();
+    let mut curl = Command::new("curl");
+    if quiet {
+        curl.arg("-sS");
     }
-    let mut child = command
-        .args(["-fL", "--connect-timeout", "15", "--retry", "3", "-o"])
+    curl.args(["-fL", "--connect-timeout", "15", "--retry", "3", "-o"])
         .arg(destination)
         .arg(url)
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    crate::log::command(&curl);
+    // Many small Linux systems have only wget.
+    let mut child = curl
         .spawn()
-        .context(
-            "downloading FFmpeg needs curl; install curl or install FFmpeg manually (see README)",
-        )?;
+        .or_else(|_| {
+            let mut wget = Command::new("wget");
+            if quiet {
+                wget.arg("-q");
+            }
+            wget.arg("-O")
+                .arg(destination)
+                .arg(url)
+                .stdin(Stdio::null())
+                .spawn()
+        })
+        .context("downloading FFmpeg needs curl or wget")?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;

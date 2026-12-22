@@ -75,8 +75,6 @@ pub enum Gpu {
 }
 
 impl Gpu {
-    const VAAPI_DEVICE: &'static str = "/dev/dri/renderD128";
-
     pub fn encoder_name(self) -> &'static str {
         match self {
             Self::Amf => "h264_amf",
@@ -194,7 +192,7 @@ impl Gpu {
         if self == Self::Vaapi {
             vec![
                 "-init_hw_device".to_owned(),
-                format!("vaapi=hw:{}", Self::VAAPI_DEVICE),
+                format!("vaapi=hw:{}", vaapi_node().display()),
             ]
         } else {
             Vec::new()
@@ -267,6 +265,31 @@ impl Gpu {
         }
         args
     }
+}
+
+/// The GPU VA-API uses: the first one that passed a trial encode.
+static VAAPI_NODE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn vaapi_node() -> PathBuf {
+    let known = VAAPI_NODE.lock().unwrap_or_else(|error| error.into_inner());
+    known
+        .clone()
+        .unwrap_or_else(|| "/dev/dri/renderD128".into())
+}
+
+fn use_vaapi_node(node: &Path) {
+    *VAAPI_NODE.lock().unwrap_or_else(|error| error.into_inner()) = Some(node.to_owned());
+}
+
+type Trials = Mutex<Vec<(PathBuf, Gpu, Result<(), String>)>>;
+static TRIALS: Trials = Mutex::new(Vec::new());
+
+/// Tries every encoder again, because a driver was installed.
+pub fn forget_trials() {
+    TRIALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
 }
 
 pub fn local_path(path: &Path) -> PathBuf {
@@ -437,15 +460,20 @@ impl Tools {
     // muxer receives no packets and FFmpeg aborts with an unrelated error.
     // The answer is remembered: one run can encode many times.
     fn preflight(&self, backend: Gpu, crf: u8) -> Result<(), String> {
-        type Answers = Mutex<Vec<(PathBuf, Gpu, Result<(), String>)>>;
-        static ANSWERS: Answers = Mutex::new(Vec::new());
-        let answers = || ANSWERS.lock().unwrap_or_else(|error| error.into_inner());
+        let answers = || TRIALS.lock().unwrap_or_else(|error| error.into_inner());
         if let Some((_, _, known)) = answers()
             .iter()
             .find(|(ffmpeg, gpu, _)| *ffmpeg == self.ffmpeg && *gpu == backend)
         {
             return known.clone();
         }
+        #[cfg(target_os = "linux")]
+        let answer = if backend == Gpu::Vaapi {
+            self.first_vaapi_node(crf)
+        } else {
+            self.trial_encode(backend, crf)
+        };
+        #[cfg(not(target_os = "linux"))]
         let answer = self.trial_encode(backend, crf);
         answers().push((self.ffmpeg.clone(), backend, answer.clone()));
         answer
@@ -454,6 +482,42 @@ impl Tools {
     /// Whether a hardware encoder really runs on this machine.
     pub fn usable(&self, backend: Gpu) -> bool {
         self.preflight(backend, 18).is_ok()
+    }
+
+    /// With several GPUs, the best one is not always the first device.
+    #[cfg(target_os = "linux")]
+    fn first_vaapi_node(&self, crf: u8) -> Result<(), String> {
+        let mut first_error = None;
+        let nodes = crate::driver::render_nodes();
+        for node in &nodes {
+            use_vaapi_node(node);
+            match self.trial_encode(Gpu::Vaapi, crf) {
+                Ok(()) => return Ok(()),
+                Err(error) => first_error.get_or_insert(error),
+            };
+        }
+        use_vaapi_node(&nodes[0]);
+        Err(first_error.unwrap_or_default())
+    }
+
+    /// Whether this particular GPU can encode.
+    pub fn try_card(&self, backend: Gpu, node: Option<&Path>) -> Result<(), String> {
+        let listed = self
+            .encoder_list()
+            .is_ok_and(|list| list.split_whitespace().any(|w| w == backend.encoder_name()));
+        if !listed {
+            return Err("this FFmpeg build has no encoder for it".to_owned());
+        }
+        match (backend, node) {
+            (Gpu::Vaapi, Some(node)) => {
+                let before = vaapi_node();
+                use_vaapi_node(node);
+                let answer = self.trial_encode(backend, 18);
+                use_vaapi_node(&before);
+                answer
+            }
+            _ => self.preflight(backend, 18),
+        }
     }
 
     fn trial_encode(&self, backend: Gpu, crf: u8) -> Result<(), String> {
@@ -476,19 +540,11 @@ impl Tools {
             cmd.arg(arg);
         }
         cmd.args(["-f", "null", "-"]);
+        crate::log::command(&cmd);
         if debug() {
-            let quoted: Vec<String> = cmd
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            eprintln!(
-                "Trial encode with {}: {} {}",
-                backend.encoder_name(),
-                cmd.get_program().to_string_lossy(),
-                quoted.join(" ")
-            );
+            eprintln!("Trial encode with {}: {cmd:?}", backend.encoder_name());
         }
-        match cmd.stderr(Stdio::piped()).spawn() {
+        let answer = match cmd.stderr(Stdio::piped()).spawn() {
             Ok(mut child) => {
                 let mut pipe = child.stderr.take().unwrap();
                 let mut text = String::new();
@@ -501,7 +557,9 @@ impl Tools {
                 }
             }
             Err(error) => Err(trial_failure("", &error.to_string())),
-        }
+        };
+        crate::log::note(format_args!("Trial encode: {answer:?}"));
+        answer
     }
 
     pub(crate) fn select_encoder(&self, crf: u8, preset: &str) -> Result<Encoder> {
@@ -560,7 +618,7 @@ impl Tools {
         }
         if self.gpu == Gpu::Auto {
             eprintln!(
-                "No usable GPU encoder found; falling back to CPU encoding (libx264).\nUpdate your GPU drivers so that the encoder becomes usable, or pass --gpu off to silence this."
+                "No usable GPU encoder found; falling back to CPU encoding (libx264).\nRun \"file2video drivers\" to check your GPU driver, or pass --gpu off to silence this."
             );
         }
         Ok(Encoder::Cpu)
@@ -644,6 +702,7 @@ impl Tools {
         // last lines means a mid-run failure reports the actual FFmpeg error
         // instead of a bare broken pipe, without risking a full pipe buffer.
         const TAIL_BYTES: usize = 8192;
+        crate::log::command(&cmd);
         let tail_shared = Arc::new(Mutex::new(Vec::new()));
         let mut child = cmd.stderr(Stdio::piped()).spawn().with_context(|| {
             format!(
@@ -693,6 +752,9 @@ impl Process {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let text = String::from_utf8_lossy(tail.as_slice()).into_owned();
+            if !text.trim().is_empty() {
+                crate::log::note(format_args!("FFmpeg: {}", text.trim()));
+            }
             let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim)
@@ -707,8 +769,9 @@ impl Process {
     pub fn finish(mut self) -> Result<()> {
         let status = self.child.wait()?;
         self.waited = true;
+        // Also collects the warnings of a successful run for the log.
+        let tail = self.stderr_tail();
         if !status.success() {
-            let tail = self.stderr_tail();
             if tail.is_empty() {
                 bail!("FFmpeg failed ({status})");
             }

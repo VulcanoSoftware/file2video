@@ -27,8 +27,9 @@ Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `P
 | Linux x64 / ARM64 | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest) (includes VA-API, NVENC, Quick Sync) | `$XDG_CACHE_HOME/file2video` or `~/.cache/file2video` |
 | macOS | [evermeet.cx](https://evermeet.cx/ffmpeg/) | as on Linux |
 
-- Downloading needs `curl` (shipping with Windows 10+, macOS, and most Linux distributions) and `tar`. Archives are fetched over HTTPS from the sources above.
-- The hardware encoder support is compiled into the downloaded FFmpeg build. GPU **drivers** come from your GPU vendor and are never installed by this tool.
+- Downloading needs `curl` (or `wget`) and `tar`, on Linux also `xz`. Windows 10+ and macOS have them; when a Linux system does not, file2video offers to install them. Archives are fetched over HTTPS from the sources above.
+- On Linux the download needs glibc 2.28 or newer. Elsewhere, for example on Alpine, file2video offers to install FFmpeg with the system's package manager.
+- The hardware encoder support is compiled into the downloaded FFmpeg build. The GPU also needs a driver; see [GPU drivers](#gpu-drivers).
 - Set the `FILE2VIDEO_CACHE` environment variable to choose the cache location, pass `--no-download` to keep everything local, or `--ffmpeg <PATH>` to use a specific FFmpeg. When no download is possible, the tool continues with the FFmpeg on your system as before.
 - The download happens once; later runs reuse the cached build. Delete the cache directory to force a fresh download of the current build.
 
@@ -40,9 +41,10 @@ Download the archive for your system from [Releases](https://github.com/VulcanoS
 | --- | --- |
 | Windows x64 | `file2video-<version>-windows-x86_64.zip` |
 | Linux x64 / ARM64 | `file2video-<version>-linux-x86_64.tar.gz` / `-linux-aarch64.tar.gz` |
+| Alpine, NixOS and other Linux x64 | `file2video-<version>-linux-static-x86_64.tar.gz` (command line only, no window) |
 | macOS Intel / Apple Silicon | `file2video-<version>-macos-x86_64.tar.gz` / `-macos-aarch64.tar.gz` |
 
-The Linux x64 build is made on Ubuntu 22.04 and the Linux ARM64 build on Ubuntu 24.04. On older distributions, [build from source](#build-from-source).
+The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such as Ubuntu, Debian, Fedora, RHEL, Arch and openSUSE.
 
 ## The window
 
@@ -55,7 +57,9 @@ You can also drop a file on the program itself: a video opens *Restore a file*, 
 
 - **Windows:** a console window may flash for a moment, because the same program is also the command-line tool. If SmartScreen appears, choose *More info* → *Run anyway*.
 - **macOS:** allow the unsigned program once with `xattr -d com.apple.quarantine ./file2video`. Finder opens a Terminal window next to it.
-- **Linux:** the window needs X11 or Wayland with OpenGL. Without a screen, the program prints its help instead.
+- **Linux:** the window needs X11 or Wayland. Missing system libraries are installed after you agree, and when OpenGL or Wayland does not work, file2video tries software rendering and X11 by itself. Without a screen, the program prints its help instead.
+
+Tick *Write a log file* to save everything the program does in `file2video-log.txt`, in the same folder as the result. Attach that file when you report a problem.
 
 ## Quick start
 
@@ -228,12 +232,17 @@ Recovers the original file from the video. The resolution, block size, cell dept
 
 Prints the exact encrypted size, frame count and playback duration for a file, without writing any video. It accepts the same video options as `encode`, plus `--optimise`: with a fresh calibration it also prints which backend and frame mode an optimised encode would use on this machine. It never benchmarks and cannot predict the MP4 file size or the encoding time.
 
+### `drivers`
+
+Checks whether every GPU can encode and offers to install the driver it needs. See [GPU drivers](#gpu-drivers).
+
 ### Options for all commands
 
 | Option | Description |
 | --- | --- |
 | `--ffmpeg <PATH>` | FFmpeg executable (default: from `PATH`, auto-downloaded when missing). |
-| `--no-download` | Never download FFmpeg; use what is already on the system. |
+| `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. |
+| `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
 | `--gpu <MODE>` | Hardware encoder for `encode`: `auto` (default), `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox`. See [GPU acceleration](#gpu-acceleration). |
 | `--threads <N>` | Thread limit for the Rust error-correction pool and for FFmpeg (default: `0` = automatic). |
@@ -335,7 +344,7 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 | System | Backends tried in order | Values for `--gpu` |
 | --- | --- | --- |
 | Windows | AMF (AMD), NVENC (NVIDIA), Quick Sync (Intel) | `amf`, `nvenc`, `qsv` |
-| Linux | VA-API (`/dev/dri/renderD128`), NVENC, Quick Sync | `vaapi`, `nvenc`, `qsv` |
+| Linux | VA-API (the best GPU that works), NVENC, Quick Sync | `vaapi`, `nvenc`, `qsv` |
 | macOS | VideoToolbox | `video-toolbox` |
 
 - Hybrid laptops: the detected GPUs are ranked per backend (discrete before integrated — any NVIDIA card, Intel Arc, or an AMD Radeon RX model beats an iGPU), and the best one is tried first regardless of the platform default order.
@@ -347,7 +356,22 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 - Only real hardware encodes: when several GPUs are visible, the tool always picks the fastest one (discrete over integrated) rather than the first.
 - `--crf` and `--preset` are translated per backend: constant QP on AMF and VA-API, `-cq` on NVENC, ICQ quality on Quick Sync, and a quality setting on VideoToolbox. The presets map to each encoder's speed levels.
 - Verify the result with a round trip (`encode`, then `decode`, then compare hashes), especially when you use non-default `--crf`, `--preset`, `--chroma`, `--intra` or `--compress` settings. Use `benchmark` to check which backend and modes actually work and how fast they are on your machine.
-- Troubleshooting: when every backend fails, each one prints its FFmpeg trial error (for example `AMF_NO_DLL` means the AMD Adrenalin driver is missing or too old). Update the GPU driver and run again; use `--gpu off` to encode on the CPU without diagnostics.
+- Troubleshooting: when every backend fails, each one prints its FFmpeg trial error (for example `AMF_NO_DLL` means the AMD Adrenalin driver is missing or too old). Run `file2video drivers`, or use `--gpu off` to encode on the CPU without diagnostics.
+- When a GPU fails in the middle of a video with `--gpu auto`, file2video starts again on the CPU.
+
+### GPU drivers
+
+Before every `encode`, file2video checks whether the GPUs can encode. When a better driver exists, it shows what it wants to install and asks for permission, in the terminal or in the window. Nothing is installed without a yes, and after a no it does not ask again; `file2video drivers` always checks again. Without anyone to ask, for example in a script, it prints the advice and encodes on the CPU.
+
+| System | What happens |
+| --- | --- |
+| Windows | Looks for a newer driver on Windows Update, at most once a week (immediately when a GPU has no driver), and installs it from there. NVIDIA, AMD and Intel sometimes have an even newer driver on their own site. |
+| Ubuntu | NVIDIA: `ubuntu-drivers install`. AMD and Intel: the VA-API packages. |
+| Debian, Fedora, Arch, Alpine, Void | AMD and Intel: the VA-API packages (on Fedora from [RPM Fusion](https://rpmfusion.org)). openSUSE: Intel only. |
+| Other Linux systems | Explains what is missing. NixOS and other systems with a fixed base manage drivers in their own configuration. |
+| macOS | Nothing: the driver is part of macOS. |
+
+On Linux it also notices when your account may not use the GPU, and offers to add you to the right group. For NVIDIA outside Ubuntu, follow your distribution's instructions: they depend on the kernel and on Secure Boot.
 
 ## Reliability and security
 

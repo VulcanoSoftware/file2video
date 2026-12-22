@@ -369,6 +369,7 @@
     if (bVal("b-gpu")) parts.push("--gpu " + bVal("b-gpu"));
     if (bNum("b-threads") !== null) parts.push("--threads " + bNum("b-threads"));
     if (bVal("b-optimise")) parts.push("--optimise " + bVal("b-optimise"));
+    if (bEl("b-log").checked) parts.push("--log");
     if (bEl("b-no-password").checked) {
       parts.push("--no-password");
     } else if (bVal("b-password-file")) {
@@ -394,7 +395,7 @@
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
     "b-stealth-no-audio",
-    "b-stealth-intensity", "b-stealth-dense", "b-gpu", "b-threads", "b-optimise"];
+    "b-stealth-intensity", "b-stealth-dense", "b-gpu", "b-threads", "b-optimise", "b-log"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };
 

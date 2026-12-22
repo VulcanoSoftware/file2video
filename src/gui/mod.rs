@@ -10,6 +10,7 @@ use job::{Job, Outcome, Stage};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -18,6 +19,14 @@ const ACCENT: Color32 = Color32::from_rgb(79, 91, 213);
 const DANGER: Color32 = Color32::from_rgb(214, 69, 65);
 const SUCCESS: Color32 = Color32::from_rgb(46, 160, 97);
 const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts"];
+
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window has been on the screen.
+#[cfg(target_os = "linux")]
+pub fn was_shown() -> bool {
+    SHOWN.load(Ordering::Relaxed)
+}
 
 /// Opens the window and returns when it is closed. `file` is an optional file
 /// to start with.
@@ -46,7 +55,7 @@ pub fn run(file: Option<PathBuf>) -> eframe::Result {
 
 /// Tells the user why there is no window; a double click has no terminal.
 #[cfg(windows)]
-pub fn report_failure(error: &eframe::Error) {
+pub fn report_failure(error: &str) {
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("file2video")
@@ -507,6 +516,9 @@ struct App {
     notice: Option<String>,
     job: Option<Job>,
     outcome: Option<Outcome>,
+    /// Write a log file next to the result.
+    log: bool,
+    log_file: Option<PathBuf>,
     confirm_close: bool,
     closing: bool,
 }
@@ -538,6 +550,8 @@ impl App {
             notice: None,
             job: None,
             outcome: None,
+            log: false,
+            log_file: None,
             confirm_close: false,
             closing: false,
         };
@@ -676,9 +690,21 @@ impl App {
             }
             Tab::Restore => (self.restore.arguments(), &self.restore.password),
         };
-        let Some(arguments) = arguments else {
+        let Some(mut arguments) = arguments else {
             return;
         };
+        let folder = match self.tab {
+            Tab::Create => self.create.output.as_deref().and_then(Path::parent),
+            Tab::Restore => self.restore.folder.as_deref(),
+        };
+        self.log_file = folder
+            .filter(|_| self.log)
+            .map(|folder| folder.join(crate::log::FILE_NAME));
+        if let Some(file) = &self.log_file {
+            let mut argument = OsString::from("--log=");
+            argument.push(file);
+            arguments.push(argument);
+        }
         self.notice = None;
         match Job::start(&self.program, &arguments, password, ctx) {
             Ok(job) => self.job = Some(job),
@@ -837,6 +863,10 @@ impl App {
                         left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
                     (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
                 }
+                Stage::Installing => (
+                    None,
+                    "Installing, this can take several minutes...".to_owned(),
+                ),
                 Stage::Finishing => (Some(1.0), "Finishing...".to_owned()),
                 Stage::Cancelling => (None, "Cancelling and cleaning up...".to_owned()),
             };
@@ -855,11 +885,8 @@ impl App {
             }
             ui.label(text);
             ui.add_space(4.0);
-            let cancelling = matches!(job.stage(), Stage::Cancelling);
-            if ui
-                .add_enabled(!cancelling, egui::Button::new("Cancel"))
-                .clicked()
-            {
+            let busy = matches!(job.stage(), Stage::Cancelling | Stage::Installing);
+            if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                 job.cancel();
             }
         });
@@ -894,7 +921,7 @@ impl App {
                         .clicked();
                 });
             }),
-            Outcome::Cancelled => close = true,
+            Outcome::Cancelled => return true,
             Outcome::Failed { message, log } => {
                 let (title, text) = explain(message);
                 card(ui, "", |ui| {
@@ -913,7 +940,43 @@ impl App {
                 });
             }
         }
+        if let Some(file) = self.log_file.as_ref().filter(|file| file.exists()) {
+            card(ui, "Log file", |ui| {
+                line(ui, |ui| {
+                    if ui.button("Show in folder").clicked() {
+                        show_in_folder(file);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(file.display().to_string()).truncate());
+                    });
+                });
+            });
+        }
         close
+    }
+
+    /// Passes on a question from the worker, such as installing a driver.
+    fn permission(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.job else { return };
+        let Some(question) = job.question().cloned() else {
+            return;
+        };
+        // Only a button answers this; a click next to it does not.
+        egui::Modal::new(egui::Id::unique("permission")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.strong(&question.title);
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| ui.label(&question.detail));
+            ui.horizontal(|ui| {
+                if ui.add(primary("Install")).clicked() {
+                    job.answer(true);
+                }
+                if ui.button("Not now").clicked() {
+                    job.answer(false);
+                }
+            });
+        });
     }
 
     fn close_question(&mut self, ctx: &egui::Context) {
@@ -966,6 +1029,7 @@ fn explain(message: &str) -> (&'static str, String) {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        SHOWN.store(true, Ordering::Relaxed);
         let ctx = ui.ctx().clone();
         if let Some((field, receiver)) = &self.dialog
             && let Ok(chosen) = receiver.try_recv()
@@ -1036,6 +1100,11 @@ impl eframe::App for App {
                 if let Some(notice) = &self.notice {
                     ui.label(RichText::new(notice).color(DANGER));
                 }
+                ui.checkbox(&mut self.log, "Write a log file (for finding problems)")
+                    .on_hover_text(format!(
+                        "Saved as {} in the same folder as the result. Passwords are never logged.",
+                        crate::log::FILE_NAME
+                    ));
                 let (label, missing) = match self.tab {
                     Tab::Create => ("Create video", self.create.missing()),
                     Tab::Restore => (
@@ -1086,6 +1155,8 @@ impl eframe::App for App {
         }
         if self.confirm_close {
             self.close_question(&ctx);
+        } else {
+            self.permission(&ctx);
         }
     }
 }
@@ -1156,6 +1227,54 @@ mod tests {
         crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
     }
 
+    /// Draws the window and clicks on a label, as soon as it is there.
+    #[cfg(unix)]
+    fn click(app: &mut App, ctx: &egui::Context, label: &str) {
+        style(ctx);
+        let mut window = eframe::Frame::_new_kittest();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Default::default(),
+                    egui::vec2(620.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut window));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(clipped.shape.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+        };
+        let mut pos = None;
+        for _ in 0..500 {
+            // The first frame with a new dialog only measures it.
+            if pos.is_some() {
+                pos = frame(vec![]);
+                break;
+            }
+            pos = frame(vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pos = pos.expect("the button is visible");
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_close_question_reacts_to_clicks() {
@@ -1164,47 +1283,38 @@ mod tests {
             let mut app = app(temp.path());
             app.confirm_close = true;
             let ctx = egui::Context::default();
-            style(&ctx);
-            let mut window = eframe::Frame::_new_kittest();
             // Like the real worker, `cat` waits until its input is closed.
             app.job = Some(Job::start(Path::new("cat"), &[], "", &ctx).unwrap());
-            let mut frame = |events: Vec<egui::Event>| {
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Default::default(),
-                        egui::vec2(620.0, 760.0),
-                    )),
-                    events,
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut window));
-                output.textures_delta.clear();
-                output
-                    .shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => {
-                            Some(clipped.shape.visual_bounding_rect().center())
-                        }
-                        _ => None,
-                    })
-            };
-            frame(vec![]);
-            let pos = frame(vec![]).expect("the button is visible");
-            frame(vec![egui::Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                }]);
-            }
+            click(&mut app, &ctx, label);
             assert_eq!(
                 (app.confirm_close, app.closing),
                 (false, closing),
                 "{label}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_gets_an_answer_to_its_question() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = r#"read password; printf '@ask\tInstall it?\tDetails\n' >&2; read answer; echo "Error: $answer" >&2"#;
+        for (label, answer) in [("Install", "yes"), ("Not now", "no")] {
+            let mut app = app(temp.path());
+            let ctx = egui::Context::default();
+            let arguments = ["-c".into(), script.into()];
+            app.job = Some(Job::start(Path::new("sh"), &arguments, "", &ctx).unwrap());
+            click(&mut app, &ctx, label);
+            let outcome = (0..500).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                app.outcome
+                    .take()
+                    .or_else(|| app.job.as_mut().and_then(Job::poll))
+            });
+            let Some(Outcome::Failed { message, .. }) = outcome else {
+                panic!("the worker did not stop");
+            };
+            assert_eq!(message, answer);
         }
     }
 

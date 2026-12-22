@@ -23,8 +23,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-22.04, platform: linux-x86_64}
-          - {runner: ubuntu-24.04-arm, platform: linux-aarch64}
+          # `glibc` is the oldest version the program should run on.
+          - {runner: ubuntu-24.04, platform: linux-x86_64, target: x86_64-unknown-linux-gnu, glibc: .2.17, image: 'rockylinux:8'}
+          - {runner: ubuntu-24.04-arm, platform: linux-aarch64, target: aarch64-unknown-linux-gnu, glibc: .2.17, image: 'rockylinux:8'}
+          # Needs no libraries at all, but cannot open the window.
+          - {runner: ubuntu-24.04, platform: linux-static-x86_64, target: x86_64-unknown-linux-musl, image: 'alpine:3.20'}
           - {runner: windows-2022, platform: windows-x86_64}
           - {runner: macos-15, platform: macos-aarch64}
           - {runner: macos-15, platform: macos-x86_64}
@@ -115,6 +118,24 @@ jobs:
         run: |
           cargo "+$RUST_VERSION" test --release --locked
           cargo "+$RUST_VERSION" build --release --locked
+
+      # The build above only runs on systems as new as the runner. Zig links
+      # against an older C library, so that this one runs on almost any Linux.
+      - name: Build for other Linux distributions
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+          GLIBC: ${{ matrix.glibc }}
+          IMAGE: public.ecr.aws/docker/library/${{ matrix.image }}
+        run: |
+          pip install cargo-zigbuild==0.25.1 ziglang==0.17.1
+          rustup target add --toolchain "$RUST_VERSION" "$TARGET"
+          cargo "+$RUST_VERSION" zigbuild --release --locked --target "$TARGET$GLIBC"
+          echo "CARGO_BUILD_TARGET=$TARGET" >> "$GITHUB_ENV"
+          docker run --rm \
+            -v "$PWD/target/$TARGET/release/file2video:/file2video:ro" \
+            -v "$PWD/scripts/check_linux.sh:/check.sh:ro" \
+            "$IMAGE" sh /check.sh
 
       - name: Check that the window opens on Windows
         if: runner.os == 'Windows'

@@ -14,6 +14,7 @@ PLATFORMS = {
     "macos-x86_64": ("🍎 macOS", "Intel"),
     "linux-x86_64": ("🐧 Linux", "Intel / AMD (x64)"),
     "linux-aarch64": ("🐧 Linux", "ARM64"),
+    "linux-static-x86_64": ("🐧 Alpine, NixOS (no window)", "Intel / AMD (x64)"),
 }
 ARTIFACT = re.compile(
     r"file2video-[0-9][0-9A-Za-z.+-]*?-(" + "|".join(PLATFORMS) + r")\.(?:zip|tar\.gz)"

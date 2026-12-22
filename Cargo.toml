@@ -34,6 +34,7 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
 
 # Mesa's OpenGL is the safest choice on Linux; it is loaded at run time.
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
 eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
 
 [dev-dependencies]

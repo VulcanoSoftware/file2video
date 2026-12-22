@@ -13,11 +13,20 @@ use std::time::{Duration, Instant};
 /// How long a cancelled worker may take to clean up before it is killed.
 const PATIENCE: Duration = Duration::from_secs(15);
 
+/// Something the worker may only do with permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub title: String,
+    pub detail: String,
+}
+
 #[derive(Debug, PartialEq)]
 enum Event {
     Frames { done: u64, total: u64 },
     Measuring { step: u32, steps: u32 },
     Downloading { bytes: u64 },
+    Ask(Question),
+    Installing(bool),
     Done(PathBuf),
     Log(String),
     Closed,
@@ -41,6 +50,12 @@ fn parse(line: &str) -> Event {
             "download" => Event::Downloading {
                 bytes: fields.next()?.parse().ok()?,
             },
+            "ask" => Event::Ask(Question {
+                title: fields.next()?.to_owned(),
+                detail: fields.next()?.replace('\x1f', "\n"),
+            }),
+            "install" => Event::Installing(true),
+            "installed" => Event::Installing(false),
             "done" => Event::Done(PathBuf::from(fields.next()?)),
             _ => return None,
         })
@@ -61,6 +76,7 @@ pub enum Stage {
         fraction: f32,
         left: Option<Duration>,
     },
+    Installing,
     Finishing,
     Cancelling,
 }
@@ -77,6 +93,9 @@ pub struct Job {
     stdin: Option<ChildStdin>,
     events: Receiver<Event>,
     stage: Stage,
+    question: Option<Question>,
+    /// Stopping a package manager halfway can damage the system.
+    installing: bool,
     first_frame: Option<(Instant, u64)>,
     done: Option<PathBuf>,
     log: Vec<String>,
@@ -139,6 +158,8 @@ impl Job {
             stdin: Some(stdin),
             events,
             stage: Stage::Preparing,
+            question: None,
+            installing: false,
             first_frame: None,
             done: None,
             log: Vec::new(),
@@ -150,9 +171,23 @@ impl Job {
         &self.stage
     }
 
+    pub fn question(&self) -> Option<&Question> {
+        self.question.as_ref()
+    }
+
+    pub fn answer(&mut self, yes: bool) {
+        self.question = None;
+        if let Some(stdin) = &mut self.stdin {
+            let line: &[u8] = if yes { b"yes\n" } else { b"no\n" };
+            // A worker that stopped is noticed by `poll`.
+            let _ = stdin.write_all(line).and_then(|()| stdin.flush());
+        }
+    }
+
     pub fn cancel(&mut self) {
         if self.cancelled.is_none() {
             self.stdin = None;
+            self.question = None;
             self.cancelled = Some(Instant::now());
             self.stage = Stage::Cancelling;
         }
@@ -160,6 +195,9 @@ impl Job {
 
     /// Handles everything the worker reported; returns the outcome once.
     pub fn poll(&mut self) -> Option<Outcome> {
+        if self.installing && self.cancelled.is_some() {
+            self.cancelled = Some(Instant::now());
+        }
         if self
             .cancelled
             .is_some_and(|since| since.elapsed() > PATIENCE)
@@ -171,7 +209,18 @@ impl Job {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done = Some(path),
                 Event::Log(line) => self.log.push(line),
+                Event::Installing(active) => {
+                    self.installing = active;
+                    if self.cancelled.is_none() {
+                        self.stage = if active {
+                            Stage::Installing
+                        } else {
+                            Stage::Preparing
+                        };
+                    }
+                }
                 _ if self.cancelled.is_some() => {}
+                Event::Ask(question) => self.question = Some(question),
                 Event::Downloading { bytes } => self.stage = Stage::Downloading { bytes },
                 Event::Measuring { step, steps } => {
                     self.stage = Stage::Measuring { step, steps };
@@ -225,7 +274,7 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, parse};
+    use super::{Event, Question, parse};
     use std::path::PathBuf;
 
     #[test]
@@ -242,6 +291,13 @@ mod tests {
             Event::Measuring { step: 2, steps: 5 }
         );
         assert_eq!(parse("@download\t1024"), Event::Downloading { bytes: 1024 });
+        assert_eq!(
+            parse("@ask\tInstall it?\tone\x1ftwo"),
+            Event::Ask(Question {
+                title: "Install it?".into(),
+                detail: "one\ntwo".into()
+            })
+        );
         assert_eq!(
             parse("@done\t/tmp/my video.mp4"),
             Event::Done(PathBuf::from("/tmp/my video.mp4"))

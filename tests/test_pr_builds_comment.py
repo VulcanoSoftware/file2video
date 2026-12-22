@@ -50,7 +50,7 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(set(builds), set(RELEASE_PLATFORMS))
         body = comment.render(URL, workflow_run(), builds, False)
         self.assertTrue(body.startswith(comment.MARKER))
-        self.assertEqual(body.count("⬇️ Download"), 5)
+        self.assertEqual(body.count("⬇️ Download"), 6)
         self.assertIn(f"{URL}/actions/runs/7/artifacts/0", body)
         self.assertNotIn("failed", body)
         self.assertNotIn("WARNING", body)
@@ -65,7 +65,7 @@ class CommentTests(unittest.TestCase):
 
     def test_failed_builds_and_forks_are_marked(self):
         body = comment.render(URL, workflow_run("fork"), {}, True)
-        self.assertEqual(body.count("Build or tests failed"), 5)
+        self.assertEqual(body.count("Build or tests failed"), 6)
         self.assertIn("[!WARNING]", body)
 
     def test_creates_one_comment_and_then_updates_it(self):

@@ -11,6 +11,7 @@ import subprocess
 PLATFORMS = {
     "linux-x86_64": "tar.gz",
     "linux-aarch64": "tar.gz",
+    "linux-static-x86_64": "tar.gz",
     "macos-x86_64": "tar.gz",
     "macos-aarch64": "tar.gz",
     "windows-x86_64": "zip",
