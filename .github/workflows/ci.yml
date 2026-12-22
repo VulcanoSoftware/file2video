@@ -126,16 +126,20 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           GLIBC: ${{ matrix.glibc }}
-          IMAGE: public.ecr.aws/docker/library/${{ matrix.image }}
+          IMAGE: ${{ matrix.image }}
         run: |
           pip install cargo-zigbuild==0.25.1 ziglang==0.17.1
           rustup target add --toolchain "$RUST_VERSION" "$TARGET"
           cargo "+$RUST_VERSION" zigbuild --release --locked --target "$TARGET$GLIBC"
           echo "CARGO_BUILD_TARGET=$TARGET" >> "$GITHUB_ENV"
-          docker run --rm \
+          # Registries refuse anonymous downloads now and then: try another one.
+          for registry in public.ecr.aws/docker/library mirror.gcr.io/library docker.io/library; do
+            docker pull -q "$registry/$IMAGE" && break
+          done
+          docker run --rm --pull=never \
             -v "$PWD/target/$TARGET/release/file2video:/file2video:ro" \
             -v "$PWD/scripts/check_linux.sh:/check.sh:ro" \
-            "$IMAGE" sh /check.sh
+            "$registry/$IMAGE" sh /check.sh
 
       - name: Check that the window opens on Windows
         if: runner.os == 'Windows'
