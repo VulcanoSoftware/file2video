@@ -123,9 +123,9 @@ jobs:
           echo "Built Mach-O architecture: $architectures"
           test "$architectures" = x86_64
 
-      - name: Test release automation
+      - name: Test CI scripts
         if: matrix.platform == 'linux-x86_64'
-        run: python -m unittest discover -s tests -p test_release.py
+        run: python -m unittest discover -s tests -p 'test_*.py'
 
       - name: Package CLI and checksum
         env:
@@ -133,11 +133,49 @@ jobs:
         run: python scripts/package.py "$PLATFORM"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
         with:
           name: file2video-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
           retention-days: 30
+
+      # Testers download these from the pull request comment. Upload the archive
+      # as is: a second zip around it would only have to be extracted twice.
+      - name: Upload pull request build
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  comment:
+    name: Comment test builds
+    # Forks and Dependabot have a read-only token: see pr-builds-comment.yml.
+    if: >-
+      !cancelled() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pr_builds_comment.py "$GITHUB_RUN_ID"
 
   release:
     name: Publish GitHub Release
