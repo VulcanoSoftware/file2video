@@ -1127,7 +1127,6 @@ fn a_closed_window_cancels_the_job_and_leaves_no_files() {
     assert_eq!(left, ["payload.bin"]);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn the_log_has_everything_except_the_password() {
     let temp = tempfile::tempdir().unwrap();
@@ -1169,6 +1168,7 @@ fn the_log_has_everything_except_the_password() {
     assert!(!log.contains(password));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn without_a_screen_the_help_is_shown() {
     let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
