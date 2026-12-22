@@ -116,6 +116,23 @@ jobs:
           cargo "+$RUST_VERSION" test --release --locked
           cargo "+$RUST_VERSION" build --release --locked
 
+      - name: Check that the window opens on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process target\release\file2video.exe -PassThru
+          for ($i = 0; $i -lt 30 -and -not $app.HasExited; $i++) {
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if ($app.MainWindowTitle) { break }
+          }
+          # The error message has the same title, but no maximise button to resize it.
+          Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr w, int i);'
+          $sizable = [Win.Api]::GetWindowLong($app.MainWindowHandle, -16) -band 0x10000
+          Write-Host "Title: '$($app.MainWindowTitle)', resizable: $sizable"
+          if ($app.HasExited -or -not $sizable) { exit 1 }
+          Stop-Process -Id $app.Id
+
       - name: Verify Intel binary architecture
         if: matrix.platform == 'macos-x86_64'
         run: |

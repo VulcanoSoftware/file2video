@@ -14,7 +14,7 @@
 
 use crate::ecc;
 use crate::format::{
-    ECC_SIZE, Grid, Layout, TRANSPORT_SIZE, Transport, parse_transport, stealth_transport,
+    ECC_SIZE, Grid, Layout, TRANSPORT_SIZE, parse_transport, stealth_transport, transport_vote,
     validate_resolution,
 };
 use crate::video::{Encoder, Progress, Tools, local_path};
@@ -56,6 +56,8 @@ pub const ANCHOR_MID: u8 = 127;
 /// Marks the start of the stealth byte stream (before the transport header).
 pub const MARKER: [u8; 8] = [0xA5, 0x3C, 0x9B, 0x7E, 0x51, 0xF2, 0xC8, 0x40];
 const HEADER_BYTES: usize = MARKER.len() + TRANSPORT_SIZE;
+/// The headers and the first codeword, which confirms them.
+const OPENING_BYTES: usize = HEADER_BYTES + ecc::WORD;
 /// Minimum accepted anchor-contrast margin per block between the best and
 /// second best alignment candidate.
 const ANCHOR_MARGIN: u32 = 6;
@@ -547,10 +549,9 @@ impl Raster {
         if x1 <= x0 || y1 <= y0 {
             return DIFFERENT_SUM_SENTINEL;
         }
-        self.integral[y1 * stride + x1]
+        self.integral[y1 * stride + x1] + self.integral[y0 * stride + x0]
             - self.integral[y0 * stride + x1]
             - self.integral[y1 * stride + x0]
-            + self.integral[y0 * stride + x0]
     }
 }
 
@@ -1168,7 +1169,7 @@ fn write_frames(
             }
             sent += 1;
             bytes += frame_bytes as u64;
-            progress.update(sent, bytes);
+            progress.update(sent, bytes)?;
         }
         pending.drain(..whole);
     }
@@ -1181,7 +1182,7 @@ fn write_frames(
         let _ = frames.send(frame);
         sent += 1;
         bytes += used as u64;
-        progress.update(sent, bytes);
+        progress.update(sent, bytes)?;
     }
     Ok(())
 }
@@ -1205,9 +1206,22 @@ pub(crate) struct Reader<R> {
     pos: usize,
     parity: usize,
     protected: u64,
+    /// Refuse second readings, to measure with a margin.
+    pub(crate) strict: bool,
     read: u64,
     bytes: u64,
     progress: Progress,
+}
+
+/// The marker has no error correction, so accept some damage; a match by
+/// chance is still rejected by the first codeword or the transport header.
+fn resembles_marker(data: &[u8]) -> bool {
+    let wrong: u32 = data
+        .iter()
+        .zip(MARKER)
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum();
+    data.len() >= MARKER.len() && wrong <= 20
 }
 
 /// A probed layout with its grid shift, gain and the bytes read so far.
@@ -1257,50 +1271,61 @@ impl<R: Read> Reader<R> {
                 };
                 // Only the header is certain to be data in a short video.
                 let differences = raster_differences(geometry, at, &raster);
-                let header = (HEADER_BYTES * 8 / symbol_bits).min(differences.len());
-                let fitted = fit_gain(geometry, &differences[..header]);
-                for gain in [Some(1.0), fitted].into_iter().flatten() {
+                let header = (OPENING_BYTES * 8 / symbol_bits).min(differences.len());
+                let mut gains = vec![1.0];
+                if let Some(fitted) = fit_gain(geometry, &differences[..header]) {
+                    gains.extend([0.0, -0.04, 0.04, -0.08, 0.08].map(|shift| fitted + shift));
+                }
+                for gain in gains {
                     let mut buffer = vec![0; geometry.frame_bytes()];
                     decide(geometry, &differences, gain, &mut buffer);
-                    if buffer[..MARKER.len()] == MARKER {
+                    if resembles_marker(&buffer) {
                         alive.push((geometry, at, gain, buffer));
                     }
                 }
             }
         }
-        // Feed every surviving candidate until one transport header both
-        // parses and matches the probed geometry.
-        let mut winner: Option<(usize, Transport)> = None;
+        // Feed the surviving candidates until one has a complete first
+        // codeword. That is error-corrected and repeats every length, so it
+        // settles the match; an undamaged transport header is second best.
         let mut read = 1u64;
-        loop {
+        let (index, parity, protected, intensity) = loop {
+            let mut fallback = None;
+            let mut winner = None;
             for (index, (geometry, _, _, buffer)) in alive.iter().enumerate() {
-                if buffer.len() < HEADER_BYTES {
+                if buffer.len() < OPENING_BYTES {
                     continue;
                 }
-                let Ok(parsed) = parse_transport(&buffer[MARKER.len()..HEADER_BYTES]) else {
-                    continue;
-                };
-                // Videos written before the depth/intensity fields existed
-                // leave both at zero; trust the probe for those.
-                let depth_match =
-                    parsed.symbol_bits == 0 || parsed.symbol_bits as usize == geometry.symbol_bits;
-                let intensity_match = parsed.intensity as i64 == 0
-                    || (i64::from(parsed.intensity) - i64::from(geometry.intensity)).abs() <= 2;
-                if parsed.width == width
-                    && parsed.height == height
-                    && parsed.block == geometry.block
-                    && depth_match
-                    && intensity_match
-                {
-                    winner = Some((index, parsed));
+                let header = &buffer[MARKER.len()..HEADER_BYTES];
+                // The recorded intensity is exact; the anchors only estimate
+                // it. Older videos leave it and the depth at zero.
+                let recorded = i16::from(transport_vote(header)[11]);
+                let close = (recorded - geometry.intensity).abs() <= 2;
+                let intensity = if close { recorded } else { geometry.intensity };
+                let parsed = parse_transport(header).ok().filter(|parsed| {
+                    parsed.width == width
+                        && parsed.height == height
+                        && parsed.block == geometry.block
+                        && [0, geometry.symbol_bits].contains(&usize::from(parsed.symbol_bits))
+                        && (close || recorded == 0)
+                });
+                let word = &buffer[HEADER_BYTES..OPENING_BYTES];
+                let expected = parsed.map(|parsed| parsed.parity);
+                if let Some((parity, layout)) = ecc::first_layout(word, expected) {
+                    winner = Some((index, parity, layout.protected, intensity));
                     break;
                 }
+                if let Some(parsed) = parsed
+                    && buffer.starts_with(&MARKER)
+                {
+                    fallback.get_or_insert((index, parsed.parity, parsed.protected, intensity));
+                }
             }
-            if winner.is_some() {
-                break;
+            if let Some(found) = winner.or(fallback) {
+                break found;
             }
-            // Headers that parsed damaged eliminate their candidate.
-            alive.retain(|(_, _, _, buffer)| buffer.len() < HEADER_BYTES);
+            // Complete openings that do not match eliminate their candidate.
+            alive.retain(|(_, _, _, buffer)| buffer.len() < OPENING_BYTES);
             ensure!(
                 !alive.is_empty(),
                 "not a stealth file2video video; the sync markers or transport header do not match"
@@ -1318,14 +1343,10 @@ impl<R: Read> Reader<R> {
                 );
             }
             read += 1;
-        }
-        let (index, parsed) = winner.expect("the loop ends when a winner is found");
+        };
         let (mut geometry, offset, gain, buffer) = alive.swap_remove(index);
-        if parsed.intensity != 0 {
-            // The recorded intensity is exact; the anchors only estimate it.
-            geometry.intensity = i16::from(parsed.intensity);
-        }
-        let stream_len = HEADER_BYTES as u64 + parsed.protected - ECC_SIZE as u64;
+        geometry.intensity = intensity;
+        let stream_len = HEADER_BYTES as u64 + protected - ECC_SIZE as u64;
         let mut reader = Self {
             pipe,
             image,
@@ -1336,8 +1357,9 @@ impl<R: Read> Reader<R> {
             stream_len,
             buffer,
             pos: HEADER_BYTES,
-            parity: parsed.parity,
-            protected: parsed.protected,
+            parity,
+            protected,
+            strict: false,
             read,
             bytes: 0,
             progress: Progress::new("Decode", stream_len.div_ceil(geometry.frame_bytes() as u64)),
@@ -1386,7 +1408,7 @@ impl<R: Read> Reader<R> {
         self.read += 1;
         self.demodulate_frame();
         self.bytes += frame_bytes as u64;
-        self.progress.update(self.read, self.bytes);
+        self.progress.update(self.read, self.bytes)?;
         Ok(())
     }
 
@@ -1492,7 +1514,7 @@ fn decide_with_runner_up(geometry: Geometry, pairs: &[i32], gain: f32) -> (u8, u
 impl<R: Read> ecc::Reread for Reader<R> {
     fn reread(&self, behind: usize, attempt: usize, out: &mut [u8]) -> bool {
         let geometry = self.geometry;
-        if geometry.symbol_bits == 1 || attempt >= GAIN_ATTEMPTS + CHASE_ATTEMPTS {
+        if self.strict || geometry.symbol_bits == 1 || attempt >= GAIN_ATTEMPTS + CHASE_ATTEMPTS {
             return false;
         }
         let frame_bytes = geometry.frame_bytes();

@@ -9,11 +9,15 @@ publish = false
 aes = { version = "0.8", features = ["zeroize"] }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
+# The window; the renderer is chosen per platform below.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts"] }
 ctr = { version = "0.9", features = ["zeroize"] }
 getrandom = "0.3"
 ghash = { version = "0.5", features = ["zeroize"] }
 pbkdf2 = "0.12"
+pollster = "1"
 rayon = "1.10"
+rfd = "0.18"
 rpassword = "7"
 sha2 = "0.10"
 subtle = "2"
@@ -23,6 +27,14 @@ zeroize = "1"
 # sha2 only uses the ARMv8 SHA instructions with its assembly feature.
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+# Direct3D and Metal always exist, also in virtual machines without OpenGL.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+
+# Mesa's OpenGL is the safest choice on Linux; it is loaded at run time.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
 
 [dev-dependencies]
 aes-gcm = "0.10"

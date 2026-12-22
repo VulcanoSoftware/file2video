@@ -450,20 +450,15 @@ fn stealth_round_trip_with_looping_background_audio() {
     success(encoded.clone());
     let stderr = String::from_utf8_lossy(&encoded.stderr);
     assert!(
-        stderr.contains("Optimising video encoding for smallest"),
+        stderr.contains("Optimised for smallest"),
         "expected the config's optimise target to apply, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("calibrated on the cell format"),
-        "expected an optimise caveat, got: {stderr}"
     );
     assert!(
         stderr.contains("ignoring the chroma setting"),
         "expected a chroma warning, got: {stderr}"
     );
 
-    // An explicit --optimise also applies to stealth, with the same caveat
-    // about the cell-format calibration.
+    // An explicit --optimise measures the stealth encoders as well.
     let explicit = cli(
         dir,
         &[
@@ -480,8 +475,8 @@ fn stealth_round_trip_with_looping_background_audio() {
     success(explicit.clone());
     let stderr = String::from_utf8_lossy(&explicit.stderr);
     assert!(
-        stderr.contains("calibrated on the cell format"),
-        "expected an explicit --optimise caveat, got: {stderr}"
+        stderr.contains("Optimised for smallest"),
+        "expected the explicit --optimise to be used, got: {stderr}"
     );
     success(cli(dir, &["decode", "stealth-2.mp4", "restored-opt.bin"]));
     assert_eq!(fs::read(dir.join("restored-opt.bin")).unwrap(), data);
@@ -965,4 +960,228 @@ fn stealth_dense_with_configured_intensity_round_trips() {
         mild_stderr.contains("block 6"),
         "expected the config's stealth_block to apply, got: {mild_stderr}"
     );
+}
+
+fn noise(length: usize) -> Vec<u8> {
+    let mut seed = 0x1357_9bdfu32;
+    (0..length)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect()
+}
+
+fn background(dir: &Path, name: &str, source: &str) {
+    success(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", &format!("{source}=size=320x240:rate=10:duration=1")])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", name])
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn optimise_measures_stealth_per_background_and_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(40_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    background(dir, "one.mp4", "testsrc2");
+    background(dir, "two.mp4", "smptebars");
+    let encode = |output: &str, background: &str, flags: &[&str]| {
+        let mut args = vec!["encode", "payload.bin", output, "--no-password"];
+        args.extend(["--gpu", "off", "--stealth", background]);
+        args.extend(flags);
+        let done = cli(dir, &args);
+        let text = String::from_utf8_lossy(&done.stderr).into_owned();
+        success(done);
+        text
+    };
+    let smallest = ["--stealth-dense", "--optimise", "smallest"];
+    let first = encode("1.mp4", "one.mp4", &smallest);
+    assert!(first.contains("Measuring 5 encoders"), "{first}");
+    assert!(first.contains("Optimised for smallest: cpu"), "{first}");
+    // Another target reuses the measurements of the same background.
+    let fastest = ["--stealth-dense", "--optimise", "fastest"];
+    let second = encode("2.mp4", "one.mp4", &fastest);
+    assert!(!second.contains("Measuring"), "{second}");
+    assert!(second.contains("Optimised for fastest: cpu"), "{second}");
+    // Another background, or a fixed preset, is a different question.
+    let preset = [&fastest[..], &["--preset", "ultrafast"]].concat();
+    let third = encode("3.mp4", "two.mp4", &preset);
+    assert!(third.contains("Measuring 1 encoders"), "{third}");
+    assert!(third.contains("with preset ultrafast"), "{third}");
+    for name in ["1", "2", "3"] {
+        let restored = format!("{name}.bin");
+        success(cli(dir, &["decode", &format!("{name}.mp4"), &restored]));
+        assert_eq!(fs::read(dir.join(&restored)).unwrap(), data);
+    }
+
+    // Only stealth is measured so far, and measuring the regular format
+    // keeps the stealth results.
+    let rows = || {
+        let text = fs::read_to_string(dir.join("file2video-calibration.conf")).unwrap();
+        let count = |key: &str| text.lines().filter(|line| line.starts_with(key)).count();
+        (count("measured = "), count("stealth = "))
+    };
+    assert_eq!(rows(), (0, 6));
+    success(cli(
+        dir,
+        &[
+            "benchmark",
+            "payload.bin",
+            "--gpu",
+            "off",
+            "--preset",
+            "ultrafast",
+        ],
+    ));
+    assert_eq!(rows(), (4, 6));
+}
+
+/// Runs the program the way its window does.
+fn worker(dir: &Path, args: &[&str]) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .args(args)
+        .arg("--no-download")
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn the_window_talks_to_its_worker() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(500_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    let run = |args: &[&str], password: &str| {
+        let mut child = worker(dir, args);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(password.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        // Closing stdin would cancel the job, so keep it until the end.
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), text)
+    };
+    let encode = ["encode", "payload.bin", "video.mp4", "--gpu", "off"];
+    let (ok, text) = run(&encode, "s3cret");
+    assert!(ok, "{text}");
+    assert!(text.contains("@progress\tEncode\t"), "{text}");
+    assert!(text.contains("@done\tvideo.mp4"), "{text}");
+
+    let decode = ["decode", "video.mp4", ".", "--restore-name"];
+    let (ok, text) = run(&decode, "");
+    assert!(!ok && text.contains("protected with a password"), "{text}");
+    let (ok, text) = run(&decode, "wrong");
+    assert!(!ok && text.contains("authentication failed"), "{text}");
+    // The original is still there, so the copy gets a free name.
+    let (ok, text) = run(&decode, "s3cret");
+    assert!(ok && text.contains("payload (2).bin"), "{text}");
+    assert_eq!(fs::read(dir.join("payload (2).bin")).unwrap(), data);
+}
+
+#[test]
+fn a_closed_window_cancels_the_job_and_leaves_no_files() {
+    use std::io::{BufRead, BufReader, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("payload.bin"), noise(60_000_000)).unwrap();
+    let mut child = worker(
+        dir,
+        &[
+            "encode",
+            "payload.bin",
+            "video.mp4",
+            "--gpu",
+            "off",
+            "--no-password",
+        ],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().starts_with("@progress")));
+    drop(stdin);
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(!child.wait().unwrap().success());
+    assert!(rest.last().unwrap().contains("cancelled"), "{rest:?}");
+    let left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["payload.bin"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_screen_the_help_is_shown() {
+    let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: file2video"));
+}
+
+#[test]
+fn every_file_size_and_kind_restores_from_a_cell_video() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // The unprotected header, the padding behind the data and flat areas
+    // inside it each made x264 output that could not be restored.
+    let random = noise(1_500_000);
+    let runs: Vec<u8> = random
+        .chunks(300)
+        .flat_map(|chunk| {
+            let n = 1 + usize::from(chunk[0]);
+            chunk[..n].iter().copied().chain(vec![0; 300 - n])
+        })
+        .take(600_000)
+        .collect();
+    let mut cases: Vec<(&str, &[u8], &[&str])> = [200_000, 300_000, 420_000, 1_500_000]
+        .into_iter()
+        .map(|n| ("random", &random[..n], &[] as &[&str]))
+        .collect();
+    cases.extend([
+        (
+            "random",
+            &random[..420_000],
+            ["--preset", "veryfast", "--intra"].as_slice(),
+        ),
+        ("runs", &runs, &[]),
+        ("runs", &runs, &["--chroma"]),
+        ("runs", &runs, &["--intra", "--preset", "veryfast"]),
+    ]);
+    for (index, (kind, data, options)) in cases.into_iter().enumerate() {
+        let name = format!("{index}.bin");
+        let (video, output) = (format!("{index}.mp4"), format!("{index}.out"));
+        fs::write(dir.join(&name), data).unwrap();
+        let mut args = vec!["encode", &name, &video, "--no-password", "--gpu", "off"];
+        args.extend(options);
+        success(cli(dir, &args));
+        let decoded = cli(dir, &["decode", &video, &output]);
+        assert!(
+            decoded.status.success() && fs::read(dir.join(&output)).unwrap() == data,
+            "{kind} {} bytes {options:?}: {}",
+            data.len(),
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+    }
 }

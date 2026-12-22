@@ -1,4 +1,7 @@
-use crate::format::{BLOCK_SIZES, Grid, TRANSPORT_SIZE, parse_transport, validate_resolution};
+use crate::format::{
+    BLOCK_SIZES, Grid, TRANSPORT_SIZE, filler, parse_transport, resembles_transport,
+    validate_resolution,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use std::ffi::OsStr;
@@ -14,10 +17,26 @@ use std::time::Instant;
 // every supported parity count while still letting the encoder do most of
 // the compression work.
 const COMPACT_MAX_CRF: u8 = 8;
-// All-intra frames get no relief from temporal prediction, and crf 8 damages
-// 10x more cells than crf 6 while the video only shrinks by 8%, so the intra
-// mode holds one CRF step in reserve.
-const INTRA_MAX_CRF: u8 = 6;
+// All-intra frames get no relief from temporal prediction: on random cells
+// CRF 6 damages up to 17 bytes of a codeword, more than the default parity
+// repairs.
+const INTRA_MAX_CRF: u8 = 5;
+
+/// The lossiest CRF a cell video survives with margin: at most half of the
+/// repairable bytes per codeword were damaged in measured round trips.
+pub fn max_crf(preset: &str, intra: bool, parity: usize) -> u8 {
+    let little_parity = u8::from(parity < 32);
+    if intra {
+        let rough = matches!(preset, "veryfast" | "veryslow" | "placebo");
+        INTRA_MAX_CRF - u8::from(rough) - little_parity
+    } else {
+        match preset {
+            "superfast" => COMPACT_MAX_CRF - 1 - little_parity,
+            "veryfast" => COMPACT_MAX_CRF - little_parity,
+            _ => COMPACT_MAX_CRF,
+        }
+    }
+}
 
 // Encrypted cells are noise: no block resembles an earlier frame, so x264's
 // motion search, extra references, B-frames and lookahead cost time without
@@ -331,11 +350,9 @@ impl Tools {
         // whose Reed-Solomon overhead stays comfortably below the correction
         // capacity of the frame, regardless of what the caller passed.
         let crf = if settings.compact {
-            settings.crf.min(if settings.intra {
-                INTRA_MAX_CRF
-            } else {
-                COMPACT_MAX_CRF
-            })
+            settings
+                .crf
+                .min(max_crf(&settings.preset, settings.intra, 32))
         } else {
             settings.crf
         };
@@ -418,7 +435,28 @@ impl Tools {
     // encoder's minimum frame size (AMF rejects 64x64 with AMF_OUT_OF_RANGE)
     // and emit more frames than the encoder buffers internally, or the null
     // muxer receives no packets and FFmpeg aborts with an unrelated error.
+    // The answer is remembered: one run can encode many times.
     fn preflight(&self, backend: Gpu, crf: u8) -> Result<(), String> {
+        type Answers = Mutex<Vec<(PathBuf, Gpu, Result<(), String>)>>;
+        static ANSWERS: Answers = Mutex::new(Vec::new());
+        let answers = || ANSWERS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((_, _, known)) = answers()
+            .iter()
+            .find(|(ffmpeg, gpu, _)| *ffmpeg == self.ffmpeg && *gpu == backend)
+        {
+            return known.clone();
+        }
+        let answer = self.trial_encode(backend, crf);
+        answers().push((self.ffmpeg.clone(), backend, answer.clone()));
+        answer
+    }
+
+    /// Whether a hardware encoder really runs on this machine.
+    pub fn usable(&self, backend: Gpu) -> bool {
+        self.preflight(backend, 18).is_ok()
+    }
+
+    fn trial_encode(&self, backend: Gpu, crf: u8) -> Result<(), String> {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .stdin(Stdio::null());
@@ -807,6 +845,7 @@ pub struct Progress {
     label: &'static str,
     started: Instant,
     interval: Instant,
+    reported: Instant,
     enabled: bool,
     total: u64,
 }
@@ -818,12 +857,21 @@ impl Progress {
             label,
             started: Instant::now(),
             interval: Instant::now(),
+            reported: Instant::now(),
             enabled: io::stderr().is_terminal(),
             total,
         }
     }
 
-    pub fn update(&mut self, n: u64, bytes: u64) {
+    /// Reports a finished frame; fails when the window cancelled the job.
+    pub fn update(&mut self, n: u64, bytes: u64) -> io::Result<()> {
+        crate::worker::check()?;
+        if crate::worker::active()
+            && (n == self.total || self.reported.elapsed().as_millis() >= 200)
+        {
+            crate::worker::progress(self.label, n, self.total, bytes);
+            self.reported = Instant::now();
+        }
         if self.enabled && self.interval.elapsed().as_secs() >= 2 {
             let elapsed = self.started.elapsed().as_secs_f64();
             let eta = if n > 0 && self.total > n {
@@ -842,6 +890,7 @@ impl Progress {
             );
             self.interval = Instant::now();
         }
+        Ok(())
     }
 }
 
@@ -861,8 +910,12 @@ pub fn speed(bytes: u64, seconds: f64) -> String {
     format!("{rate:.1} MB/s")
 }
 
+/// Rows of noise behind the last data cell: two macroblocks.
+const FILLER_ROWS: usize = 32;
+
 pub struct Sink<W> {
     pipe: W,
+    width: usize,
     grid: Vec<u8>,
     pos: usize,
     sent: u64,
@@ -877,6 +930,7 @@ impl<W: Write> Sink<W> {
         let cells = grid.bits() + if chroma { grid.bits() / 2 } else { 0 };
         Self {
             pipe,
+            width: grid.width,
             grid: vec![0; cells],
             pos: 0,
             sent: 0,
@@ -919,13 +973,23 @@ impl<W: Write> Sink<W> {
             .context("could not send frame to FFmpeg")?;
         self.pos = 0;
         self.sent += 1;
-        self.progress.update(self.sent, self.bytes);
+        self.progress.update(self.sent, self.bytes)?;
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
         if self.pos > 0 {
-            self.grid[self.pos..].fill(0);
+            // A border of noise keeps the flat rest away from the data.
+            let border = FILLER_ROWS * self.width;
+            let (noisy, flat) = {
+                let rest = &mut self.grid[self.pos..];
+                let border = border.min(rest.len());
+                rest.split_at_mut(border)
+            };
+            for (cell, noise) in noisy.iter_mut().zip(filler()) {
+                *cell = (noise >> 4) * 17;
+            }
+            flat.fill(0);
             self.flush_frame()?;
         }
         Ok(())
@@ -1165,11 +1229,22 @@ impl<R: Read> Source<R> {
             };
             for chroma in [false, true] {
                 pack_pixels(&image[..TRANSPORT_SIZE * 2], !chroma, &mut head);
-                if let Ok(header) = parse_transport(&head)
-                    && header.compact
-                    && header.cell_bits == 4
-                    && header.chroma == chroma
+                let voted = parse_transport(&head)
+                    .ok()
+                    .filter(|header| header.compact && header.chroma == chroma);
+                let mut found = voted.map(|header| (header.parity, header.protected));
+                let first = TRANSPORT_SIZE * 2..(TRANSPORT_SIZE + crate::ecc::WORD) * 2;
+                if (voted.is_some() || resembles_transport(&head))
+                    && let Some(pixels) = image.get(first)
                 {
+                    let mut word = [0; crate::ecc::WORD];
+                    pack_pixels(pixels, !chroma, &mut word);
+                    let expected = voted.map(|header| header.parity);
+                    if let Some((parity, layout)) = crate::ecc::first_layout(&word, expected) {
+                        found = Some((parity, layout.protected));
+                    }
+                }
+                if let Some((parity, protected)) = found {
                     let pixels = if chroma { image.len() } else { luma_pixels };
                     let mut units = vec![0; pixels / 2];
                     pack_pixels(&image[..pixels], !chroma, &mut units);
@@ -1187,8 +1262,8 @@ impl<R: Read> Source<R> {
                             bytes: 0,
                             progress: Progress::new("Decode", 1),
                         },
-                        header.parity,
-                        header.protected,
+                        parity,
+                        protected,
                     ));
                 }
             }
@@ -1228,7 +1303,7 @@ impl<R: Read> Source<R> {
             self.bytes += self.units.len() as u64;
         }
         self.read += 1;
-        self.progress.update(self.read, self.bytes);
+        self.progress.update(self.read, self.bytes)?;
         self.pos = 0;
         Ok(())
     }

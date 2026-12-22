@@ -23,6 +23,9 @@ pub struct Header {
     /// False for `--no-password` videos: the header carries a plaintext
     /// SHA-256 instead of AES-GCM material.
     pub sealed: bool,
+    /// True when an unencrypted payload was turned into noise with a public
+    /// key; false for the older videos that store it as is.
+    pub scrambled: bool,
 }
 
 impl Header {
@@ -44,6 +47,7 @@ impl Header {
             tag: [0; 16],
             hash: [0; 32],
             sealed: true,
+            scrambled: false,
         })
     }
 
@@ -60,15 +64,16 @@ impl Header {
             tag: [0; 16],
             hash: [0; 32],
             sealed: false,
+            scrambled: true,
         })
     }
 
     pub fn bytes(&self) -> [u8; CRYPTO_SIZE] {
         let mut out = [0u8; CRYPTO_SIZE];
-        out[..9].copy_from_slice(if self.sealed {
-            b"CFVLT001\x01"
-        } else {
-            b"CFVLT001\x00"
+        out[..9].copy_from_slice(match (self.sealed, self.scrambled) {
+            (true, _) => b"CFVLT001\x01",
+            (false, true) => b"CFVLT001\x02",
+            (false, false) => b"CFVLT001\x00",
         });
         out[12..16].copy_from_slice(&self.iterations.to_be_bytes());
         out[16..32].copy_from_slice(&self.salt);
@@ -80,9 +85,10 @@ impl Header {
     }
 
     pub fn parse(bytes: &[u8; CRYPTO_SIZE], size: u64) -> Result<Self> {
-        let sealed = match &bytes[..9] {
-            b"CFVLT001\x01" => true,
-            b"CFVLT001\x00" => false,
+        let (sealed, scrambled) = match &bytes[..9] {
+            b"CFVLT001\x01" => (true, false),
+            b"CFVLT001\x02" => (false, true),
+            b"CFVLT001\x00" => (false, false),
             _ => bail!("invalid encryption header"),
         };
         let iterations = u32_at(bytes, 12);
@@ -104,6 +110,7 @@ impl Header {
             tag: bytes[44..60].try_into().unwrap(),
             hash: bytes[68..100].try_into().unwrap(),
             sealed,
+            scrambled,
         })
     }
 }
@@ -197,26 +204,47 @@ impl Stream {
     }
 }
 
+/// The public key that scrambles `--no-password` payloads. It hides nothing:
+/// video encoders damage flat areas between noise beyond repair, so runs of
+/// equal bytes (programs, disk images) must look like noise as well.
+const SCRAMBLE_KEY: &[u8; 32] = b"file2video: public scramble key.";
+
+fn scrambler() -> ctr::Ctr32BE<Aes256> {
+    let aes = Aes256::new(SCRAMBLE_KEY.into());
+    ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&[0u8; BLOCK]).into()))
+}
+
 /// Integrity-verification companion to [`Stream`] for `--no-password`
-/// videos: passes the plaintext through untouched while computing
-/// the same SHA-256 digest the encrypted stream keeps.
+/// videos: scrambles the plaintext and computes the same SHA-256 digest the
+/// encrypted stream keeps.
 pub struct Plain {
+    /// Absent for older videos, whose payload is stored as is.
+    scrambler: Option<ctr::Ctr32BE<Aes256>>,
     digest: Sha256,
     left: u64,
 }
 
 impl Plain {
-    pub fn new(size: u64) -> Self {
+    pub fn new(header: &Header) -> Self {
         Self {
+            scrambler: header.scrambled.then(scrambler),
             digest: Sha256::new(),
-            left: size,
+            left: header.size,
         }
     }
 
-    pub fn update(&mut self, data: &mut [u8]) -> Result<()> {
+    pub fn update(&mut self, data: &mut [u8], scramble: bool) -> Result<()> {
         let n = data.len() as u64;
         ensure!(n <= self.left, "internal plaintext streaming length error");
-        self.digest.update(data);
+        if scramble {
+            self.digest.update(&*data);
+        }
+        if let Some(scrambler) = &mut self.scrambler {
+            scrambler.apply_keystream(data);
+        }
+        if !scramble {
+            self.digest.update(&*data);
+        }
         self.left -= n;
         Ok(())
     }
@@ -247,9 +275,13 @@ mod tests {
         header.hash = [7; 32];
         let bytes = header.bytes();
         assert_eq!(&bytes[..8], b"CFVLT001");
-        assert_eq!(bytes[8], 0);
+        assert_eq!(bytes[8], 2);
         let parsed = Header::parse(&bytes, 12321)?;
-        assert!(!parsed.sealed);
+        assert!(!parsed.sealed && parsed.scrambled);
+        // Videos from before the scrambling stay readable.
+        header.scrambled = false;
+        let old = Header::parse(&header.bytes(), 12321)?;
+        assert!(!old.sealed && !old.scrambled);
         assert_eq!(parsed.size, 12321);
         assert_eq!(parsed.hash, [7; 32]);
         // The encrypted magic and any other lead-in stay valid only as-is.
@@ -263,27 +295,35 @@ mod tests {
     }
 
     #[test]
-    fn plain_streams_pass_the_plaintext_through() -> Result<()> {
-        let mut data: Vec<u8> = (0..640_000u32).map(|i| (i * 7) as u8).collect();
-        let mut plain = Plain::new(data.len() as u64);
-        for chunk in data.chunks_mut(63) {
-            plain.update(chunk)?;
+    fn plain_streams_restore_the_plaintext_with_and_without_scrambling() -> Result<()> {
+        for scrambled in [true, false] {
+            let original = vec![0u8; 640_000];
+            let mut header = Header::plain(original.len() as u64)?;
+            header.scrambled = scrambled;
+            let mut stored = original.clone();
+            let mut plain = Plain::new(&header);
+            for chunk in stored.chunks_mut(63) {
+                plain.update(chunk, true)?;
+            }
+            header.hash = plain.finish();
+            // Zeros must become noise: about 1 in 256 bytes stays zero.
+            let zeros = stored.iter().filter(|&&byte| byte == 0).count();
+            assert_eq!(zeros < 4000, scrambled);
+            let mut restored = stored.clone();
+            let mut verify = Plain::new(&header);
+            for chunk in restored.chunks_mut(97) {
+                verify.update(chunk, false)?;
+            }
+            verify.verify(&header)?;
+            assert!(restored == original);
+            // One flipped byte must fail the integrity check.
+            stored[123] ^= 1;
+            let mut verify = Plain::new(&header);
+            for chunk in stored.chunks_mut(97) {
+                verify.update(chunk, false)?;
+            }
+            assert!(verify.verify(&header).is_err());
         }
-        let mut header = Header::plain(data.len() as u64)?;
-        header.hash = plain.finish();
-        let mut verify = Plain::new(data.len() as u64);
-        for chunk in data.chunks_mut(97) {
-            verify.update(chunk)?;
-        }
-        verify.verify(&header)?;
-        // One flipped byte must fail the integrity check.
-        let mut flipped = data.clone();
-        flipped[123] ^= 1;
-        let mut verify = Plain::new(data.len() as u64);
-        for chunk in flipped.chunks_mut(97) {
-            verify.update(chunk)?;
-        }
-        assert!(verify.verify(&header).is_err());
         Ok(())
     }
 

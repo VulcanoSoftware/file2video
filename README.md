@@ -1,6 +1,6 @@
 # file2video
 
-command-line tool that turns any file into an encrypted H.264 MP4 video and restores it byte for byte. Encryption is the default and can be turned off with `--no-password`.
+tool that turns any file into an H.264 MP4 video and restores it byte for byte. Double-click it for a simple window, or use it from the command line, where encryption is the default and can be turned off with `--no-password`.
 
 **How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, drawn as cells with 16 brightness levels on video frames (optionally also in the color planes), and encoded with x264 or a hardware GPU encoder. Decoding reverses the process and publishes the output only after the password and integrity checks pass.
 
@@ -44,6 +44,19 @@ Download the archive for your system from [Releases](https://github.com/VulcanoS
 
 The Linux x64 build is made on Ubuntu 22.04 and the Linux ARM64 build on Ubuntu 24.04. On older distributions, [build from source](#build-from-source).
 
+## The window
+
+Double-click `file2video` (or start it without arguments) to use it without a terminal:
+
+- **Create a video:** drop a file on the window, choose *Compact* (smallest video, looks like noise) or *Stealth* (hidden in a video you choose) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
+- **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
+
+You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder; FFmpeg is downloaded when it is missing.
+
+- **Windows:** a console window may flash for a moment, because the same program is also the command-line tool. If SmartScreen appears, choose *More info* → *Run anyway*.
+- **macOS:** allow the unsigned program once with `xattr -d com.apple.quarantine ./file2video`. Finder opens a Terminal window next to it.
+- **Linux:** the window needs X11 or Wayland with OpenGL. Without a screen, the program prints its help instead.
+
 ## Quick start
 
 ```sh
@@ -72,22 +85,22 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--width`, `--height` | `1920`, `1080` | Storage grid that sets the per-frame capacity. Even numbers, at most 8192 per side and 35.4 megapixels, divisible by the block size. The MP4 itself is stored at cell resolution (256×256 or larger, one cell per pixel) and upscaled while viewing. |
 | `--block-size` | `8` | Pixels per bit. One of `8`, `10`, `12`, `16`, `20`. Larger blocks hold less data per frame, so the video gets longer. |
 | `--fps` | `30` | Frames per second (1–60). |
-| `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (6 with `--intra`) because every cell must survive H.264 quantization exactly. |
+| `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (4–5 with `--intra`, and slightly lower for the fastest presets) because every cell must survive H.264 quantization exactly. |
 | `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. Encrypted cells are noise, so from `faster` upwards the CPU encoder skips x264's motion search and lookahead (they cost time without saving bits). `ultrafast` is roughly 2.5x faster than the default for a ~20% larger MP4. |
 | `--chroma` | off | Also store data in the U and V color planes: +50% capacity per frame with about the same compression, so roughly a third fewer frames and a third faster to encode and decode. Verify with `benchmark` or a round trip, since hardware encoders handle color planes differently. |
-| `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 6 to keep the error-correction margin. |
+| `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
 | `--ecc-symbols` | `32` | Reed-Solomon parity bytes per 255-byte codeword (1–127). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
-| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode only the backend and all-intra choice apply. |
+| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | `4` | Stealth mode only: modulation block size (even, 2–16). Smaller blocks carry more data per frame and encode proportionally faster; the default 4 brings a stealth encode close to a normal encode's wall time. Use 6 for maximum robustness against aggressive re-encoding. Block 2 is fragile: the H.264 deblocking filter smooths its 2 px pattern, so it defaults to a lower CRF and does not survive re-encoding. See [Stealth mode](#stealth-mode). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). The modulation levels sit at ±this value around the pair's mean. Higher values make the layer a little more visible but survive aggressive re-encoding (YouTube, streaming platforms) much better; for dense mode use 40–50. See [Stealth mode](#stealth-mode). |
 | `--stealth-dense` | off | Stealth mode only: double the data rate — sixteen modulation levels (four bits per block pair) over the same luma span instead of four levels (two bits). The level spacing narrows, so pair it with a higher `--stealth-intensity` (40+) for aggressive distribution channels. See [Stealth mode](#stealth-mode). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
-`--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (6 with `--intra`). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
+`--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
 
 ### `benchmark [INPUT]`
 
@@ -118,6 +131,7 @@ How it works:
 
 - `benchmark` always writes `file2video-calibration.conf` in the working directory (change the location with `--calibration <PATH>`). It contains one measurement line per backend × mode (frames, payload, encode/decode seconds, MP4 size) plus `failed` lines for the combinations that do not work (for example a GPU driver that is missing).
 - When you run `encode` with `--optimise` and no fresh calibration file exists yet, the tool first calibrates itself: it generates an 8 MiB pseudo-random payload, measures every backend × mode, saves the file, and continues with the winner.
+- With `--stealth`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder, and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
 - You do **not** have to benchmark again every time: the calibration file is reused as long as it is fresh. It records a **fingerprint** of your machine — OS and CPU architecture, CPU model, thread count, GPU names and driver versions, and the FFmpeg version. A hardware upgrade, a GPU driver update, or a different FFmpeg build changes the fingerprint, so the next `--optimise` encode automatically recalibrates once and saves the new results.
 - With `--gpu <backend>` set, `--optimise` only chooses the frame mode (`--intra`/`--chroma`) within that backend; with `--gpu auto` (default) it may also choose between GPU backends and the CPU.
 - Supported but overridden by explicit flags: `--chroma`/`--intra`, when passed, restrict the candidates to those that honour them.
@@ -169,7 +183,7 @@ Other levers, measured on a 1278×720 CPU-only encode of 5 MiB (your numbers var
 - `--preset veryfast` measured 1.35x the wall clock of the default `faster`, `--preset ultrafast` 2.8x. A faster preset means less compression, so the MP4 grows (about +18% for `veryfast`, +90% for `ultrafast`); the data layer itself survives more easily at higher bitrates.
 - A larger `--width`/`--height` does **not** speed a stealth encode up (the pipeline is pixel-bound; upscaling a 720p background to 1080p measured the same wall time for 2.25x the payload). Use it when you want a shorter video, not when you want speed.
 - `--fps` does not change encode or decode time either; it only shortens the video's playback duration (the same 593 frames at 60 fps last half as long and look even more like regular footage).
-- `--optimise smallest` inherits the all-intra choice from cell-format profiles, which is rarely the speed-optimal frame mode for a CRF 18 stealth layer; when stealth speed matters, prefer `--optimise fastest` or drop `--optimise` entirely, and try the explicit `--gpu` backends.
+- `--optimise fastest` measures which preset or GPU encoder is quickest for your background on this machine; `--optimise smallest` finds the one with the smallest MP4.
 
 Combined, `--stealth-block 2 --preset ultrafast --fps 60` measured ~7.5x the old default block 6 on the reference machine, byte-identical round trip. Block 2 only suits gentle channels: the H.264 deblocking filter smooths its 2 px pattern, so its default CRF is 5 lower and a platform that re-encodes the video destroys the layer. Prefer block 4 and probe with a small file when unsure. Use smaller block sizes and faster presets when your distribution channel is gentle (direct file transfer, mild re-encoding); keep `--stealth-block 6` and CRF 18 when the video will be re-encoded aggressively (YouTube, streaming platforms).
 
@@ -189,9 +203,9 @@ Visibility and robustness: the `--stealth-intensity` dial (5–50, default 25) s
 
 Limitations:
 
-- A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply to stealth: the calibrated encoder backend and all-intra choice are used, only its chroma part never is. The profiles were measured on the cell format, so the choice is a hardware-level hint for stealth encodes rather than an exact stealth measurement; a warning says as much, and a `chroma = on` / `optimise = ...` config tuned for cell encodes never blocks a stealth encode.
+- A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply: see [Calibration and automatic optimisation](#calibration-and-automatic-optimisation).
 - `estimate` and `benchmark` have no stealth support; use them in normal mode only.
-- The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. If the opening frames of the video are damaged so badly that anchors or header cannot be parsed, decoding stops; the file payload itself enjoys the full parity budget.
+- The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. The decoder tolerates damage there, because the first codeword repeats every length with error correction. Only when the anchors or that codeword are damaged beyond repair, decoding stops.
 - Capacity per frame is much lower than the cell format (a default block 4 1920×1080 frame holds ~16 KB instead of ~130 KB), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
 
 ### `decode <INPUT> <OUTPUT>`
@@ -340,7 +354,7 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 - **Error correction:** Reed-Solomon (255 bytes per codeword) repairs up to half the parity count in corrupted bytes per codeword, which is 32 bytes at the default of 64. It repairs damaged pixels, not missing frames.
 - **The video is not a backup:** cropping, scaling, trimming, dropped frames or heavy re-encoding (for example by a video platform) can make recovery impossible. Keep the original file.
 - **Encryption (default, optional with `--no-password`):** AES-256-GCM with a key from PBKDF2-HMAC-SHA256 (600,000 iterations by default) and a random salt and nonce per file. The original filename is encrypted along with the data. A wrong password or a damaged video fails authentication, and no output is written.
-- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy.
+- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy. The data is scrambled with a public key, because x264 damages runs of equal bytes (programs, disk images) beyond repair otherwise. Older versions cannot read these videos; videos from older versions still decode.
 - **What is not hidden:** the video visibly shows cells with 16 grey brightness levels, and its length reveals the approximate file size.
 
 ## Build from source

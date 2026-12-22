@@ -22,7 +22,7 @@ HOW_TO = """\
 <details>
 <summary><b>How do I test this?</b></summary>
 
-Extract the archive and open a terminal in the extracted folder.
+Extract the archive and double-click `file2video` to open the window, or open a terminal in the extracted folder for the commands below.
 
 **Windows** (if SmartScreen appears: *More info* → *Run anyway*)
 ```powershell

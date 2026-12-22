@@ -1,0 +1,253 @@
+//! Runs one encode or decode in a separate process and follows its progress.
+//! See `worker.rs` for the other side.
+
+use crate::worker;
+use eframe::egui;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+/// How long a cancelled worker may take to clean up before it is killed.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Frames { done: u64, total: u64 },
+    Measuring { step: u32, steps: u32 },
+    Downloading { bytes: u64 },
+    Done(PathBuf),
+    Log(String),
+    Closed,
+}
+
+fn parse(line: &str) -> Event {
+    let known = || {
+        let mut fields = line.strip_prefix('@')?.split('\t');
+        Some(match fields.next()? {
+            "progress" => {
+                let _label = fields.next()?;
+                Event::Frames {
+                    done: fields.next()?.parse().ok()?,
+                    total: fields.next()?.parse().ok()?,
+                }
+            }
+            "measure" => Event::Measuring {
+                step: fields.next()?.parse().ok()?,
+                steps: fields.next()?.parse().ok()?,
+            },
+            "download" => Event::Downloading {
+                bytes: fields.next()?.parse().ok()?,
+            },
+            "done" => Event::Done(PathBuf::from(fields.next()?)),
+            _ => return None,
+        })
+    };
+    known().unwrap_or_else(|| Event::Log(line.to_owned()))
+}
+
+pub enum Stage {
+    Preparing,
+    Downloading {
+        bytes: u64,
+    },
+    Measuring {
+        step: u32,
+        steps: u32,
+    },
+    Working {
+        fraction: f32,
+        left: Option<Duration>,
+    },
+    Finishing,
+    Cancelling,
+}
+
+pub enum Outcome {
+    Done(PathBuf),
+    Cancelled,
+    Failed { message: String, log: String },
+}
+
+pub struct Job {
+    child: Child,
+    /// Closing this pipe tells the worker to stop and clean up.
+    stdin: Option<ChildStdin>,
+    events: Receiver<Event>,
+    stage: Stage,
+    first_frame: Option<(Instant, u64)>,
+    done: Option<PathBuf>,
+    log: Vec<String>,
+    cancelled: Option<Instant>,
+}
+
+/// Keeps console windows of helper programs from flashing up on Windows.
+pub fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+impl Job {
+    pub fn start(
+        program: &Path,
+        arguments: &[OsString],
+        password: &str,
+        ctx: &egui::Context,
+    ) -> io::Result<Job> {
+        let mut child = hidden(&mut Command::new(program))
+            .args(arguments)
+            .env(worker::VARIABLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        // A worker that already stopped reports why on stderr.
+        let _ = stdin
+            .write_all(password.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush());
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let (sender, events) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let event = match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => Event::Closed,
+                    Ok(_) => parse(String::from_utf8_lossy(&line).trim_end()),
+                };
+                let closed = event == Event::Closed;
+                if sender.send(event).is_err() || closed {
+                    ctx.request_repaint();
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Ok(Job {
+            child,
+            stdin: Some(stdin),
+            events,
+            stage: Stage::Preparing,
+            first_frame: None,
+            done: None,
+            log: Vec::new(),
+            cancelled: None,
+        })
+    }
+
+    pub fn stage(&self) -> &Stage {
+        &self.stage
+    }
+
+    pub fn cancel(&mut self) {
+        if self.cancelled.is_none() {
+            self.stdin = None;
+            self.cancelled = Some(Instant::now());
+            self.stage = Stage::Cancelling;
+        }
+    }
+
+    /// Handles everything the worker reported; returns the outcome once.
+    pub fn poll(&mut self) -> Option<Outcome> {
+        if self
+            .cancelled
+            .is_some_and(|since| since.elapsed() > PATIENCE)
+        {
+            let _ = self.child.kill();
+        }
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Closed => return Some(self.finish()),
+                Event::Done(path) => self.done = Some(path),
+                Event::Log(line) => self.log.push(line),
+                _ if self.cancelled.is_some() => {}
+                Event::Downloading { bytes } => self.stage = Stage::Downloading { bytes },
+                Event::Measuring { step, steps } => {
+                    self.stage = Stage::Measuring { step, steps };
+                }
+                Event::Frames { done, total } => self.frames(done, total),
+            }
+        }
+        None
+    }
+
+    fn frames(&mut self, done: u64, total: u64) {
+        // A decoder that does not know the length yet reports one frame.
+        if total <= 1 {
+            return;
+        }
+        if done >= total {
+            self.stage = Stage::Finishing;
+            return;
+        }
+        let (since, first) = *self.first_frame.get_or_insert((Instant::now(), done));
+        let elapsed = since.elapsed();
+        let left = (done > first && elapsed > Duration::from_secs(2))
+            .then(|| elapsed.mul_f64((total - done) as f64 / (done - first) as f64));
+        self.stage = Stage::Working {
+            fraction: done as f32 / total as f32,
+            left,
+        };
+    }
+
+    fn finish(&mut self) -> Outcome {
+        self.stdin = None;
+        let succeeded = self.child.wait().is_ok_and(|status| status.success());
+        match self.done.take() {
+            Some(path) if succeeded => return Outcome::Done(path),
+            _ if self.cancelled.is_some() => return Outcome::Cancelled,
+            _ => {}
+        }
+        let message = self
+            .log
+            .iter()
+            .rev()
+            .find_map(|line| line.strip_prefix("Error: "))
+            .unwrap_or("file2video stopped unexpectedly")
+            .to_owned();
+        Outcome::Failed {
+            message,
+            log: self.log.join("\n"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, parse};
+    use std::path::PathBuf;
+
+    #[test]
+    fn worker_lines_are_understood() {
+        assert_eq!(
+            parse("@progress\tEncode\t12\t96\t4096"),
+            Event::Frames {
+                done: 12,
+                total: 96
+            }
+        );
+        assert_eq!(
+            parse("@measure\t2\t5"),
+            Event::Measuring { step: 2, steps: 5 }
+        );
+        assert_eq!(parse("@download\t1024"), Event::Downloading { bytes: 1024 });
+        assert_eq!(
+            parse("@done\t/tmp/my video.mp4"),
+            Event::Done(PathBuf::from("/tmp/my video.mp4"))
+        );
+        for other in ["GPU: unknown", "@progress\tEncode\tx", "@future\t1", ""] {
+            assert_eq!(parse(other), Event::Log(other.to_owned()));
+        }
+    }
+}

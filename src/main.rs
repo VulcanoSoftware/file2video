@@ -5,8 +5,10 @@ mod diag;
 mod download;
 mod ecc;
 mod format;
+mod gui;
 mod stealth;
 mod video;
+mod worker;
 
 use calibrate::{Calibration, Target};
 use config::{Config, Profile};
@@ -15,6 +17,7 @@ use video::speed;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video_dimension};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +25,8 @@ use std::time::Instant;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+/// The window recognises this message.
+const PASSWORD_NEEDED: &str = "this video is protected with a password";
 const CHUNK: usize = 256 * 1024;
 const CALIBRATION_PAYLOAD_MIB: u64 = 8;
 const MODES: [(&str, bool, bool); 4] = [
@@ -167,6 +172,13 @@ struct Password {
 }
 
 impl Password {
+    fn none() -> Password {
+        Password {
+            password: None,
+            password_file: None,
+        }
+    }
+
     // Borrows the stored password so a failed regular decode can retry the
     // same credentials in stealth mode.
     fn get(&self, confirm: bool) -> Result<Zeroizing<Vec<u8>>> {
@@ -186,6 +198,9 @@ impl Password {
                 }
             }
             text
+        } else if let Some(typed) = worker::password() {
+            ensure!(!typed.is_empty(), PASSWORD_NEEDED);
+            typed.to_owned()
         } else {
             let typed = Zeroizing::new(rpassword::prompt_password("Password: ")?);
             if confirm {
@@ -272,25 +287,30 @@ impl Encoding {
             grid.bits() >= TRANSPORT_SIZE * 8,
             "the cell video is too small for the video header"
         );
+        let preset = self
+            .preset
+            .clone()
+            .or_else(|| config.preset.clone())
+            .unwrap_or_else(|| preset.to_owned());
+        let intra = self.intra.or(config.intra).unwrap_or(false);
+        let parity = self
+            .ecc_symbols
+            .or(config.ecc_symbols)
+            .map_or(parity, usize::from);
+        let crf = self.crf.or(config.crf).unwrap_or(crf);
         Ok((
             video::Settings {
                 grid,
                 display,
                 fps: self.fps.or(config.fps).unwrap_or(30),
-                crf: self.crf.or(config.crf).unwrap_or(crf),
-                preset: self
-                    .preset
-                    .clone()
-                    .or_else(|| config.preset.clone())
-                    .unwrap_or_else(|| preset.to_owned()),
+                crf: crf.min(video::max_crf(&preset, intra, parity)),
+                preset,
                 cell_bits: 4,
                 compact: true,
                 chroma: self.chroma.or(config.chroma).unwrap_or(false),
-                intra: self.intra.or(config.intra).unwrap_or(false),
+                intra,
             },
-            self.ecc_symbols
-                .or(config.ecc_symbols)
-                .map_or(parity, usize::from),
+            parity,
             self.pbkdf2_iterations
                 .or(config.pbkdf2_iterations)
                 .unwrap_or(600_000),
@@ -325,6 +345,22 @@ fn check_output(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The path itself, or the first `name (2).ext` that does not exist yet.
+fn free_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut free = path.to_owned();
+    let mut number = 2;
+    while fs::symlink_metadata(&free).is_ok() {
+        free = path.with_file_name(format!("{stem} ({number}){extension}"));
+        number += 1;
+    }
+    free
 }
 
 fn publish(file: NamedTempFile, path: &Path) -> Result<()> {
@@ -375,6 +411,7 @@ fn encrypt_stream<R: Read>(
     let mut buffer = Zeroizing::new(vec![0; CHUNK]);
     let mut left = plain_size;
     while left != 0 {
+        worker::check()?;
         let n = left.min(CHUNK as u64) as usize;
         let chunk = &mut buffer[..n];
         source
@@ -400,18 +437,19 @@ fn stage_plain<R: Read>(
     dir: &Path,
 ) -> Result<(crypto::Header, File)> {
     let mut header = crypto::Header::plain(plain_size)?;
-    let mut plain = crypto::Plain::new(plain_size);
+    let mut plain = crypto::Plain::new(&header);
     let mut staged = tempfile::tempfile_in(dir)
         .with_context(|| format!("could not create scratch file in {}", dir.display()))?;
     let mut buffer = Zeroizing::new(vec![0; CHUNK]);
     let mut left = plain_size;
     while left != 0 {
+        worker::check()?;
         let n = left.min(CHUNK as u64) as usize;
         let chunk = &mut buffer[..n];
         source
             .read_exact(chunk)
             .context("could not read input file (it may have shrunk)")?;
-        plain.update(chunk)?;
+        plain.update(chunk, true)?;
         staged
             .write_all(chunk)
             .context("could not stage the file (check free disk space)")?;
@@ -514,7 +552,7 @@ fn encode(
                 break;
             }
             Err(error) => {
-                if round == 0 && replaced {
+                if round == 0 && replaced && !worker::cancelled() {
                     eprintln!(
                         "Warning: the optimised video mode failed ({error:#}); retrying with {} and {}.",
                         original_gpu.short_name(),
@@ -583,6 +621,15 @@ fn write_video<R: Read + Send>(
         Ok(tmp)
     })()
 }
+/// The stealth options of `encode`, before the config defaults apply.
+#[derive(Clone, Copy)]
+struct StealthLayer<'a> {
+    background: &'a Path,
+    block: Option<u16>,
+    intensity: Option<u16>,
+    dense: bool,
+    no_audio: bool,
+}
 
 /// Encodes the file as a faint differential-luma data layer over a looping
 /// background video. Calibration profiles do not apply: the stealth layer is
@@ -592,22 +639,20 @@ fn encode_stealth(
     tools: &video::Tools,
     input: &Path,
     output: &Path,
-    background: &Path,
+    layer: StealthLayer,
     password: Password,
     no_password: bool,
-    stealth_block: Option<u16>,
-    stealth_intensity: Option<u16>,
-    stealth_dense: bool,
-    stealth_no_audio: bool,
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
     // The looping background's audio is muxed into the output by default so
     // the stealth video looks (and sounds) like the original footage; an
     // explicit flag or config default drops it and saves the AAC bitrate.
-    let keep_audio = !(stealth_no_audio || ctx.config.stealth_no_audio == Some(true));
+    let background = layer.background;
+    let keep_audio = !(layer.no_audio || ctx.config.stealth_no_audio == Some(true));
     let block = usize::from(
-        stealth_block
+        layer
+            .block
             .or_else(|| ctx.config.stealth_block.map(|block| block as u16))
             .unwrap_or(u16::try_from(stealth::BLOCK).unwrap()),
     );
@@ -616,22 +661,21 @@ fn encode_stealth(
         "--stealth-block must be an even number of pixels"
     );
     let intensity = i16::try_from(
-        stealth_intensity
+        layer
+            .intensity
             .map(usize::from)
             .or(ctx.config.stealth_intensity)
             .unwrap_or(stealth::INTENSITY as usize),
     )
     .context("--stealth-intensity out of range")?;
-    let symbol_bits = if stealth_dense || ctx.config.stealth_dense == Some(true) {
+    let symbol_bits = if layer.dense || ctx.config.stealth_dense == Some(true) {
         4
     } else {
         2
     };
     // The chroma planes carry the background colours in stealth encoding, so
     // any chroma request (explicit flag or config default) is ignored with a
-    // warning; a config default must never block a stealth encode. An
-    // optimise target is applied instead of refused: the calibrated backend
-    // and all-intra choice transfer, only its chroma part never does.
+    // warning; a config default must never block a stealth encode.
     let chroma_requested = options.chroma.is_some_and(|chroma| chroma)
         || (options.chroma.is_none() && ctx.config.chroma == Some(true));
     if chroma_requested && !ctx.quiet {
@@ -639,13 +683,7 @@ fn encode_stealth(
             "Warning: ignoring the chroma setting; the chroma planes carry the background colours in stealth encoding."
         );
     }
-    let mut tools = tools.clone();
-    let intra = optimise_for_stealth(
-        &mut tools,
-        &options,
-        ctx,
-        options.intra.or(ctx.config.intra).unwrap_or(false),
-    );
+    let intra = options.intra.or(ctx.config.intra).unwrap_or(false);
     let (bg_width, bg_height) = tools
         .dimensions(background)
         .context("could not probe the stealth background video")?;
@@ -673,10 +711,8 @@ fn encode_stealth(
     // Without an explicit choice, never pick a quality that this layer's
     // level spacing is known not to survive.
     let safe_crf = stealth::safe_crf(&geometry, parity, intra);
-    let crf = options
-        .crf
-        .or(ctx.config.crf)
-        .unwrap_or_else(|| safe_crf.min(18));
+    let fixed_crf = options.crf.or(ctx.config.crf);
+    let crf = fixed_crf.unwrap_or_else(|| safe_crf.min(18));
     let iterations = options
         .pbkdf2_iterations
         .or(ctx.config.pbkdf2_iterations)
@@ -704,7 +740,28 @@ fn encode_stealth(
         dir,
     )?;
     drop(password);
-    staged.rewind()?;
+    let configured = StealthEncoder {
+        gpu: tools.gpu,
+        preset,
+        crf,
+    };
+    let fixed_preset = options.preset.is_some() || ctx.config.preset.is_some();
+    let measured = optimise_for_stealth(
+        tools,
+        layer,
+        &options,
+        &StealthProbe {
+            geometry: &geometry,
+            fps,
+            parity,
+            intra,
+            configured: &configured,
+            fixed_preset,
+            fixed_crf: fixed_crf.is_some(),
+        },
+        ctx,
+    )?;
+    let crf = measured.as_ref().unwrap_or(&configured).crf;
     let frames = (8 + TRANSPORT_SIZE as u64 + layout.protected - ECC_SIZE as u64)
         .div_ceil(u64::try_from(geometry.frame_bytes()).context("frame capacity overflow")?);
     if !ctx.quiet {
@@ -737,30 +794,343 @@ fn encode_stealth(
         }
     }
     let crypto_header = header.bytes();
-    let mut stream = crypto_header.as_slice().chain(&mut staged);
-    let tmp = stealth::encode(
-        &tools,
-        background,
-        &stealth::StealthSettings {
-            width,
-            height,
-            rescale: width != bg_width || height != bg_height,
-            block,
-            symbol_bits,
-            intensity,
-            fps,
-            crf,
-            preset,
-            intra,
-            audio: keep_audio,
-            parity,
+    let mut write = |encoder: &StealthEncoder| {
+        staged.rewind()?;
+        let mut stream = crypto_header.as_slice().chain(&mut staged);
+        stealth::encode(
+            &video::Tools {
+                gpu: encoder.gpu,
+                ..tools.clone()
+            },
+            background,
+            &stealth::StealthSettings {
+                width,
+                height,
+                rescale: width != bg_width || height != bg_height,
+                block,
+                symbol_bits,
+                intensity,
+                fps,
+                crf: encoder.crf,
+                preset: encoder.preset.clone(),
+                intra,
+                audio: keep_audio,
+                parity,
+            },
+            layout,
+            dir,
+            &mut stream,
+        )
+    };
+    let tmp = match &measured {
+        None => write(&configured)?,
+        Some(best) => match write(best) {
+            Err(error) if !worker::cancelled() => {
+                eprintln!(
+                    "Warning: the optimised encoder failed ({error:#}); retrying with {} {}.",
+                    configured.gpu.short_name(),
+                    configured.preset
+                );
+                write(&configured)?
+            }
+            result => result?,
         },
-        layout,
-        dir,
-        &mut stream,
-    )?;
+    };
     publish(tmp, output)?;
     Ok(frames)
+}
+
+/// The part of a stealth encode that `--optimise` may choose.
+#[derive(Clone, Debug)]
+struct StealthEncoder {
+    gpu: video::Gpu,
+    preset: String,
+    crf: u8,
+}
+
+/// What stays the same while `--optimise` compares encoders.
+struct StealthProbe<'a> {
+    geometry: &'a stealth::Geometry,
+    fps: u8,
+    parity: usize,
+    intra: bool,
+    configured: &'a StealthEncoder,
+    fixed_preset: bool,
+    fixed_crf: bool,
+}
+
+/// Names a stealth profile in the calibration file: every setting besides the
+/// encoder that decides speed, size or readability. The background counts by
+/// content, because busy footage compresses very differently from calm footage.
+fn stealth_profile(background: &Path, probe: &StealthProbe, threads: usize) -> Result<String> {
+    const SAMPLE: u64 = 1024 * 1024;
+    let mut file = File::open(background)?;
+    let length = file.metadata()?.len();
+    let mut start = Vec::new();
+    Read::by_ref(&mut file)
+        .take(SAMPLE)
+        .read_to_end(&mut start)?;
+    let mut hash = Sha256::new();
+    hash.update(length.to_le_bytes());
+    hash.update(&start);
+    file.seek(std::io::SeekFrom::Start(length.saturating_sub(SAMPLE)))?;
+    start.clear();
+    file.take(SAMPLE).read_to_end(&mut start)?;
+    hash.update(&start);
+    let background: String = hash.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let geometry = probe.geometry;
+    let fixed = |fixed: bool, value: &dyn std::fmt::Display| {
+        if fixed {
+            value.to_string()
+        } else {
+            "any".to_owned()
+        }
+    };
+    Ok(format!(
+        "{}x{} block={} bits={} intensity={} parity={} fps={} intra={} threads={threads} gpu={} preset={} crf={} background={background}",
+        geometry.width,
+        geometry.height,
+        geometry.block,
+        geometry.symbol_bits,
+        geometry.intensity,
+        probe.parity,
+        probe.fps,
+        u8::from(probe.intra),
+        probe.configured.gpu.short_name(),
+        fixed(probe.fixed_preset, &probe.configured.preset),
+        fixed(probe.fixed_crf, &probe.configured.crf),
+    ))
+}
+
+/// Measures real stealth encodes over the user's own background with every
+/// usable encoder and a range of presets, and returns the best one that
+/// restored its payload exactly. The layer itself (block size, intensity,
+/// density) is never changed: it decides how visible and robust the video is.
+/// `None` keeps the configured encoder.
+fn optimise_for_stealth(
+    tools: &video::Tools,
+    layer: StealthLayer,
+    options: &Encoding,
+    probe: &StealthProbe,
+    ctx: &Ctx,
+) -> Result<Option<StealthEncoder>> {
+    let target = options.optimise_target(ctx.config);
+    if target == Target::Off {
+        return Ok(None);
+    }
+    let fingerprint = diag::fingerprint(&tools.ffmpeg);
+    let profile = stealth_profile(layer.background, probe, tools.threads)?;
+    let mut calibration = match Calibration::load(ctx.calibration) {
+        Ok(Some(saved)) if saved.is_fresh(&fingerprint) => saved,
+        _ => Calibration::new(fingerprint),
+    };
+    if calibration.choose_stealth(target, &profile).is_none() {
+        let rows = measure_stealth(tools, layer, options, probe, &profile, ctx);
+        worker::check()?;
+        calibration.set_stealth(&profile, &rows?);
+        if let Err(error) = calibration.save(ctx.calibration) {
+            eprintln!(
+                "Warning: the calibration could not be saved ({error:#}); the results are used for this run only."
+            );
+        }
+    }
+    let Some(best) = calibration.choose_stealth(target, &profile) else {
+        eprintln!(
+            "Warning: no measured encoder restored this stealth layer; keeping the configured settings."
+        );
+        return Ok(None);
+    };
+    let result = &best.result;
+    eprintln!(
+        "Optimised for {}: {} with preset {} and CRF {} ({:.1}s per MiB, video {:.1}x the file size in the measurement).",
+        target.label(),
+        result.backend,
+        best.preset,
+        best.crf,
+        (result.encode_s + result.decode_s) * 1_048_576.0 / result.payload.max(1) as f64,
+        result.mp4 as f64 / result.payload.max(1) as f64,
+    );
+    Ok(
+        video::Gpu::from_name(&result.backend).map(|gpu| StealthEncoder {
+            gpu,
+            preset: best.preset.clone(),
+            crf: best.crf,
+        }),
+    )
+}
+
+fn measure_stealth(
+    tools: &video::Tools,
+    layer: StealthLayer,
+    options: &Encoding,
+    probe: &StealthProbe,
+    profile: &str,
+    ctx: &Ctx,
+) -> Result<Vec<calibrate::Stealth>> {
+    // Enough frames for a stable size and speed, few enough to stay quick.
+    const FRAMES: usize = 96;
+    const CPU_PRESETS: [&str; 5] = ["ultrafast", "veryfast", "faster", "medium", "slow"];
+    // Hardware encoders fold the x264 names into about three speeds.
+    const GPU_PRESETS: [&str; 3] = ["ultrafast", "medium", "slow"];
+
+    let configured = probe.configured;
+    let mut candidates: Vec<(StealthEncoder, Option<u8>)> = Vec::new();
+    let backends = match configured.gpu {
+        video::Gpu::Auto => {
+            let mut backends = tools.available_backends();
+            backends.push(video::Gpu::Off);
+            backends
+        }
+        fixed => vec![fixed],
+    };
+    for gpu in backends {
+        let hardware = gpu != video::Gpu::Off;
+        if hardware && !tools.usable(gpu) {
+            continue;
+        }
+        let presets = match (probe.fixed_preset, hardware) {
+            (true, _) => &[configured.preset.as_str()][..],
+            (false, true) => &GPU_PRESETS,
+            (false, false) => &CPU_PRESETS,
+        };
+        for preset in presets {
+            // The safe CRF was measured with x264. Give other encoders some
+            // margin, and one more try when that was still too lossy.
+            let (crf, retry) = if hardware && !probe.fixed_crf {
+                let crf = configured.crf.saturating_sub(2);
+                (crf, Some(crf.saturating_sub(4)))
+            } else {
+                let retry = (!probe.fixed_crf).then(|| configured.crf.saturating_sub(3));
+                (configured.crf, retry)
+            };
+            let encoder = StealthEncoder {
+                gpu,
+                preset: (*preset).to_owned(),
+                crf,
+            };
+            candidates.push((encoder, retry));
+        }
+    }
+
+    let temp = tempfile::tempdir().context("could not create a calibration directory")?;
+    let payload = temp.path().join("payload.bin");
+    let bytes = (FRAMES * probe.geometry.frame_bytes() * (255 - probe.parity) / 255) as u64;
+    generate_bytes(&payload, bytes)?;
+    eprintln!(
+        "Measuring {} encoders with this background (once per background and layer)...",
+        candidates.len()
+    );
+    let quiet = Ctx {
+        config: ctx.config,
+        calibration: ctx.calibration,
+        quiet: true,
+    };
+    let measuring = worker::Measuring::start();
+    let run = |encoder: &StealthEncoder, name: usize| -> Result<calibrate::Stealth> {
+        let run_tools = video::Tools {
+            gpu: encoder.gpu,
+            ..tools.clone()
+        };
+        let mut settings = options.clone();
+        settings.optimise = Some(Target::Off);
+        settings.preset = Some(encoder.preset.clone());
+        settings.crf = Some(encoder.crf);
+        let video_path = temp.path().join(format!("{name}-{}.mp4", encoder.crf));
+        let restored = video_path.with_extension("bin");
+        let started = Instant::now();
+        let frames = encode_stealth(
+            &run_tools,
+            &payload,
+            &video_path,
+            StealthLayer {
+                no_audio: true,
+                ..layer
+            },
+            Password::none(),
+            true,
+            settings,
+            &quiet,
+        )?;
+        let encode_s = started.elapsed().as_secs_f64();
+        let mp4 = fs::metadata(&video_path)?.len();
+        let started = Instant::now();
+        let (width, height) = (probe.geometry.width, probe.geometry.height);
+        decode_stealth(
+            &run_tools,
+            &video_path,
+            &restored,
+            &Password::none(),
+            &DecodeOptions {
+                restore_name: false,
+                width: None,
+                height: None,
+                block: None,
+                strict: true,
+            },
+            width,
+            height,
+            temp.path(),
+            false,
+        )?;
+        let decode_s = started.elapsed().as_secs_f64();
+        ensure!(
+            files_equal(&payload, &restored)?,
+            "the restored payload differs"
+        );
+        let _ = fs::remove_file(&video_path);
+        let _ = fs::remove_file(&restored);
+        Ok(calibrate::Stealth {
+            profile: profile.to_owned(),
+            preset: encoder.preset.clone(),
+            crf: encoder.crf,
+            result: calibrate::Measurement {
+                backend: encoder.gpu.short_name().to_owned(),
+                intra: probe.intra,
+                chroma: false,
+                frames,
+                payload: bytes,
+                encode_s,
+                decode_s,
+                mp4,
+            },
+        })
+    };
+    let mut rows = Vec::new();
+    let total = candidates.len();
+    for (index, (mut encoder, retry)) in candidates.into_iter().enumerate() {
+        measuring.step(index + 1, total);
+        let mut outcome = run(&encoder, index);
+        worker::check()?;
+        if let (Err(_), Some(crf)) = (&outcome, retry) {
+            encoder.crf = crf;
+            outcome = run(&encoder, index);
+            worker::check()?;
+        }
+        let name = format!(
+            "{} {} CRF {}",
+            encoder.gpu.short_name(),
+            encoder.preset,
+            encoder.crf
+        );
+        match outcome {
+            Ok(row) => {
+                let result = &row.result;
+                eprintln!(
+                    "  [{}/{total}] {name}: {:.1}s encode, {:.1}s decode, {:.1}x size",
+                    index + 1,
+                    result.encode_s,
+                    result.decode_s,
+                    result.mp4 as f64 / bytes as f64
+                );
+                rows.push(row);
+            }
+            Err(error) => eprintln!("  [{}/{total}] {name}: not usable ({error:#})", index + 1),
+        }
+    }
+    Ok(rows)
 }
 
 fn quick_calibration(tools: &video::Tools, options: &Encoding, ctx: &Ctx) -> Result<Calibration> {
@@ -772,8 +1142,9 @@ fn quick_calibration(tools: &video::Tools, options: &Encoding, ctx: &Ctx) -> Res
         CALIBRATION_PAYLOAD_MIB
     );
     let bytes = regular_file_len(fs::metadata(&payload)?)?;
-    let rows = run_matrix(tools, &payload, bytes, options, ctx);
-    let calibration = calibration_from(diag::fingerprint(&tools.ffmpeg), &rows);
+    let rows = run_matrix(tools, &payload, bytes, options, true, ctx);
+    worker::check()?;
+    let calibration = calibration_from(diag::fingerprint(&tools.ffmpeg), &rows, ctx.calibration);
     if let Err(error) = calibration.save(ctx.calibration) {
         eprintln!(
             "Warning: the calibration could not be saved ({error:#}); the results are used for this run only."
@@ -800,7 +1171,7 @@ fn apply_optimisation(
     }
     let fingerprint = diag::fingerprint(&tools.ffmpeg);
     let calibration = match Calibration::load(ctx.calibration) {
-        Ok(Some(saved)) if saved.is_fresh(&fingerprint) => saved,
+        Ok(Some(saved)) if saved.is_fresh(&fingerprint) && saved.has_cells() => saved,
         _ => match quick_calibration(tools, options, ctx) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -852,80 +1223,6 @@ fn apply_optimisation(
     }
 }
 
-/// Applies the optimisation target to a stealth encode instead of refusing
-/// it: the calibrated backend and all-intra choice transfer to the stealth
-/// layer. Only the chroma frame mode never applies there, because the
-/// chroma planes carry the background colours. The profiles are measured on
-/// the cell format, so the choice is a hardware-level hint rather than an
-/// exact stealth measurement; the warning says as much. Returns the
-/// all-intra choice for the stealth encode.
-fn optimise_for_stealth(
-    tools: &mut video::Tools,
-    options: &Encoding,
-    ctx: &Ctx,
-    fallback_intra: bool,
-) -> bool {
-    let target = options.optimise_target(ctx.config);
-    if target == Target::Off {
-        return fallback_intra;
-    }
-    if !ctx.quiet {
-        eprintln!(
-            "Warning: the optimise profiles are calibrated on the cell format; for stealth encoding only the measured backend and all-intra choice apply (the chroma mode never does)."
-        );
-        eprintln!("Optimising video encoding for {}...", target.label());
-    }
-    let fingerprint = diag::fingerprint(&tools.ffmpeg);
-    let calibration = match Calibration::load(ctx.calibration) {
-        Ok(Some(saved)) if saved.is_fresh(&fingerprint) => saved,
-        _ => match quick_calibration(tools, options, ctx) {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                eprintln!(
-                    "Warning: calibration failed ({error:#}); using the configured settings."
-                );
-                return fallback_intra;
-            }
-        },
-    };
-    let chosen = match calibration.choose(
-        target,
-        forced_backend(tools.gpu),
-        options.intra,
-        // Candidates that store data in the chroma planes cannot apply.
-        Some(false),
-    ) {
-        Some(chosen) => chosen,
-        None => {
-            if !ctx.quiet {
-                eprintln!(
-                    "No measured candidate matches the configured settings; keeping {} {}.",
-                    tools.gpu.short_name(),
-                    mode_name(fallback_intra, false)
-                );
-            }
-            return fallback_intra;
-        }
-    };
-    if !ctx.quiet {
-        eprintln!(
-            "Using {}{} for this machine ({:.2}s per {:.0} MiB, {:.0}% file size in the benchmark).",
-            chosen.backend,
-            match mode_name(chosen.intra, chosen.chroma) {
-                "base" => String::new(),
-                label => format!(" {label}"),
-            },
-            chosen.encode_s + chosen.decode_s,
-            chosen.payload as f64 / (1024.0 * 1024.0),
-            (chosen.mp4 as f64 / chosen.payload.max(1) as f64) * 100.0
-        );
-    }
-    if let Some(backend) = video::Gpu::from_name(&chosen.backend) {
-        tools.gpu = backend;
-    }
-    chosen.intra
-}
-
 fn restorable_name(name: &str) -> Result<&str> {
     ensure!(
         name != "."
@@ -965,6 +1262,8 @@ struct DecodeOptions {
     width: Option<usize>,
     height: Option<usize>,
     block: Option<usize>,
+    /// Stealth: fail instead of repairing with second readings.
+    strict: bool,
 }
 
 const NOT_A_FILE2VIDEO_VIDEO: &str = "not a file2video video; wrong layout or damaged first frame";
@@ -1071,6 +1370,7 @@ fn decode_stealth(
         .take()
         .context("missing FFmpeg stdout")?;
     let mut reader = stealth::Reader::open(video::Prefetch::new(pipe), width, height)?;
+    reader.strict = options.strict;
     let parity = reader.parity();
     let protected = reader.protected();
     let codec = ecc::Codec::new(parity);
@@ -1106,7 +1406,7 @@ fn decrypt_staged<R: ecc::Reread>(
         let password = password.get(false)?;
         Unseal::Sealed(Box::new(crypto::Stream::new(&header, &password)))
     } else {
-        Unseal::Plain(crypto::Plain::new(header.size))
+        Unseal::Plain(Box::new(crypto::Plain::new(&header)))
     };
     let mut tmp = temporary(dir)?;
     let mut buffer = Zeroizing::new(vec![0; CHUNK]);
@@ -1136,14 +1436,14 @@ fn decrypt_staged<R: ecc::Reread>(
 
 enum Unseal {
     Sealed(Box<crypto::Stream>),
-    Plain(crypto::Plain),
+    Plain(Box<crypto::Plain>),
 }
 
 impl Unseal {
     fn update(&mut self, data: &mut [u8]) -> Result<()> {
         match self {
             Unseal::Sealed(crypto) => crypto.update(data, false),
-            Unseal::Plain(plain) => plain.update(data),
+            Unseal::Plain(plain) => plain.update(data, false),
         }
     }
 
@@ -1163,7 +1463,15 @@ fn destination_for(
     restore_name: bool,
 ) -> Result<PathBuf> {
     match (name, is_dir, restore_name) {
-        (Some(name), true, _) | (Some(name), _, true) => Ok(dir.join(restorable_name(&name)?)),
+        (Some(name), true, _) | (Some(name), _, true) => {
+            let path = dir.join(restorable_name(&name)?);
+            // The window cannot know the stored name before the work is done.
+            Ok(if worker::active() {
+                free_path(&path)
+            } else {
+                path
+            })
+        }
         (None, true, _) => bail!("video has no stored filename; specify an output filename"),
         _ => Ok(output.to_owned()),
     }
@@ -1175,7 +1483,7 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
     if target != Target::Off {
         let fingerprint = diag::fingerprint(&tools.ffmpeg);
         optimise_note = Some(match Calibration::load(ctx.calibration) {
-            Ok(Some(saved)) if saved.is_fresh(&fingerprint) => {
+            Ok(Some(saved)) if saved.is_fresh(&fingerprint) && saved.has_cells() => {
                 let forced = forced_backend(tools.gpu);
                 match saved.choose(target, forced, options.intra, options.chroma) {
                     Some(measurement) => format!(
@@ -1188,6 +1496,7 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
                 }
             }
             Ok(None) => "The calibration file does not exist yet; run `file2video benchmark` to measure this machine.".to_owned(),
+            Ok(Some(saved)) if !saved.has_cells() => "The regular format was not measured yet; run `file2video benchmark` to measure this machine.".to_owned(),
             Ok(Some(_)) => "The calibration file refers to other hardware; run `file2video benchmark` to measure this machine again.".to_owned(),
             Err(error) => format!(
                 "The calibration file could not be read ({error:#}); run `file2video benchmark` to recreate it."
@@ -1249,7 +1558,10 @@ fn forced_backend(gpu: video::Gpu) -> Option<&'static str> {
 
 fn generate_payload(path: &Path, mib: u64) -> Result<u64> {
     ensure!(mib > 0, "--size must be positive");
-    let bytes = mib.saturating_mul(1024 * 1024);
+    generate_bytes(path, mib.saturating_mul(1024 * 1024))
+}
+
+fn generate_bytes(path: &Path, bytes: u64) -> Result<u64> {
     let mut state = 0x243f_6a88_85a3_08d3u64;
     let mut file =
         File::create(path).with_context(|| format!("could not create {}", path.display()))?;
@@ -1320,12 +1632,14 @@ fn backend_list(tools: &video::Tools) -> Vec<(&'static str, video::Gpu)> {
 
 /// Encodes and decodes the payload with every backend x frame-mode
 /// combination, returning one row per combination. This is the shared engine
-/// for `benchmark` and for the automatic calibration inside `encode`.
+/// for `benchmark` and for the automatic calibration inside `encode`, which
+/// skips hardware encoders that do not work here instead of listing them.
 fn run_matrix(
     tools: &video::Tools,
     payload: &Path,
     bytes: u64,
     base: &Encoding,
+    skip_broken: bool,
     ctx: &Ctx,
 ) -> Vec<Row> {
     let quiet = Ctx {
@@ -1338,7 +1652,13 @@ fn run_matrix(
         Err(_) => return Vec::new(),
     };
     let mut rows = Vec::new();
-    for (name, gpu) in backend_list(tools) {
+    let mut backends = backend_list(tools);
+    if skip_broken {
+        backends.retain(|&(_, gpu)| gpu == video::Gpu::Off || tools.usable(gpu));
+    }
+    let steps = backends.len() * MODES.len();
+    let measuring = worker::Measuring::start();
+    for (name, gpu) in backends {
         let run_tools = video::Tools {
             ffmpeg: tools.ffmpeg.clone(),
             ffprobe: tools.ffprobe.clone(),
@@ -1346,6 +1666,10 @@ fn run_matrix(
             gpu,
         };
         for (_, intra, chroma) in MODES {
+            if worker::cancelled() {
+                return rows;
+            }
+            measuring.step(rows.len() + 1, steps);
             let mut bench = base.clone();
             bench.optimise = Some(Target::Off);
             bench.intra = Some(intra);
@@ -1379,6 +1703,7 @@ fn run_matrix(
                         width: None,
                         height: None,
                         block: None,
+                        strict: false,
                     },
                 )
                 .map(|_| {
@@ -1462,8 +1787,15 @@ fn as_table(rows: &[Row], bytes: u64) {
     }
 }
 
-fn calibration_from(fingerprint: String, rows: &[Row]) -> Calibration {
+/// The new results of the cell format, next to the stealth results that this
+/// machine already saved.
+fn calibration_from(fingerprint: String, rows: &[Row], saved: &Path) -> Calibration {
     let mut calibration = Calibration::new(fingerprint);
+    if let Ok(Some(saved)) = Calibration::load(saved)
+        && saved.is_fresh(&calibration.fingerprint)
+    {
+        calibration.stealth = saved.stealth;
+    }
     for row in rows {
         match row {
             Row::Measured(measurement) => calibration.measurements.push(measurement.clone()),
@@ -1509,9 +1841,9 @@ fn benchmark(
         "MP4",
         "Result"
     );
-    let rows = run_matrix(tools, &payload, bytes, &options, ctx);
+    let rows = run_matrix(tools, &payload, bytes, &options, false, ctx);
     as_table(&rows, bytes);
-    calibration_from(diag::fingerprint(&tools.ffmpeg), &rows)
+    calibration_from(diag::fingerprint(&tools.ffmpeg), &rows, ctx.calibration)
         .save(ctx.calibration)
         .with_context(|| format!("could not save {}", ctx.calibration.display()))?;
     eprintln!(
@@ -1546,6 +1878,8 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> PathBuf {
     }
     match download::install() {
         Ok(path) => path,
+        // Not a failed download; the job itself stops at its first check.
+        Err(_) if worker::cancelled() => default,
         Err(error) => {
             eprintln!("Warning: {error:#}. Continuing with {}.", default.display());
             default
@@ -1555,6 +1889,7 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> PathBuf {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    worker::attach()?;
     let config = Config::load(cli.config.as_deref())?;
     let threads = cli.threads.or(config.threads).unwrap_or(0);
     let calibration = cli
@@ -1600,13 +1935,15 @@ fn run() -> Result<()> {
                     &tools,
                     &input,
                     &output,
-                    &background,
+                    StealthLayer {
+                        background: &background,
+                        block: stealth_block,
+                        intensity: stealth_intensity,
+                        dense: stealth_dense,
+                        no_audio: stealth_no_audio,
+                    },
                     password,
                     no_password,
-                    stealth_block,
-                    stealth_intensity,
-                    stealth_dense,
-                    stealth_no_audio,
                     settings,
                     &ctx,
                 )?,
@@ -1620,6 +1957,7 @@ fn run() -> Result<()> {
                     &ctx,
                 )?,
             };
+            worker::send("done", &[&output.display()]);
             eprintln!(
                 "Wrote {} frames in {} in {:.2}s.",
                 frames,
@@ -1646,8 +1984,10 @@ fn run() -> Result<()> {
                     width,
                     height,
                     block: block_size,
+                    strict: false,
                 },
             )?;
+            worker::send("done", &[&done.display()]);
             eprintln!(
                 "Restored {} in {:.2}s.",
                 done.display(),
@@ -1664,7 +2004,32 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// The window opens without arguments (a double click) or with just the full
+/// path of a file (a file dropped on the program, or "Open with").
+fn window_file(arguments: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
+    match arguments {
+        [] => Some(None),
+        [file] => {
+            let file = PathBuf::from(file);
+            (file.is_absolute() && file.is_file()).then_some(Some(file))
+        }
+        _ => None,
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(file) = window_file(&arguments) {
+        let Err(error) = gui::run(file) else {
+            return std::process::ExitCode::SUCCESS;
+        };
+        #[cfg(windows)]
+        gui::report_failure(&error);
+        // Without a screen, for example over SSH, show how to use the tool.
+        eprintln!("The window could not be opened: {error}\n");
+        let _ = <Cli as clap::CommandFactory>::command().print_help();
+        return std::process::ExitCode::from(2);
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

@@ -55,11 +55,6 @@
       toast("Incompatible options",
         "--chroma cannot be combined with --stealth: the chroma planes carry the background colours in stealth encoding. I turned --chroma back off for you.");
     }
-    if (bStealth() && bVal("b-optimise") !== "") {
-      bEl("b-optimise").value = "";
-      toast("Incompatible options",
-        "--optimise cannot be combined with --stealth: the calibration profiles only cover the cell format. Pick --gpu and --intra yourself instead; the advice panel proposes them from your priorities.");
-    }
     if (bEl("b-no-password").checked && (bVal("b-password") || bVal("b-password-file"))) {
       const message = "--no-password cannot be combined with a password: either encrypt with --password/--password-file or store the file unprotected, never both. I reset the option that caused it.";
       if (changedId === "b-no-password" || !changedId) {
@@ -85,7 +80,6 @@
   function applyAvailability() {
     const stealth = bStealth();
     bEl("b-chroma").disabled = stealth;
-    bEl("b-optimise").disabled = stealth;
     bEl("b-block-size").disabled = stealth;
     ["b-stealth", "b-stealth-block", "b-stealth-intensity", "b-stealth-dense", "b-stealth-no-audio", "b-bg-file"]
       .forEach((id) => { bEl(id).disabled = !stealth; });
@@ -374,7 +368,7 @@
     if (bNum("b-pbkdf2") !== null) parts.push("--pbkdf2-iterations " + bNum("b-pbkdf2"));
     if (bVal("b-gpu")) parts.push("--gpu " + bVal("b-gpu"));
     if (bNum("b-threads") !== null) parts.push("--threads " + bNum("b-threads"));
-    if (bVal("b-optimise") && !bStealth()) parts.push("--optimise " + bVal("b-optimise"));
+    if (bVal("b-optimise")) parts.push("--optimise " + bVal("b-optimise"));
     if (bEl("b-no-password").checked) {
       parts.push("--no-password");
     } else if (bVal("b-password-file")) {

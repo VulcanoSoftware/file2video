@@ -1,10 +1,11 @@
 //! Systematic RS(255,k), GF(256) polynomial 0x11d, roots alpha^0..alpha^(parity-1).
+use crate::format::{ECC_SIZE, Layout, filler};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::io::Read;
 use std::sync::mpsc;
 
-const WORD: usize = 255;
+pub const WORD: usize = 255;
 const STATE: usize = 128;
 const BATCH: usize = 4096;
 /// The most coded bytes one read of [`Reader`] covers.
@@ -121,6 +122,20 @@ impl Field {
     }
 }
 
+/// Finds the parity count and layout of a compact stream in its first
+/// codeword. Unlike the transport header that word is error-corrected and
+/// repeats every length, so a match is certain. `expected` is tried first.
+pub fn first_layout(word: &[u8], expected: Option<usize>) -> Option<(usize, Layout)> {
+    expected.into_iter().chain(1..=127).find_map(|parity| {
+        let codec = Codec::new(parity);
+        let mut plain = vec![0; codec.k()];
+        codec.decode_word(word, &mut plain).ok()?;
+        let header = plain.first_chunk::<ECC_SIZE>()?;
+        let layout = Layout::from_header(header, parity, true).ok()?;
+        Some((parity, layout))
+    })
+}
+
 /// A coded stream that can read recent bytes again with other decision
 /// thresholds. Reed-Solomon recognises the reading that is right.
 pub trait Reread: Read {
@@ -211,7 +226,9 @@ impl Codec {
             .for_each(|(word, data)| {
                 let (stored, parity) = word.split_at_mut(self.k());
                 stored[..data.len()].copy_from_slice(data);
-                stored[data.len()..].fill(0);
+                for (cell, noise) in stored[data.len()..].iter_mut().zip(filler()) {
+                    *cell = noise;
+                }
                 parity.copy_from_slice(&self.parity(stored)[..self.parity]);
             });
     }
@@ -454,8 +471,12 @@ mod tests {
             let input: Vec<u8> = (0..codec.k() - 3)
                 .map(|i| (i * i + 131 * p) as u8)
                 .collect();
-            let mut padded = input.clone();
-            padded.resize(codec.k(), 0);
+            let padded: Vec<u8> = input
+                .iter()
+                .copied()
+                .chain(filler())
+                .take(codec.k())
+                .collect();
             let mut actual = [0u8; WORD];
             codec.encode_batch(&input, &mut actual);
             let reference = reed_solomon::Encoder::new(p).encode(&padded);
@@ -553,7 +574,7 @@ mod tests {
                     out.copy_from_slice(&self.good[start..start + out.len()]);
                 } else {
                     // Not zeros: an all-zero word is a valid codeword.
-                    out.iter_mut().zip(1..).for_each(|(byte, i)| *byte = i);
+                    out.iter_mut().zip(1..=255).for_each(|(byte, i)| *byte = i);
                 }
                 attempt <= 2
             }

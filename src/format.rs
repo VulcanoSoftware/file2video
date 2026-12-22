@@ -77,6 +77,7 @@ pub fn video_dimension(cells: usize) -> usize {
 }
 
 /// Parsed and majority-voted first bytes of the transport header.
+#[derive(Clone, Copy, Debug)]
 pub struct Transport {
     pub width: usize,
     pub height: usize,
@@ -88,8 +89,6 @@ pub struct Transport {
     pub chroma: bool,
     /// Stealth only: modulation bits per block pair (0 = not recorded).
     pub symbol_bits: u8,
-    /// Stealth only: the outer luma level of the data layer (0 = not recorded).
-    pub intensity: u8,
 }
 
 pub fn transport(
@@ -123,6 +122,20 @@ pub fn transport(
     out
 }
 
+/// Whether damaged data still looks like the start of a transport header.
+pub fn resembles_transport(data: &[u8]) -> bool {
+    const MAGIC: &[u8; 8] = b"CFVID001";
+    let wrong: u32 = data
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .flat_map(|copy| copy.iter().zip(MAGIC))
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum();
+    // Random data gets about half of the 448 bits wrong.
+    data.len() >= TRANSPORT_SIZE && wrong < 100
+}
+
 /// A stealth transport header: records the modulation depth (bits per block
 /// pair) and intensity (the data layer's outer luma level) next to the
 /// shared layout fields so a blind decoder can rebuild the exact geometry.
@@ -141,7 +154,8 @@ pub fn stealth_transport(
     out
 }
 
-pub fn parse_transport(data: &[u8]) -> Result<Transport> {
+/// The majority of the seven header copies, bit by bit.
+pub fn transport_vote(data: &[u8]) -> [u8; 28] {
     let mut vote = [0u8; 28];
     for (i, cell) in vote.iter_mut().enumerate() {
         for bit in 0..8 {
@@ -158,6 +172,28 @@ pub fn parse_transport(data: &[u8]) -> Result<Transport> {
             }
         }
     }
+    vote
+}
+
+/// Noise for the unused part of the last codeword and frame. Decoders skip
+/// it, but a flat area makes x264 damage the data cells around it.
+pub fn filler() -> impl Iterator<Item = u8> {
+    let mut state = 0u64;
+    std::iter::repeat_with(move || {
+        // SplitMix64
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z >> 56) as u8
+    })
+}
+
+/// Reads the seven copies by majority vote. The copies are 128 cells apart, so
+/// they sit in the same place of the video encoder's 8x8 blocks and one
+/// rounding error can hit most of them alike: do not trust the lengths before
+/// `ecc::first_layout` confirmed them.
+pub fn parse_transport(data: &[u8]) -> Result<Transport> {
+    let vote = transport_vote(data);
     ensure!(&vote[..8] == b"CFVID001", "not a file2video header");
     let cell_bits = vote[8];
     ensure!(
@@ -190,7 +226,6 @@ pub fn parse_transport(data: &[u8]) -> Result<Transport> {
         compact,
         chroma,
         symbol_bits: vote[10],
-        intensity: vote[11],
     })
 }
 
@@ -258,9 +293,19 @@ impl Layout {
         protected: u64,
         compact: bool,
     ) -> Result<Self> {
+        let layout = Self::from_header(header, parity, compact)?;
+        ensure!(
+            layout.protected == protected,
+            "invalid or corrupted Reed-Solomon header"
+        );
+        Ok(layout)
+    }
+
+    /// The layout an ECC header describes, whatever the transport header says.
+    pub fn from_header(header: &[u8; ECC_SIZE], parity: usize, compact: bool) -> Result<Self> {
         let layout = Self::build(u64_at(header, 22), parity, compact)?;
         ensure!(
-            layout.protected == protected && *header == layout.ecc_header(parity),
+            *header == layout.ecc_header(parity),
             "invalid or corrupted Reed-Solomon header"
         );
         Ok(layout)
@@ -330,13 +375,13 @@ mod tests {
             }
         }
         assert!(parse_transport(&[0u8; 448]).is_err());
-        let stealth = parse_transport(&super::stealth_transport(grid, 64, 285, 4, 40)).unwrap();
+        let header = super::stealth_transport(grid, 64, 285, 4, 40);
+        let stealth = parse_transport(&header).unwrap();
         assert_eq!(stealth.symbol_bits, 4);
-        assert_eq!(stealth.intensity, 40);
+        assert_eq!(super::transport_vote(&header)[11], 40);
         assert!(stealth.compact);
         let plain = parse_transport(&transport(grid, 64, 285, 4, false, false)).unwrap();
         assert_eq!(plain.symbol_bits, 0);
-        assert_eq!(plain.intensity, 0);
     }
 
     #[test]

@@ -111,14 +111,32 @@ pub fn install() -> Result<PathBuf> {
 }
 
 fn fetch(url: &str, destination: &Path) -> Result<()> {
-    let status = Command::new("curl")
+    let mut command = Command::new("curl");
+    if crate::worker::active() {
+        command.arg("-sS");
+    }
+    let mut child = command
         .args(["-fL", "--connect-timeout", "15", "--retry", "3", "-o"])
         .arg(destination)
         .arg(url)
-        .status()
+        .stdin(Stdio::null())
+        .spawn()
         .context(
             "downloading FFmpeg needs curl; install curl or install FFmpeg manually (see README)",
         )?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Err(error) = crate::worker::check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        let bytes = fs::metadata(destination).map_or(0, |file| file.len());
+        crate::worker::send("download", &[&bytes]);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     ensure!(status.success(), "could not download {url}");
     Ok(())
 }
@@ -171,7 +189,7 @@ fn find_binary(root: &Path, name: &str) -> Result<PathBuf> {
     found.with_context(|| format!("no {name} binary found in the downloaded archives"))
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FILE2VIDEO_CACHE") {
         return PathBuf::from(dir);
     }

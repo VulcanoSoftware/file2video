@@ -61,9 +61,9 @@ impl Measurement {
         self.mp4 as f64 / self.payload.max(1) as f64
     }
 
-    fn line(&self) -> String {
+    fn fields(&self) -> String {
         format!(
-            "measured = {}|{}|{}|{}|{}|{:.3}|{:.3}|{}",
+            "{}|{}|{}|{}|{}|{:.3}|{:.3}|{}",
             self.backend,
             u8::from(self.intra),
             u8::from(self.chroma),
@@ -116,6 +116,19 @@ impl Span {
     }
 }
 
+/// A stealth measurement. The profile names everything besides the encoder
+/// that decides the result: the layer settings and the background video.
+#[derive(Clone, Debug)]
+pub struct Stealth {
+    pub profile: String,
+    pub preset: String,
+    pub crf: u8,
+    pub result: Measurement,
+}
+
+/// Stealth rows kept in the file; the oldest backgrounds make room first.
+const MAX_STEALTH_ROWS: usize = 200;
+
 #[derive(Clone, Debug, Default)]
 pub struct Failure {
     pub backend: String,
@@ -129,6 +142,7 @@ pub struct Calibration {
     pub saved: u64,
     pub measurements: Vec<Measurement>,
     pub failures: Vec<Failure>,
+    pub stealth: Vec<Stealth>,
 }
 
 pub const FILE_NAME: &str = "file2video-calibration.conf";
@@ -179,6 +193,32 @@ fn parse_failure(value: &str) -> Result<Failure> {
     })
 }
 
+fn parse_stealth(value: &str) -> Result<Stealth> {
+    let fields: Vec<&str> = value.splitn(4, '|').collect();
+    if fields.len() != 4 {
+        bail!("expected a profile, preset, CRF and measurement");
+    }
+    Ok(Stealth {
+        profile: fields[0].trim().to_owned(),
+        preset: fields[1].trim().to_owned(),
+        crf: fields[2].trim().parse()?,
+        result: parse_measurement(fields[3])?,
+    })
+}
+
+/// The best row for the target; time and size are normalised against the
+/// other candidates.
+fn best<T>(rows: Vec<T>, target: Target, measured: impl Fn(&T) -> &Measurement) -> Option<T> {
+    if target == Target::Off {
+        return None;
+    }
+    let time = Span::new(rows.iter().map(|row| measured(row).seconds_per_byte()));
+    let size = Span::new(rows.iter().map(|row| measured(row).size_ratio()));
+    let score = |row: &T| measured(row).score(target, &time, &size);
+    rows.into_iter()
+        .min_by(|a, b| score(a).total_cmp(&score(b)))
+}
+
 impl Calibration {
     pub fn new(fingerprint: String) -> Calibration {
         Calibration {
@@ -186,7 +226,27 @@ impl Calibration {
             saved: saved_now(),
             measurements: Vec::new(),
             failures: Vec::new(),
+            stealth: Vec::new(),
         }
+    }
+
+    /// Whether the regular (cell) format was measured, not only stealth.
+    pub fn has_cells(&self) -> bool {
+        !self.measurements.is_empty() || !self.failures.is_empty()
+    }
+
+    /// Replaces the measurements of one stealth profile.
+    pub fn set_stealth(&mut self, profile: &str, rows: &[Stealth]) {
+        self.stealth.retain(|row| row.profile != profile);
+        self.stealth.extend_from_slice(rows);
+        let excess = self.stealth.len().saturating_sub(MAX_STEALTH_ROWS);
+        self.stealth.drain(..excess);
+    }
+
+    /// Picks the best stealth measurement of exactly this profile.
+    pub fn choose_stealth(&self, target: Target, profile: &str) -> Option<&Stealth> {
+        let rows = self.stealth.iter().filter(|row| row.profile == profile);
+        best(rows.collect(), target, |row| &row.result)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -206,8 +266,16 @@ impl Calibration {
             ));
         }
         for measurement in &self.measurements {
-            text.push_str(&measurement.line());
-            text.push('\n');
+            text.push_str(&format!("measured = {}\n", measurement.fields()));
+        }
+        for row in &self.stealth {
+            text.push_str(&format!(
+                "stealth = {}|{}|{}|{}\n",
+                row.profile,
+                row.preset,
+                row.crf,
+                row.result.fields()
+            ));
         }
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)
@@ -244,9 +312,6 @@ impl Calibration {
         intra: Option<bool>,
         chroma: Option<bool>,
     ) -> Option<&Measurement> {
-        if target == Target::Off {
-            return None;
-        }
         let candidates: Vec<&Measurement> = self
             .measurements
             .iter()
@@ -254,12 +319,7 @@ impl Calibration {
             .filter(|row| row.intra == intra.unwrap_or(row.intra))
             .filter(|row| row.chroma == chroma.unwrap_or(row.chroma))
             .collect();
-        let time = Span::new(candidates.iter().map(|row| row.seconds_per_byte()));
-        let size = Span::new(candidates.iter().map(|row| row.size_ratio()));
-        candidates.into_iter().min_by(|a, b| {
-            a.score(target, &time, &size)
-                .total_cmp(&b.score(target, &time, &size))
-        })
+        best(candidates, target, |row| row)
     }
 }
 
@@ -275,6 +335,7 @@ fn parse_calibration(text: &str, path: &Path) -> Result<Calibration> {
     let mut saved = 0u64;
     let mut measurements = Vec::new();
     let mut failures = Vec::new();
+    let mut stealth = Vec::new();
     for (index, raw) in lines.enumerate() {
         let raw = raw.trim();
         if raw.is_empty() || raw.starts_with('#') {
@@ -292,6 +353,7 @@ fn parse_calibration(text: &str, path: &Path) -> Result<Calibration> {
             "fingerprint" => fingerprint = Some(value.trim().to_owned()),
             "saved" => saved = value.trim().parse().unwrap_or(0),
             "measured" => measurements.push(parse_measurement(value)?),
+            "stealth" => stealth.push(parse_stealth(value).with_context(which)?),
             "failed" => failures.push(parse_failure(value).with_context(which)?),
             _ => {}
         }
@@ -307,12 +369,13 @@ fn parse_calibration(text: &str, path: &Path) -> Result<Calibration> {
         saved,
         measurements,
         failures,
+        stealth,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Calibration, Failure, Measurement, Target};
+    use super::{Calibration, Failure, Measurement, Stealth, Target};
 
     fn row(backend: &str, intra: bool, chroma: bool, enc: f64, dec: f64, mp4: u64) -> Measurement {
         Measurement {
@@ -403,6 +466,49 @@ mod tests {
         assert_eq!(loaded.measurements[0].mp4, 13_100_000);
         assert_eq!(loaded.failures.len(), 1);
         assert!(loaded.failures[0].chroma);
+    }
+
+    #[test]
+    fn stealth_rows_are_kept_per_profile() {
+        let stealth = |profile: &str, preset: &str, enc, mp4| Stealth {
+            profile: profile.to_owned(),
+            preset: preset.to_owned(),
+            crf: 16,
+            result: row("cpu", false, false, enc, 1.0, mp4),
+        };
+        let mut calibration = Calibration::new("test machine".to_owned());
+        calibration.set_stealth(
+            "a",
+            &[
+                stealth("a", "ultrafast", 1.0, 90),
+                stealth("a", "medium", 5.0, 40),
+            ],
+        );
+        calibration.set_stealth("b", &[stealth("b", "faster", 0.1, 1)]);
+        assert!(!calibration.has_cells());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibration.conf");
+        calibration.save(&path).unwrap();
+        let mut loaded = Calibration::load(&path).unwrap().unwrap();
+        let preset = |calibration: &Calibration, target, profile: &str| {
+            calibration
+                .choose_stealth(target, profile)
+                .map(|row| row.preset.clone())
+        };
+        let found = |target, profile| preset(&loaded, target, profile);
+        assert_eq!(found(Target::Smallest, "a").as_deref(), Some("medium"));
+        assert_eq!(found(Target::Fastest, "a").as_deref(), Some("ultrafast"));
+        assert_eq!(found(Target::Fastest, "b").as_deref(), Some("faster"));
+        assert_eq!(found(Target::Fastest, "c"), None);
+        assert_eq!(found(Target::Off, "a"), None);
+
+        loaded.set_stealth("a", &[stealth("a", "slow", 9.0, 30)]);
+        assert_eq!(loaded.stealth.len(), 2);
+        assert_eq!(
+            preset(&loaded, Target::Fastest, "a").as_deref(),
+            Some("slow")
+        );
     }
 
     #[test]
