@@ -1179,6 +1179,8 @@ fn the_log_has_everything_except_the_password() {
             "out.mp4",
             "--password",
             password,
+            "--gpu",
+            "off",
             "--log",
         ],
     ));
