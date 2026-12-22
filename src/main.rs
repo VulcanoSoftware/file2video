@@ -660,7 +660,6 @@ fn encode_stealth(
     let geometry = stealth::Geometry::build(width, height, block, symbol_bits, intensity)
         .context("the stealth geometry does not fit these settings")?;
     let fps = options.fps.or(ctx.config.fps).unwrap_or(30);
-    let crf = options.crf.or(ctx.config.crf).unwrap_or(18);
     let preset = options
         .preset
         .clone()
@@ -671,6 +670,13 @@ fn encode_stealth(
     // trips (a re-encoded dense layer fails both settings), while they cost
     // ~25% more frames and output size.
     let parity = usize::from(options.ecc_symbols.or(ctx.config.ecc_symbols).unwrap_or(64));
+    // Without an explicit choice, never pick a quality that this layer's
+    // level spacing is known not to survive.
+    let safe_crf = stealth::safe_crf(&geometry, parity, intra);
+    let crf = options
+        .crf
+        .or(ctx.config.crf)
+        .unwrap_or_else(|| safe_crf.min(18));
     let iterations = options
         .pbkdf2_iterations
         .or(ctx.config.pbkdf2_iterations)
@@ -717,25 +723,11 @@ fn encode_stealth(
         );
         // The data layer hides near-random noise, so the MP4 runs at a
         // multiple of the payload; the level spacing decides how much
-        // compression noise it survives. Measured restore boundaries: a
-        // spacing of ~3.3 luma levels (dense, intensity 25) restores up to
-        // about CRF 17 and ~6.7 levels up to about CRF 20; each doubling of
-        // the spacing buys roughly 3.5 CRF more.
-        // Blocks under 4 px carry four times the data per frame, but the
-        // H.264 deblocking filter smooths the 2 px pattern away: measured
-        // round trips at 720p failed even at CRF 12 with all-intra, and only
-        // a near-lossless CRF 6 kept the layer readable. Warn before someone
-        // encodes a full archive into a video nobody can restore.
-        if block < 4 {
-            eprintln!(
-                "Warning: --stealth-block {block} rarely survives a real encode; the H.264 deblocking filter erases the 2 px pattern unless the encode is near lossless (--crf 6 --intra --stealth-intensity 50). Prefer the default block 4."
-            );
-        }
+        // compression noise it survives (see `stealth::safe_crf`).
         let step_luma = 2.0 * f64::from(intensity) / ((1usize << symbol_bits) - 1) as f64;
-        let safe_crf = (17.0 + 3.5 * (step_luma / 3.33).log2()) as u8;
         if crf > safe_crf {
             eprintln!(
-                "Warning: with {symbol_bits} bits per pair at intensity {intensity} the level spacing is {step_luma:.1} luma levels; CRF {crf} is usually too lossy to restore reliably. Use --crf {safe_crf} or lower, a higher --stealth-intensity, or drop --stealth-dense."
+                "Warning: with {symbol_bits} bits per pair at intensity {intensity} and block {block} the level spacing is {step_luma:.1} luma levels; CRF {crf} is usually too lossy to restore reliably. Use --crf {safe_crf} or lower, a higher --stealth-intensity, or drop --stealth-dense."
             );
         }
         if parity > 64 {
@@ -1100,7 +1092,7 @@ fn decode_stealth(
 /// Validates and stages the plaintext from an ECC reader; the reader must
 /// already sit at the first codeword byte. The 128-byte video header says
 /// whether the bytes that follow are still to be decrypted.
-fn decrypt_staged<R: Read>(
+fn decrypt_staged<R: ecc::Reread>(
     mut reader: ecc::Reader<'_, R>,
     layout: Layout,
     password: &Password,

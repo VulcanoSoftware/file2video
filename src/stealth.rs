@@ -20,6 +20,7 @@ use crate::format::{
 use crate::video::{Encoder, Progress, Tools, local_path};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -589,29 +590,46 @@ pub fn find_alignment(y: &[u8], geometry: Geometry, raster: &mut Raster) -> Opti
     (score - runner_up > margin).then_some((dx, dy))
 }
 
-/// Demodulates `out.len()` bytes from a frame. Legacy layers carry one bit
-/// per pair (one when the first block's mean luma tops the second's);
-/// current layers quantise the block-mean difference into 4 or 16 levels
-/// that each stand for `symbol_bits` bits. `raster.scan` must have run on
-/// the same `y` plane first.
-pub fn demodulate(geometry: Geometry, offset: (usize, usize), raster: &Raster, out: &mut [u8]) {
+/// Demodulates `out.len()` bytes from a frame's integral image; `raster.scan`
+/// must have run on the luma plane first. Legacy layers carry one bit per
+/// pair (one when the first block's mean luma tops the second's); current
+/// layers quantise the block-mean difference into 4 or 16 levels that each
+/// stand for `symbol_bits` bits. `gain` is the share of the written
+/// amplitude that survived the video encoder (see [`fit_gain`]).
+pub fn demodulate(
+    geometry: Geometry,
+    offset: (usize, usize),
+    raster: &Raster,
+    gain: f32,
+    out: &mut [u8],
+) {
+    decide(
+        geometry,
+        &raster_differences(geometry, offset, raster),
+        gain,
+        out,
+    );
+}
+
+/// Every data pair's block-sum difference, in stream order.
+fn raster_differences(geometry: Geometry, offset: (usize, usize), raster: &Raster) -> Vec<i32> {
     let (dx, dy) = offset;
     let block = geometry.block;
-    demodulate_with(geometry, out, |row, sums| {
+    pair_differences(geometry, |row, sums| {
         for (col, sum) in (ANCHOR_COLS..).zip(sums) {
             *sum = raster.sum(col * block + dx, row * block + dy, block) as u32;
         }
-    });
+    })
 }
 
-/// Demodulates straight from the luma plane. Once the alignment is known
-/// every block is read exactly once, so summing the pixels beats building
-/// the integral image of the whole frame first.
-fn demodulate_plane(geometry: Geometry, offset: (usize, usize), luma: &[u8], out: &mut [u8]) {
+/// The same differences straight from the luma plane. Once the alignment is
+/// known every block is read exactly once, so summing the pixels beats
+/// building the integral image of the whole frame first.
+fn plane_differences(geometry: Geometry, offset: (usize, usize), luma: &[u8]) -> Vec<i32> {
     let (dx, dy) = offset;
     let block = geometry.block;
     let first = ANCHOR_COLS * block + dx;
-    demodulate_with(geometry, out, |row, sums| {
+    pair_differences(geometry, |row, sums| {
         sums.fill(0);
         let lines = luma
             .chunks_exact(geometry.width)
@@ -627,7 +645,7 @@ fn demodulate_plane(geometry: Geometry, offset: (usize, usize), luma: &[u8], out
                 }
             }
         }
-    });
+    })
 }
 
 fn add_line<const B: usize>(line: &[u8], sums: &mut [u32]) {
@@ -641,43 +659,98 @@ fn add_line<const B: usize>(line: &[u8], sums: &mut [u32]) {
     }
 }
 
-/// Shared symbol decision: `block_sums` fills the sums of one grid row's
-/// data blocks, and the symbols are packed most significant bit first.
-fn demodulate_with(
-    geometry: Geometry,
-    out: &mut [u8],
-    mut block_sums: impl FnMut(usize, &mut [u32]),
-) {
-    let area = (geometry.block * geometry.block) as i32;
+/// `block_sums` fills the sums of one grid row's data blocks.
+fn pair_differences(geometry: Geometry, mut block_sums: impl FnMut(usize, &mut [u32])) -> Vec<i32> {
+    let pairs = (geometry.frame_bytes() * 8).div_ceil(geometry.symbol_bits);
+    let mut differences = Vec::with_capacity(pairs + geometry.pairs);
+    let mut sums = vec![0u32; 2 * geometry.pairs];
+    for row in 0..pairs.div_ceil(geometry.pairs) {
+        block_sums(row, &mut sums);
+        let row = sums.as_chunks::<2>().0.iter();
+        differences.extend(row.map(|&[a, b]| a as i32 - b as i32));
+    }
+    differences.truncate(pairs);
+    differences
+}
+
+/// The difference between two adjacent levels is `2 * step`.
+fn decision_step(geometry: Geometry) -> f32 {
+    let area = (geometry.block * geometry.block) as i64;
+    level_step(area, geometry.symbol_bits, geometry.intensity) as f32
+}
+
+/// Quantises the differences and packs the symbols most significant first.
+fn decide(geometry: Geometry, differences: &[i32], gain: f32, out: &mut [u8]) {
     let bits = geometry.symbol_bits;
     let levels = 1i32 << bits;
-    let step = level_step(i64::from(area), bits, geometry.intensity) as i32;
-    let mut sums = vec![0u32; 2 * geometry.pairs];
-    let mut out = out.iter_mut();
-    let (mut value, mut filled) = (0u8, 0);
-    for row in 0..geometry.rows {
-        block_sums(row, &mut sums);
-        for &[a, b] in sums.as_chunks::<2>().0 {
-            let symbol = if bits == 1 {
-                u8::from(a > b)
-            } else {
-                // Nearest-level decision: the levels sit 2*step apart, so
-                // (diff + n*step) / (2*step) rounds to the level index,
-                // clamped to the valid symbols.
-                let diff = a as i32 - b as i32;
-                ((diff + levels * step).max(0) / (2 * step)).min(levels - 1) as u8
-            };
-            value = (value << bits) | symbol;
-            filled += bits;
-            if filled == 8 {
-                let Some(byte) = out.next() else {
-                    return;
-                };
-                *byte = value;
-                (value, filled) = (0, 0);
-            }
+    let scale = 0.5 / (decision_step(geometry) * gain);
+    let middle = levels as f32 / 2.0;
+    let symbol = |difference: i32| {
+        if bits == 1 {
+            u8::from(difference > 0)
+        } else {
+            // The levels sit 2*step apart, centred on zero.
+            ((difference as f32 * scale + middle) as i32).clamp(0, levels - 1) as u8
         }
+    };
+    for (byte, pairs) in out.iter_mut().zip(differences.chunks_exact(8 / bits)) {
+        *byte = pairs.iter().fold(0, |value, &pair| {
+            (u32::from(value) << bits) as u8 | symbol(pair)
+        });
     }
+}
+
+/// Estimates how much of the written amplitude survived the video encoder.
+/// Quantisation shrinks the pattern by a few percent, which moves the outer
+/// levels of a dense layer half way to their neighbours; the right scale is
+/// the one that leaves the differences closest to the level centres.
+/// `None` without enough data pairs to tell.
+fn fit_gain(geometry: Geometry, differences: &[i32]) -> Option<f32> {
+    const SAMPLES: usize = 4096;
+    if geometry.symbol_bits == 1 || differences.len() < 256 {
+        return None;
+    }
+    let stride = differences.len().div_ceil(SAMPLES);
+    let samples: Vec<f32> = differences
+        .iter()
+        .step_by(stride)
+        .map(|&difference| difference as f32)
+        .collect();
+    let middle = (1i32 << geometry.symbol_bits) as f32 / 2.0;
+    let error = |gain: f32| {
+        let scale = 0.5 / (decision_step(geometry) * gain);
+        samples
+            .iter()
+            .map(|&sample| {
+                // Position in level spacings; the centres sit at n + 0.5.
+                let position = sample * scale;
+                let level = (position + middle) as i32 as f32;
+                let centre = level.clamp(0.0, 2.0 * middle - 1.0) - middle + 0.5;
+                (position - centre) * (position - centre)
+            })
+            .sum::<f32>()
+    };
+    (70..=108)
+        .map(|percent| percent as f32 / 100.0)
+        .map(|gain| (gain, error(gain)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(gain, _)| gain)
+}
+
+/// The lossiest CRF that left the error correction a comfortable margin in
+/// measured x264 round trips (ultrafast to slow, synthetic and noisy
+/// backgrounds). It follows the luma spacing of the modulation levels; very
+/// faint layers, less parity than the default 64 symbols, all-intra video (no
+/// later frame refines a block) and 2 px blocks need more care.
+pub fn safe_crf(geometry: &Geometry, parity: usize, intra: bool) -> u8 {
+    let (symbol_bits, intensity) = (geometry.symbol_bits, geometry.intensity);
+    let spacing = 2.0 * f64::from(intensity) / ((1u32 << symbol_bits) - 1) as f64;
+    let faint = 0.4 * f64::from(10 - intensity.min(10));
+    let parity = (64.0 / parity.min(64) as f64).log2();
+    let intra = if intra { 3.0 } else { 0.0 };
+    // The H.264 deblocking filter smooths patterns below its 4 px grid.
+    let small = if geometry.block < BLOCK { 5.0 } else { 0.0 };
+    (12.5 + 4.2 * (spacing / 3.33).log2() - faint - parity - intra - small).clamp(0.0, 51.0) as u8
 }
 
 /// Sizes a fresh frame reservoir before it is filled from FFmpeg.
@@ -1122,6 +1195,12 @@ pub(crate) struct Reader<R> {
     image: Vec<u8>,
     geometry: Geometry,
     offset: (usize, usize),
+    gain: f32,
+    /// Recent frames' gains and differences, oldest first, for second readings.
+    history: VecDeque<(f32, Vec<i32>)>,
+    /// Marker, transport header and codewords; the rest of the final frame
+    /// is plain background.
+    stream_len: u64,
     buffer: Vec<u8>,
     pos: usize,
     parity: usize,
@@ -1130,6 +1209,9 @@ pub(crate) struct Reader<R> {
     bytes: u64,
     progress: Progress,
 }
+
+/// A probed layout with its grid shift, gain and the bytes read so far.
+type Candidate = (Geometry, (usize, usize), f32, Vec<u8>);
 
 /// Even block sizes that could fit `width` x `height`, in probe order.
 fn candidate_blocks(width: usize, height: usize) -> impl Iterator<Item = usize> {
@@ -1158,7 +1240,7 @@ impl<R: Read> Reader<R> {
         let mut raster = Raster::default();
         raster.scan(&image[..luma], width, height);
         // Candidates that passed the sync-marker check, in probe order.
-        let mut alive: Vec<(Geometry, (usize, usize), Vec<u8>)> = Vec::new();
+        let mut alive: Vec<Candidate> = Vec::new();
         for block in candidate_blocks(width, height) {
             let Ok(probe) = Geometry::new(width, height, block) else {
                 continue;
@@ -1173,17 +1255,17 @@ impl<R: Read> Reader<R> {
                 else {
                     continue;
                 };
-                let mut buffer = Vec::new();
-                demodulate(
-                    geometry,
-                    at,
-                    &raster,
-                    push_frame(&mut buffer, geometry.frame_bytes()),
-                );
-                if buffer[..MARKER.len()] != MARKER {
-                    continue;
+                // Only the header is certain to be data in a short video.
+                let differences = raster_differences(geometry, at, &raster);
+                let header = (HEADER_BYTES * 8 / symbol_bits).min(differences.len());
+                let fitted = fit_gain(geometry, &differences[..header]);
+                for gain in [Some(1.0), fitted].into_iter().flatten() {
+                    let mut buffer = vec![0; geometry.frame_bytes()];
+                    decide(geometry, &differences, gain, &mut buffer);
+                    if buffer[..MARKER.len()] == MARKER {
+                        alive.push((geometry, at, gain, buffer));
+                    }
                 }
-                alive.push((geometry, at, buffer));
             }
         }
         // Feed every surviving candidate until one transport header both
@@ -1191,7 +1273,7 @@ impl<R: Read> Reader<R> {
         let mut winner: Option<(usize, Transport)> = None;
         let mut read = 1u64;
         loop {
-            for (index, (geometry, _, buffer)) in alive.iter().enumerate() {
+            for (index, (geometry, _, _, buffer)) in alive.iter().enumerate() {
                 if buffer.len() < HEADER_BYTES {
                     continue;
                 }
@@ -1218,7 +1300,7 @@ impl<R: Read> Reader<R> {
                 break;
             }
             // Headers that parsed damaged eliminate their candidate.
-            alive.retain(|(_, _, buffer)| buffer.len() < HEADER_BYTES);
+            alive.retain(|(_, _, _, buffer)| buffer.len() < HEADER_BYTES);
             ensure!(
                 !alive.is_empty(),
                 "not a stealth file2video video; the sync markers or transport header do not match"
@@ -1226,24 +1308,32 @@ impl<R: Read> Reader<R> {
             pipe.read_exact(&mut image)
                 .map_err(|error| anyhow::anyhow!("no complete frame from FFmpeg: {error}"))?;
             raster.scan(&image[..luma], width, height);
-            for (geometry, at, buffer) in &mut alive {
+            for (geometry, at, gain, buffer) in &mut alive {
                 demodulate(
                     *geometry,
                     *at,
                     &raster,
+                    *gain,
                     push_frame(buffer, geometry.frame_bytes()),
                 );
             }
             read += 1;
         }
         let (index, parsed) = winner.expect("the loop ends when a winner is found");
-        let (geometry, offset, buffer) = alive.swap_remove(index);
+        let (mut geometry, offset, gain, buffer) = alive.swap_remove(index);
+        if parsed.intensity != 0 {
+            // The recorded intensity is exact; the anchors only estimate it.
+            geometry.intensity = i16::from(parsed.intensity);
+        }
         let stream_len = HEADER_BYTES as u64 + parsed.protected - ECC_SIZE as u64;
-        Ok(Self {
+        let mut reader = Self {
             pipe,
             image,
             geometry,
             offset,
+            gain,
+            history: VecDeque::new(),
+            stream_len,
             buffer,
             pos: HEADER_BYTES,
             parity: parsed.parity,
@@ -1251,7 +1341,33 @@ impl<R: Read> Reader<R> {
             read,
             bytes: 0,
             progress: Progress::new("Decode", stream_len.div_ceil(geometry.frame_bytes() as u64)),
-        })
+        };
+        // The payload behind the header was read with the probe's estimate;
+        // read this frame again now that the geometry is known.
+        reader.demodulate_frame();
+        Ok(reader)
+    }
+
+    /// Demodulates the current image into the last frame of the buffer.
+    fn demodulate_frame(&mut self) {
+        let geometry = self.geometry;
+        let frame_bytes = geometry.frame_bytes();
+        let luma = &self.image[..geometry.width * geometry.height];
+        let differences = plane_differences(geometry, self.offset, luma);
+        let before = (self.read - 1) * frame_bytes as u64;
+        let used = self
+            .stream_len
+            .saturating_sub(before)
+            .min(frame_bytes as u64) as usize;
+        let data = &differences[..used * 8 / geometry.symbol_bits];
+        // A nearly empty final frame keeps its predecessor's gain.
+        self.gain = fit_gain(geometry, data).unwrap_or(self.gain);
+        let start = self.buffer.len() - frame_bytes;
+        decide(geometry, &differences, self.gain, &mut self.buffer[start..]);
+        self.history.push_back((self.gain, differences));
+        if self.history.len() > ecc::BATCH_BYTES.div_ceil(frame_bytes) + 1 {
+            self.history.pop_front();
+        }
     }
 
     pub(crate) fn parity(&self) -> usize {
@@ -1266,14 +1382,9 @@ impl<R: Read> Reader<R> {
         let frame_bytes = self.geometry.frame_bytes();
         self.buffer.resize(frame_bytes, 0);
         self.pipe.read_exact(&mut self.image)?;
-        demodulate_plane(
-            self.geometry,
-            self.offset,
-            &self.image[..self.geometry.width * self.geometry.height],
-            &mut self.buffer[..frame_bytes],
-        );
         self.pos = 0;
         self.read += 1;
+        self.demodulate_frame();
         self.bytes += frame_bytes as u64;
         self.progress.update(self.read, self.bytes);
         Ok(())
@@ -1322,9 +1433,106 @@ fn measured_intensity(raster: &Raster, geometry: Geometry, (dx, dy): (usize, usi
     let pixels = (geometry.anchor_count() * area) as i64;
     // Even and odd anchor blocks are equally numerous; their pixel sum
     // difference is `pixels * intensity`.
-    let estimate =
-        ((even - odd) / pixels).clamp(i64::from(MIN_INTENSITY), i64::from(MAX_INTENSITY));
+    let estimate = ((even - odd + pixels / 2) / pixels)
+        .clamp(i64::from(MIN_INTENSITY), i64::from(MAX_INTENSITY));
     estimate as i16
+}
+
+/// Second readings of a codeword that try another gain; the ones after them
+/// try other values for uncertain bytes.
+const GAIN_ATTEMPTS: usize = 40;
+const CHASE_ATTEMPTS: usize = 2000;
+/// How many of a codeword's least certain bytes those later readings vary.
+const CHASE_BYTES: usize = 24;
+
+/// Outwards from the typical 2.5% loss: 0.975, 0.97, 0.98, 0.965, 0.985, ...
+/// but never above 1.05, which no encoder produces.
+fn attempt_gain(attempt: usize) -> f32 {
+    let distance = attempt.div_ceil(2) as f32 * 0.005;
+    if attempt.is_multiple_of(2) {
+        (0.975 + distance).min(1.05)
+    } else {
+        0.975 - distance
+    }
+}
+
+/// The most likely value of one byte, the runner-up, and how close the two
+/// are (0 = a coin toss, 0.5 = certain).
+fn decide_with_runner_up(geometry: Geometry, pairs: &[i32], gain: f32) -> (u8, u8, f32) {
+    let bits = geometry.symbol_bits;
+    let top = (1i32 << bits) - 1;
+    let scale = 0.5 / (decision_step(geometry) * gain);
+    let middle = (top + 1) as f32 / 2.0;
+    let mut best = 0;
+    decide(geometry, pairs, gain, std::slice::from_mut(&mut best));
+    let (mut second, mut margin) = (best, 0.5);
+    for (index, &difference) in pairs.iter().enumerate() {
+        let position = difference as f32 * scale + middle;
+        let boundary = position.round();
+        let other = if position < boundary {
+            boundary as i32
+        } else {
+            boundary as i32 - 1
+        };
+        let distance = (position - boundary).abs();
+        // Nothing lies beyond the outermost levels.
+        if (0..=top).contains(&other)
+            && boundary > 0.0
+            && boundary <= top as f32
+            && distance < margin
+        {
+            let shift = 8 - bits * (index + 1);
+            second = best & !((top as u8) << shift) | (other as u8) << shift;
+            margin = distance;
+        }
+    }
+    (best, second, margin)
+}
+
+impl<R: Read> ecc::Reread for Reader<R> {
+    fn reread(&self, behind: usize, attempt: usize, out: &mut [u8]) -> bool {
+        let geometry = self.geometry;
+        if geometry.symbol_bits == 1 || attempt >= GAIN_ATTEMPTS + CHASE_ATTEMPTS {
+            return false;
+        }
+        let frame_bytes = geometry.frame_bytes();
+        let pairs_per_byte = 8 / geometry.symbol_bits;
+        // Unread bytes of the newest frame also lie before the history's end.
+        let end = self.history.len() * frame_bytes;
+        let Some(start) = end.checked_sub(behind + self.buffer.len() - self.pos) else {
+            return false;
+        };
+        let source = |at: usize| {
+            let first = at % frame_bytes * pairs_per_byte;
+            let (gain, differences) = &self.history[at / frame_bytes];
+            (*gain, &differences[first..first + pairs_per_byte])
+        };
+        if attempt < GAIN_ATTEMPTS {
+            let gain = attempt_gain(attempt);
+            for (at, byte) in (start..).zip(out) {
+                decide(geometry, source(at).1, gain, std::slice::from_mut(byte));
+            }
+            return true;
+        }
+        // Chase decoding: most errors sit right next to a decision boundary,
+        // so vary the least certain bytes until enough of them are right.
+        let mut uncertain = Vec::with_capacity(out.len());
+        for (index, byte) in out.iter_mut().enumerate() {
+            let (gain, pairs) = source(start + index);
+            let (best, second, margin) = decide_with_runner_up(geometry, pairs, gain);
+            *byte = best;
+            uncertain.push((margin, index, second));
+        }
+        uncertain.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // A multiplicative hash turns the attempt number into a choice.
+        let choice = (attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        for (bit, &(_, index, second)) in uncertain.iter().take(CHASE_BYTES).enumerate() {
+            if choice >> bit & 1 == 1 {
+                out[index] = second;
+            }
+        }
+        true
+    }
 }
 
 impl<R: Read> Read for Reader<R> {
@@ -1345,8 +1553,8 @@ impl<R: Read> Read for Reader<R> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Geometry, Raster, demodulate, demodulate_plane, find_alignment, modulate, modulate_at,
-        modulate_parallel,
+        Geometry, Raster, decide, decide_with_runner_up, demodulate, find_alignment, fit_gain,
+        modulate, modulate_at, modulate_parallel, plane_differences, raster_differences, safe_crf,
     };
 
     const WIDTH: usize = 240;
@@ -1444,7 +1652,7 @@ mod tests {
         assert_eq!(alignment, Some((0, 0)));
         raster.scan(&image[..WIDTH * HEIGHT], WIDTH, HEIGHT);
         let mut out = vec![0; geometry.frame_bytes()];
-        demodulate(geometry, alignment.unwrap(), &raster, &mut out);
+        demodulate(geometry, alignment.unwrap(), &raster, 1.0, &mut out);
         for index in 0..geometry.frame_bytes() * 8 {
             let bit = bits[index / 8] >> (7 - index % 8) & 1 == 1;
             assert_eq!(
@@ -1488,14 +1696,83 @@ mod tests {
             for symbol_bits in [1, 2, 4] {
                 let geometry = Geometry::build(width, height, block, symbol_bits, 25).unwrap();
                 for offset in [(0, 0), (1, 0), (0, 1), (block - 1, block - 1)] {
-                    let mut expected = vec![0; geometry.frame_bytes()];
-                    demodulate(geometry, offset, &raster, &mut expected);
-                    let mut actual = vec![0; geometry.frame_bytes()];
-                    demodulate_plane(geometry, offset, &luma, &mut actual);
-                    assert_eq!(actual, expected, "block {block}, {symbol_bits} bits");
+                    assert_eq!(
+                        plane_differences(geometry, offset, &luma),
+                        raster_differences(geometry, offset, &raster),
+                        "block {block}, {symbol_bits} bits"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn shrunken_layers_restore_with_the_fitted_gain() {
+        // Emulates the video encoder's quantisation: a dense layer that lost
+        // amplitude, plus noise well inside half a level spacing.
+        let geometry = Geometry::build(WIDTH * 2, HEIGHT * 2, 4, 4, 40).unwrap();
+        let step = super::level_step(16, 4, 40) as f32;
+        let mut seed = 0x9e37_79b9u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let data: Vec<u8> = (0..geometry.frame_bytes())
+            .map(|_| random() as u8)
+            .collect();
+        for shrink in [0.8, 0.9, 0.95, 1.0] {
+            let differences: Vec<i32> = data
+                .iter()
+                .flat_map(|byte| [byte >> 4, byte & 15])
+                .map(|symbol| {
+                    let noise = (random() % 101) as f32 / 100.0 - 0.5;
+                    ((f32::from(symbol) * 2.0 - 15.0 + noise) * step * shrink) as i32
+                })
+                .collect();
+            let gain = fit_gain(geometry, &differences).unwrap();
+            assert!((gain - shrink).abs() < 0.021, "{gain} for {shrink}");
+            let mut out = vec![0; data.len()];
+            decide(geometry, &differences, gain, &mut out);
+            assert_eq!(out, data, "shrink {shrink}");
+        }
+        assert_eq!(fit_gain(geometry, &[0; 10]), None);
+    }
+
+    #[test]
+    fn the_safe_crf_follows_the_measured_boundaries() {
+        let safe_crf = |bits, intensity, parity, intra| {
+            let geometry = Geometry::build(WIDTH, HEIGHT, 4, bits, intensity).unwrap();
+            safe_crf(&geometry, parity, intra)
+        };
+        assert_eq!(safe_crf(4, 25, 64, false), 12);
+        assert_eq!(safe_crf(4, 40, 64, false), 15);
+        assert_eq!(safe_crf(4, 50, 64, false), 16);
+        assert!(
+            safe_crf(2, 25, 64, false) >= 18,
+            "the default layer keeps CRF 18"
+        );
+        assert_eq!(safe_crf(2, 5, 64, false), 10);
+        assert!(safe_crf(4, 40, 32, false) < safe_crf(4, 40, 64, false));
+        assert_eq!(safe_crf(4, 40, 64, true), 12);
+        assert_eq!(safe_crf(4, 40, 96, false), safe_crf(4, 40, 64, false));
+        let small = Geometry::build(WIDTH, HEIGHT, 2, 4, 25).unwrap();
+        assert_eq!(super::safe_crf(&small, 64, false), 7);
+    }
+
+    #[test]
+    fn uncertain_bytes_offer_the_neighbouring_level() {
+        let geometry = Geometry::build(WIDTH, HEIGHT, 4, 4, 40).unwrap();
+        let step = super::level_step(16, 4, 40) as i32;
+        // Level 9 is certain; the second pair sits just below the 4|5 edge.
+        let pairs = [(2 * 9 - 15) * step, (2 * 5 - 16) * step - 4];
+        let (best, second, margin) = decide_with_runner_up(geometry, &pairs, 1.0);
+        assert_eq!((best, second), (0x94, 0x95));
+        assert!(margin < 0.05);
+        // The outermost levels have no neighbour on the far side.
+        let (best, second, _) = decide_with_runner_up(geometry, &[-20 * step, 20 * step], 1.0);
+        assert_eq!((best, second), (0x0f, 0x0f));
     }
 
     #[test]

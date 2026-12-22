@@ -94,6 +94,15 @@
     bEl("b-password-file").disabled = noPassword;
   }
 
+  // Keep in step with safe_crf() in src/stealth.rs.
+  function safeStealthCrf(symbolBits, intensity, parity, intra, block) {
+    const spacing = (2 * intensity) / ((1 << symbolBits) - 1);
+    const faint = 0.4 * (10 - Math.min(10, intensity));
+    const parityCost = Math.log2(64 / Math.min(64, parity));
+    return Math.max(0, Math.floor(12.5 + 4.2 * Math.log2(spacing / 3.33)
+      - faint - parityCost - (intra ? 3 : 0) - (block < 4 ? 5 : 0)));
+  }
+
   // ---- Advice from the priority sliders --------------------------------------
   function buildAdvice() {
     const size = Number(bEl("b-priority-size").value);
@@ -107,15 +116,15 @@
       pick.block = robust >= 8 ? 6 : 4;
       pick.intensity = robust >= 8 ? 50 : robust >= 6 ? 40 : 25;
       pick.dense = speed >= 8 && robust <= 5;
-      if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); if (robust <= 3) pick.block = 2; }
+      if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); }
       pick.ecc = robust >= 8 ? 96 : 64;
       const spacing = (2 * pick.intensity) / ((1 << (pick.dense ? 4 : 2)) - 1);
-      const safe = Math.floor(17 + 3.5 * Math.log2(spacing / 3.33));
-      pick.crf = Math.max(8, Math.min(safe, size >= 8 ? 17 : 15));
+      pick.intra = robust >= 7;
+      const safe = safeStealthCrf(pick.dense ? 4 : 2, pick.intensity, pick.ecc, pick.intra, pick.block);
+      pick.crf = Math.min(safe, size >= 8 ? 17 : 15);
       args.push("--stealth <background.mp4>", "--stealth-block " + pick.block,
         "--stealth-intensity " + pick.intensity, "--ecc-symbols " + pick.ecc, "--crf " + pick.crf);
       if (pick.dense) args.push("--stealth-dense");
-      pick.intra = robust >= 7;
       if (pick.intra) args.push("--intra");
       why.push(robust >= 8
         ? "Maximum robustness: block 6 and intensity 50 survive aggressive re-encoding (YouTube), and 96 parity symbols add margin \u2014 at a clear size and speed cost."
@@ -263,8 +272,8 @@
       const dataBytes = 8 + 448 + protectedLen - 30;
       frames = Math.ceil(dataBytes / Math.max(1, frameBytes));
       const spacing = (2 * intensity) / ((1 << sb) - 1);
-      const safeCrf = Math.floor(17 + 3.5 * Math.log2(spacing / 3.33));
-      const crf = bNum("b-crf") ?? 18;
+      const safeCrf = safeStealthCrf(sb, intensity, parity, bEl("b-intra").checked, block);
+      const crf = bNum("b-crf") ?? Math.min(18, safeCrf);
       addRow("Data per frame", fmtBytes(frameBytes) + " (" + pairs + " pairs \u00d7 " + datarows + " rows \u00d7 " + sb + " bits)");
       addRow("Level spacing", spacing.toFixed(1) + " luma levels \u2014 restores up to ~CRF " + safeCrf);
       if (crf > safeCrf) {

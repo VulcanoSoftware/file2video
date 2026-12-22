@@ -7,6 +7,8 @@ use std::sync::mpsc;
 const WORD: usize = 255;
 const STATE: usize = 128;
 const BATCH: usize = 4096;
+/// The most coded bytes one read of [`Reader`] covers.
+pub const BATCH_BYTES: usize = WORD * BATCH;
 /// Data bytes folded into the remainder per step.
 const SLICE: usize = 8;
 type Row = [u8; STATE];
@@ -116,6 +118,22 @@ impl Field {
         poly.iter()
             .rev()
             .fold(0, |sum, &coefficient| self.mul(sum, x) ^ coefficient)
+    }
+}
+
+/// A coded stream that can read recent bytes again with other decision
+/// thresholds. Reed-Solomon recognises the reading that is right.
+pub trait Reread: Read {
+    /// Fills `out` with reading number `attempt` of the bytes that start
+    /// `behind` bytes before the current position; false when out of ideas.
+    fn reread(&self, _behind: usize, _attempt: usize, _out: &mut [u8]) -> bool {
+        false
+    }
+}
+
+impl<T: Reread> Reread for &mut T {
+    fn reread(&self, behind: usize, attempt: usize, out: &mut [u8]) -> bool {
+        (**self).reread(behind, attempt, out)
     }
 }
 
@@ -346,7 +364,7 @@ impl Codec {
 
     // Grow the read and recovery buffers once; the caller can consume aligned
     // AES chunks regardless of the RS word size.
-    pub fn reader<R: Read>(&self, input: R, size: u64) -> Reader<'_, R> {
+    pub fn reader<R: Reread>(&self, input: R, size: u64) -> Reader<'_, R> {
         Reader {
             codec: self,
             input,
@@ -377,7 +395,7 @@ impl<'a, R> Reader<'a, R> {
     }
 }
 
-impl<R: Read> Reader<'_, R> {
+impl<R: Reread> Reader<'_, R> {
     pub fn read_exact(&mut self, mut out: &mut [u8]) -> Result<()> {
         while !out.is_empty() {
             if self.pos == self.end {
@@ -387,11 +405,31 @@ impl<R: Read> Reader<'_, R> {
                 let words = n.div_ceil(k);
                 let coded = &mut self.coded[..words * WORD];
                 self.input.read_exact(coded)?;
-                self.plain[..words * k]
+                let damaged: Vec<usize> = self.plain[..words * k]
                     .par_chunks_mut(k)
                     .zip(coded.par_chunks(WORD))
+                    .enumerate()
                     .with_min_len(128)
-                    .try_for_each(|(plain, word)| self.codec.decode_word(word, plain))?;
+                    .filter_map(|(index, (plain, word))| {
+                        self.codec.decode_word(word, plain).err().map(|_| index)
+                    })
+                    .collect();
+                for index in damaged {
+                    let behind = (words - index) * WORD;
+                    let plain = &mut self.plain[index * k..][..k];
+                    let mut word = [0; WORD];
+                    let mut attempt = 0;
+                    loop {
+                        ensure!(
+                            self.input.reread(behind, attempt, &mut word),
+                            "Reed-Solomon recovery failed: too many damaged symbols"
+                        );
+                        if self.codec.decode_word(&word, plain).is_ok() {
+                            break;
+                        }
+                        attempt += 1;
+                    }
+                }
                 self.remaining -= n as u64;
                 self.pos = 0;
                 self.end = n;
@@ -495,6 +533,49 @@ mod tests {
         assert!(short.is_err());
         let refused = codec.encode(&data[..], data.len() as u64, |_| anyhow::bail!("closed"));
         assert_eq!(refused.unwrap_err().to_string(), "closed");
+    }
+
+    #[test]
+    fn hopeless_codewords_are_read_again() {
+        struct Rereads {
+            stream: std::io::Cursor<Vec<u8>>,
+            good: Vec<u8>,
+        }
+        impl Read for Rereads {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.stream.read(out)
+            }
+        }
+        impl Reread for Rereads {
+            fn reread(&self, behind: usize, attempt: usize, out: &mut [u8]) -> bool {
+                let start = self.stream.position() as usize - behind;
+                if attempt == 2 {
+                    out.copy_from_slice(&self.good[start..start + out.len()]);
+                } else {
+                    // Not zeros: an all-zero word is a valid codeword.
+                    out.iter_mut().zip(1..).for_each(|(byte, i)| *byte = i);
+                }
+                attempt <= 2
+            }
+        }
+        let codec = Codec::new(32);
+        let data: Vec<u8> = (0..codec.k() * 9)
+            .map(|i| (i * 7 + i / 300) as u8)
+            .collect();
+        let mut good = vec![0; WORD * 9];
+        codec.encode_batch(&data, &mut good);
+        let mut bad = good.clone();
+        bad[WORD * 4..WORD * 5].fill(0x5a);
+        let mut out = vec![0; data.len()];
+        let source = Rereads {
+            stream: std::io::Cursor::new(bad),
+            good,
+        };
+        codec
+            .reader(source, data.len() as u64)
+            .read_exact(&mut out)
+            .unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]

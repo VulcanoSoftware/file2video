@@ -1243,6 +1243,8 @@ impl<R: Read> Source<R> {
     }
 }
 
+impl<R: Read> crate::ecc::Reread for Source<R> {}
+
 impl<R: Read> Read for Source<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {

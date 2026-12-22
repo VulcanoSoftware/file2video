@@ -765,6 +765,57 @@ fn stealth_round_trip_without_background_audio() {
     assert_eq!(fs::read(dir.join("restored-silent-cfg.bin")).unwrap(), data);
 }
 
+// Dense layers used to be encoded at CRF 18, which their narrow level spacing
+// often did not survive: the video could not be restored at all.
+#[test]
+fn stealth_dense_defaults_to_a_restorable_quality() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut seed = 0x0bad_5eedu32;
+    let data: Vec<u8> = (0..60_000u32)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    success(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=640x360:rate=10:duration=1"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "background.mp4"])
+            .output()
+            .unwrap(),
+    );
+    for (name, crf, flags) in [
+        ("dense", "CRF 12,", &[][..]),
+        ("bright", "CRF 15,", &["--stealth-intensity", "40"][..]),
+        (
+            "intra",
+            "CRF 12,",
+            &["--stealth-intensity", "40", "--intra"][..],
+        ),
+    ] {
+        let video = format!("{name}.mp4");
+        let restored = format!("{name}.bin");
+        let mut args = vec!["encode", "payload.bin", &video, "--gpu", "off"];
+        args.extend(["--stealth", "background.mp4", "--stealth-dense"]);
+        args.extend(["--preset", "veryfast", "--no-password"]);
+        args.extend(flags);
+        let encoded = cli(dir, &args);
+        success(encoded.clone());
+        let stderr = String::from_utf8_lossy(&encoded.stderr);
+        assert!(stderr.contains(crf), "expected {crf} in: {stderr}");
+        assert!(!stderr.contains("too lossy"), "{stderr}");
+        success(cli(dir, &["decode", &video, &restored]));
+        assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{name}");
+    }
+}
+
 #[test]
 fn stealth_dense_with_configured_intensity_round_trips() {
     let temp = tempfile::tempdir().unwrap();
