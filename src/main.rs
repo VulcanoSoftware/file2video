@@ -17,6 +17,7 @@ mod driver;
 mod ecc;
 mod format;
 mod gui;
+mod lattice;
 #[cfg(target_os = "linux")]
 mod linux;
 mod log;
@@ -128,13 +129,13 @@ enum Operation {
         /// Stealth data layer visibility (luma levels, 5-50, default 25): the
         /// outer modulation levels sit at ±this value. Higher values make the
         /// layer easier to see but survive aggressive re-encoding (YouTube)
-        /// better; for dense mode use 40-50.
+        /// better.
         #[arg(long, value_name = "LUMA", value_parser = clap::value_parser!(u16).range(5..=50))]
         stealth_intensity: Option<u16>,
-        /// Double the stealth data rate: sixteen modulation levels (four bits
-        /// per block pair) over the same luma span instead of four levels.
-        /// The level spacing narrows, so pair this with a higher
-        /// --stealth-intensity (40+) for aggressive distribution channels.
+        /// Store the data in the coefficients of the video encoder itself: a
+        /// several times smaller and faster video, but only for videos that
+        /// are not compressed again. Together with --stealth-block, --intra
+        /// or a GPU encoder it means sixteen levels per block pair instead.
         #[arg(long)]
         stealth_dense: bool,
         /// Leave the looping background's audio out of the output instead of
@@ -683,12 +684,8 @@ fn encode_stealth(
     // explicit flag or config default drops it and saves the AAC bitrate.
     let background = layer.background;
     let keep_audio = !(layer.no_audio || ctx.config.stealth_no_audio == Some(true));
-    let block = usize::from(
-        layer
-            .block
-            .or_else(|| ctx.config.stealth_block.map(|block| block as u16))
-            .unwrap_or(u16::try_from(stealth::BLOCK).unwrap()),
-    );
+    let chosen_block = layer.block.map(usize::from).or(ctx.config.stealth_block);
+    let block = chosen_block.unwrap_or(stealth::BLOCK);
     ensure!(
         block.is_multiple_of(2),
         "--stealth-block must be an even number of pixels"
@@ -701,11 +698,7 @@ fn encode_stealth(
             .unwrap_or(stealth::INTENSITY as usize),
     )
     .context("--stealth-intensity out of range")?;
-    let symbol_bits = if layer.dense || ctx.config.stealth_dense == Some(true) {
-        4
-    } else {
-        2
-    };
+    let dense = layer.dense || ctx.config.stealth_dense == Some(true);
     // The chroma planes carry the background colours in stealth encoding, so
     // any chroma request (explicit flag or config default) is ignored with a
     // warning; a config default must never block a stealth encode.
@@ -728,8 +721,32 @@ fn encode_stealth(
         .height
         .or(ctx.config.height)
         .unwrap_or_else(|| bg_height / block * block);
-    let geometry = stealth::Geometry::build(width, height, block, symbol_bits, intensity)
-        .context("the stealth geometry does not fit these settings")?;
+    // The dense layer needs x264. Whoever picks a block size, a GPU or
+    // all-intra video gets the layer of brightness differences instead.
+    let grid = (dense
+        && chosen_block.is_none()
+        && !intra
+        && matches!(tools.gpu, video::Gpu::Auto | video::Gpu::Off)
+        && tools.has_encoder("libx264"))
+    .then(|| lattice::Grid::new(width, height, intensity).ok())
+    .flatten()
+    .filter(|grid| fs::metadata(input).is_ok_and(|file| grid.suits(file.len())));
+    let on_cpu;
+    let (data_layer, tools) = match grid {
+        Some(grid) => {
+            on_cpu = video::Tools {
+                gpu: video::Gpu::Off,
+                ..tools.clone()
+            };
+            (stealth::Layer::Lattice(grid), &on_cpu)
+        }
+        None => {
+            let bits = if dense { 4 } else { 2 };
+            let geometry = stealth::Geometry::build(width, height, block, bits, intensity)
+                .context("the stealth geometry does not fit these settings")?;
+            (stealth::Layer::Pairs(geometry), tools)
+        }
+    };
     let fps = options.fps.or(ctx.config.fps).unwrap_or(30);
     let preset = options
         .preset
@@ -740,12 +757,20 @@ fn encode_stealth(
     // of the older 96 default never earned their keep in measured round
     // trips (a re-encoded dense layer fails both settings), while they cost
     // ~25% more frames and output size.
-    let parity = usize::from(options.ecc_symbols.or(ctx.config.ecc_symbols).unwrap_or(64));
+    let parity = usize::from(
+        options
+            .ecc_symbols
+            .or(ctx.config.ecc_symbols)
+            .unwrap_or(if grid.is_some() { lattice::PARITY } else { 64 }),
+    );
     // Without an explicit choice, never pick a quality that this layer's
     // level spacing is known not to survive.
-    let safe_crf = stealth::safe_crf(&geometry, parity, intra);
+    let safe_crf = data_layer.safe_quality(parity, intra);
     let fixed_crf = options.crf.or(ctx.config.crf);
-    let crf = fixed_crf.unwrap_or_else(|| safe_crf.min(18));
+    let crf = fixed_crf.unwrap_or_else(|| match data_layer {
+        stealth::Layer::Lattice(_) => safe_crf,
+        stealth::Layer::Pairs(_) => safe_crf.min(18),
+    });
     let iterations = options
         .pbkdf2_iterations
         .or(ctx.config.pbkdf2_iterations)
@@ -784,7 +809,7 @@ fn encode_stealth(
         layer,
         &options,
         &StealthProbe {
-            geometry: &geometry,
+            layer: &data_layer,
             fps,
             parity,
             intra,
@@ -795,29 +820,36 @@ fn encode_stealth(
         ctx,
     )?;
     let crf = measured.as_ref().unwrap_or(&configured).crf;
-    let frames = (8 + TRANSPORT_SIZE as u64 + layout.protected - ECC_SIZE as u64)
-        .div_ceil(u64::try_from(geometry.frame_bytes()).context("frame capacity overflow")?);
+    let frames = data_layer.frames(layout.protected);
     if !ctx.quiet {
+        let style = match (grid, dense) {
+            (Some(_), _) => "dense".to_owned(),
+            (None, true) => format!("block {block}, dense"),
+            (None, false) => format!("block {block}"),
+        };
         eprintln!(
-            "Encoding {size} bytes as a stealth layer over {} at {}x{}, block {block}{} at intensity {intensity}, {} fps, CRF {crf}, {parity} parity symbols{}; writing {frames} frames.",
+            "Encoding {size} bytes as a stealth layer over {} at {}x{}, {style} at intensity {intensity}, {} fps, {} {crf}, {parity} parity symbols{}; writing {frames} frames.",
             background.display(),
             width,
             height,
-            if symbol_bits == 4 { ", dense" } else { "" },
             fps,
+            if grid.is_some() { "QP" } else { "CRF" },
             if keep_audio {
                 ", keeping the background audio"
             } else {
                 ", without background audio"
             }
         );
-        // The data layer hides near-random noise, so the MP4 runs at a
-        // multiple of the payload; the level spacing decides how much
-        // compression noise it survives (see `stealth::safe_crf`).
-        let step_luma = 2.0 * f64::from(intensity) / ((1usize << symbol_bits) - 1) as f64;
+        // The spacing of the levels decides how much compression noise the
+        // layer survives (see `stealth::Layer::safe_quality`).
         if crf > safe_crf {
             eprintln!(
-                "Warning: with {symbol_bits} bits per pair at intensity {intensity} and block {block} the level spacing is {step_luma:.1} luma levels; CRF {crf} is usually too lossy to restore reliably. Use --crf {safe_crf} or lower, a higher --stealth-intensity, or drop --stealth-dense."
+                "Warning: {crf} is usually too lossy to restore this stealth layer reliably. Use --crf {safe_crf} or lower, a higher --stealth-intensity{}.",
+                if dense {
+                    ", or drop --stealth-dense"
+                } else {
+                    ""
+                }
             );
         }
         if parity > 64 {
@@ -837,12 +869,8 @@ fn encode_stealth(
             },
             background,
             &stealth::StealthSettings {
-                width,
-                height,
+                layer: data_layer,
                 rescale: width != bg_width || height != bg_height,
-                block,
-                symbol_bits,
-                intensity,
                 fps,
                 crf: encoder.crf,
                 preset: encoder.preset.clone(),
@@ -897,7 +925,7 @@ struct StealthEncoder {
 
 /// What stays the same while `--optimise` compares encoders.
 struct StealthProbe<'a> {
-    geometry: &'a stealth::Geometry,
+    layer: &'a stealth::Layer,
     fps: u8,
     parity: usize,
     intra: bool,
@@ -928,7 +956,7 @@ fn stealth_profile(background: &Path, probe: &StealthProbe, threads: usize) -> R
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let geometry = probe.geometry;
+    let (width, height) = probe.layer.size();
     let fixed = |fixed: bool, value: &dyn std::fmt::Display| {
         if fixed {
             value.to_string()
@@ -938,11 +966,11 @@ fn stealth_profile(background: &Path, probe: &StealthProbe, threads: usize) -> R
     };
     Ok(format!(
         "{}x{} block={} bits={} intensity={} parity={} fps={} intra={} threads={threads} gpu={} preset={} crf={} background={background}",
-        geometry.width,
-        geometry.height,
-        geometry.block,
-        geometry.symbol_bits,
-        geometry.intensity,
+        width,
+        height,
+        probe.layer.block(),
+        probe.layer.symbol_bits(),
+        probe.layer.intensity(),
         probe.parity,
         probe.fps,
         u8::from(probe.intra),
@@ -1018,7 +1046,11 @@ fn measure_stealth(
     ctx: &Ctx,
 ) -> Result<Vec<calibrate::Stealth>> {
     // Enough frames for a stable size and speed, few enough to stay quick.
-    const FRAMES: usize = 96;
+    // A lattice frame carries over ten times as much.
+    let data_frames = match probe.layer {
+        stealth::Layer::Pairs(_) => 96,
+        stealth::Layer::Lattice(_) => 28,
+    };
     const CPU_PRESETS: [&str; 5] = ["ultrafast", "veryfast", "faster", "medium", "slow"];
     // Hardware encoders fold the x264 names into about three speeds.
     const GPU_PRESETS: [&str; 3] = ["ultrafast", "medium", "slow"];
@@ -1064,7 +1096,7 @@ fn measure_stealth(
 
     let temp = tempfile::tempdir().context("could not create a calibration directory")?;
     let payload = temp.path().join("payload.bin");
-    let bytes = (FRAMES * probe.geometry.frame_bytes() * (255 - probe.parity) / 255) as u64;
+    let bytes = (data_frames * probe.layer.frame_bytes() * (255 - probe.parity) / 255) as u64;
     generate_bytes(&payload, bytes)?;
     eprintln!(
         "Measuring {} encoders with this background (once per background and layer)...",
@@ -1093,6 +1125,11 @@ fn measure_stealth(
             &payload,
             &video_path,
             StealthLayer {
+                // A chosen block size keeps the layer of a tiny file.
+                block: match probe.layer {
+                    stealth::Layer::Pairs(geometry) => Some(geometry.block as u16),
+                    stealth::Layer::Lattice(_) => None,
+                },
                 no_audio: true,
                 ..layer
             },
@@ -1104,7 +1141,7 @@ fn measure_stealth(
         let encode_s = started.elapsed().as_secs_f64();
         let mp4 = fs::metadata(&video_path)?.len();
         let started = Instant::now();
-        let (width, height) = (probe.geometry.width, probe.geometry.height);
+        let (width, height) = probe.layer.size();
         decode_stealth(
             &run_tools,
             &video_path,
@@ -1416,8 +1453,8 @@ fn decode_stealth(
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
-    let mut reader = stealth::Reader::open(video::Prefetch::new(pipe), width, height)?;
-    reader.strict = options.strict;
+    let mut reader = stealth::AnyReader::open(video::Prefetch::new(pipe), width, height)?;
+    reader.set_strict(options.strict);
     let parity = reader.parity();
     let protected = reader.protected();
     let codec = ecc::Codec::new(parity);

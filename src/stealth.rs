@@ -17,7 +17,8 @@ use crate::format::{
     ECC_SIZE, Grid, Layout, TRANSPORT_SIZE, parse_transport, stealth_transport, transport_vote,
     validate_resolution,
 };
-use crate::video::{Encoder, Progress, Tools, local_path};
+use crate::lattice;
+use crate::video::{Encoder, Gpu, Progress, Tools, local_path};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -46,6 +47,7 @@ pub const INTENSITY: i16 = 25;
 /// stays reachable within the 30..=225 sample clamp at any block brightness.
 pub const MIN_INTENSITY: i16 = 5;
 pub const MAX_INTENSITY: i16 = 50;
+pub const INTENSITIES: std::ops::RangeInclusive<i16> = MIN_INTENSITY..=MAX_INTENSITY;
 /// Anchor rows along the top and bottom borders and anchor columns on both
 /// side borders carry a static checkerboard pattern for grid alignment.
 pub const ANCHOR_TOP_ROWS: usize = 3;
@@ -64,6 +66,82 @@ const ANCHOR_MARGIN: u32 = 6;
 /// The sum of a block that falls entirely outside of the frame; it keeps a
 /// shifted candidate from winning the alignment score.
 const DIFFERENT_SUM_SENTINEL: u64 = 0;
+
+/// One of the two ways to hide data in a background.
+#[derive(Clone, Copy, Debug)]
+pub enum Layer {
+    /// Brightness differences between pairs of blocks: large, but made to
+    /// survive another video encoder.
+    Pairs(Geometry),
+    /// Transform coefficients: much smaller, for videos that stay as they are.
+    Lattice(lattice::Grid),
+}
+
+impl Layer {
+    pub fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Pairs(geometry) => (geometry.width, geometry.height),
+            Self::Lattice(grid) => (grid.width, grid.height),
+        }
+    }
+
+    pub fn block(&self) -> usize {
+        match self {
+            Self::Pairs(geometry) => geometry.block,
+            Self::Lattice(_) => lattice::BLOCK,
+        }
+    }
+
+    pub fn symbol_bits(&self) -> usize {
+        match self {
+            Self::Pairs(geometry) => geometry.symbol_bits,
+            Self::Lattice(_) => lattice::SYMBOL_BITS,
+        }
+    }
+
+    pub fn intensity(&self) -> i16 {
+        match self {
+            Self::Pairs(geometry) => geometry.intensity,
+            Self::Lattice(grid) => grid.intensity,
+        }
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        match self {
+            Self::Pairs(geometry) => geometry.frame_bytes(),
+            Self::Lattice(grid) => grid.frame_bytes(),
+        }
+    }
+
+    /// The lossiest quality (CRF, or QP for the lattice) that still restores.
+    pub fn safe_quality(&self, parity: usize, intra: bool) -> u8 {
+        match self {
+            Self::Pairs(geometry) => safe_crf(geometry, parity, intra),
+            Self::Lattice(grid) => grid.safe_qp(parity),
+        }
+    }
+
+    /// The number of frames that store `protected` bytes of codewords.
+    pub fn frames(&self, protected: u64) -> u64 {
+        let stream = HEADER_BYTES as u64 + protected - ECC_SIZE as u64;
+        let data = stream.div_ceil(self.frame_bytes() as u64);
+        match self {
+            Self::Pairs(_) => data,
+            Self::Lattice(_) => lattice::total_frames(data),
+        }
+    }
+
+    fn is_clean(&self, index: u64) -> bool {
+        matches!(self, Self::Lattice(_)) && lattice::is_clean(index)
+    }
+
+    fn modulate(&self, image: &mut [u8], payload: &[u8]) {
+        match self {
+            Self::Pairs(geometry) => modulate(image, *geometry, payload),
+            Self::Lattice(grid) => grid.modulate(image, payload),
+        }
+    }
+}
 
 /// Fixed stealth-layer geometry derived from the output resolution, the
 /// modulation block size, the modulation depth and the layer intensity.
@@ -190,18 +268,10 @@ impl Geometry {
 
 /// Fixed stealth encoding settings resolved from the CLI and config file.
 pub struct StealthSettings {
-    pub width: usize,
-    pub height: usize,
-    /// The background is resampled to `width` x `height`; encoding skips the
+    pub layer: Layer,
+    /// The background is resampled to the layer's size; encoding skips the
     /// (identity) scale filter when the background already matches.
     pub rescale: bool,
-    pub block: usize,
-    /// Modulation bits per block pair: 2 by default, 4 with `--stealth-dense`
-    /// (double the data rate over the same outer luma span).
-    pub symbol_bits: usize,
-    /// The data layer's outer luma level (default `INTENSITY`); higher is
-    /// more visible and survives aggressive re-encoding better.
-    pub intensity: i16,
     pub fps: u8,
     pub crf: u8,
     pub preset: String,
@@ -755,8 +825,8 @@ pub fn safe_crf(geometry: &Geometry, parity: usize, intra: bool) -> u8 {
 }
 
 /// Sizes a fresh frame reservoir before it is filled from FFmpeg.
-const fn frame_len(geometry: Geometry) -> usize {
-    geometry.width * geometry.height * 3 / 2
+const fn frame_len((width, height): (usize, usize)) -> usize {
+    width * height * 3 / 2
 }
 
 /// Spawns the two FFmpeg processes (the looping background reader and the
@@ -771,34 +841,27 @@ pub(crate) fn encode<R: Read + Send>(
     dir: &Path,
     mut stream: R,
 ) -> Result<NamedTempFile> {
-    let geometry = Geometry::build(
-        settings.width,
-        settings.height,
-        settings.block,
-        settings.symbol_bits,
-        settings.intensity,
-    )?;
+    let layer = settings.layer;
+    let (width, height) = layer.size();
     let transport_header = stealth_transport(
         Grid {
-            width: settings.width,
-            height: settings.height,
-            block: settings.block,
+            width,
+            height,
+            block: layer.block(),
         },
         settings.parity,
         layout.protected,
-        settings.symbol_bits as u8,
-        settings.intensity as u8,
+        layer.symbol_bits() as u8,
+        layer.intensity() as u8,
     );
-    let header_bytes = (MARKER.len() + TRANSPORT_SIZE) as u64;
-    let coded = layout.protected - ECC_SIZE as u64;
-    let frames = (header_bytes + coded).div_ceil(geometry.frame_bytes() as u64);
+    let frames = layer.frames(layout.protected);
     let tmp = tempfile::Builder::new()
         .prefix(".file2video-")
         .tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
     let crf = settings.crf.to_string();
     let fps = settings.fps.to_string();
-    let size = format!("{}x{}", settings.width, settings.height);
+    let size = format!("{width}x{height}");
 
     let mut read_cmd = Command::new(&tools.ffmpeg);
     read_cmd
@@ -808,10 +871,7 @@ pub(crate) fn encode<R: Read + Send>(
         .args([
             "-vf",
             &if settings.rescale {
-                format!(
-                    "scale={}:{}:flags=bicubic,setsar=1",
-                    settings.width, settings.height
-                )
+                format!("scale={width}:{height}:flags=bicubic,setsar=1")
             } else {
                 "setsar=1".to_owned()
             },
@@ -829,10 +889,20 @@ pub(crate) fn encode<R: Read + Send>(
             .stdout
             .take()
             .context("missing FFmpeg stdout")?,
-        frame_len(geometry),
+        frame_len(layer.size()),
     );
 
-    let encoder = tools.select_encoder(settings.crf, &settings.preset)?;
+    let encoder = if matches!(layer, Layer::Lattice(_)) {
+        // Only x264 has the settings this layer depends on.
+        ensure!(tools.gpu == Gpu::Off, "this stealth layer needs libx264");
+        eprintln!(
+            "Encoding with libx264 on the CPU (preset {}, QP {}).",
+            settings.preset, settings.crf
+        );
+        Encoder::Cpu
+    } else {
+        tools.select_encoder(settings.crf, &settings.preset)?
+    };
     let mut cmd = Command::new(&tools.ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args([
@@ -868,10 +938,21 @@ pub(crate) fn encode<R: Read + Send>(
     let quality;
     match encoder {
         Encoder::Cpu => {
-            cmd.args(["-vf", "format=yuv420p"])
-                .args(["-c:v", "libx264", "-preset", &settings.preset])
-                .args(["-crf", &crf])
-                .args(["-threads:v", &tools.threads.to_string()])
+            cmd.args(["-vf", "format=yuv420p"]).args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                &settings.preset,
+            ]);
+            if let Layer::Lattice(grid) = layer {
+                cmd.args([
+                    "-x264-params",
+                    &grid.x264_params(settings.crf, &settings.preset),
+                ]);
+            } else {
+                cmd.args(["-crf", &crf]);
+            }
+            cmd.args(["-threads:v", &tools.threads.to_string()])
                 .args(["-pix_fmt", "yuv420p"]);
         }
         Encoder::Gpu(backend) => {
@@ -894,7 +975,7 @@ pub(crate) fn encode<R: Read + Send>(
         .stdout(Stdio::null());
     let mut process = tools.spawn(cmd)?;
     let pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
-    let mut writer = Writer::start(pipe, bg_frames, geometry, Progress::new("Encode", frames));
+    let mut writer = Writer::start(pipe, bg_frames, layer, Progress::new("Encode", frames));
     let outcome = (|| -> Result<u64> {
         let codec = ecc::Codec::new(settings.parity);
         writer.push(&MARKER)?;
@@ -1002,24 +1083,22 @@ struct Writer {
     failure: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     sent: u64,
+    /// Payload bytes in the frames sent so far, and given to the worker.
     bytes: u64,
+    pushed: u64,
+    /// The most payload that may wait in memory.
+    ahead: u64,
 }
 
 impl Writer {
-    fn start(
-        pipe: ChildStdin,
-        bg_frames: BgFrames,
-        geometry: Geometry,
-        progress: Progress,
-    ) -> Self {
+    fn start(pipe: ChildStdin, bg_frames: BgFrames, layer: Layer, progress: Progress) -> Self {
         let (inbox, inbox_rx) = std::sync::mpsc::channel();
         let (frame_tx, frames) = std::sync::mpsc::sync_channel(2);
         let (spares_tx, spares) = std::sync::mpsc::channel();
         let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
         let worker_failure = std::sync::Arc::clone(&failure);
         let worker = std::thread::spawn(move || {
-            if let Err(error) =
-                write_frames(bg_frames, geometry, progress, inbox_rx, frame_tx, spares)
+            if let Err(error) = write_frames(bg_frames, layer, progress, inbox_rx, frame_tx, spares)
             {
                 *worker_failure.lock().unwrap() = Some(error);
             }
@@ -1033,6 +1112,8 @@ impl Writer {
             worker: Some(worker),
             sent: 0,
             bytes: 0,
+            pushed: 0,
+            ahead: 8 * layer.frame_bytes() as u64,
         }
     }
 
@@ -1053,6 +1134,19 @@ impl Writer {
             if inbox.send(data.to_vec()).is_err() {
                 self.check_failure()?;
                 anyhow::bail!("the stealth frame worker stopped unexpectedly");
+            }
+            self.pushed += data.len() as u64;
+        }
+        // The error correction is much faster than the video encoder: wait
+        // for frames instead of keeping the whole file in memory. The worker
+        // holds a few frames at most, so more must be on their way.
+        while self.pushed - self.bytes > self.ahead {
+            match self.frames.as_ref().expect("writer dropping").recv() {
+                Ok(frame) => self.write_frame(frame)?,
+                Err(_) => {
+                    self.check_failure()?;
+                    anyhow::bail!("the stealth frame worker stopped unexpectedly");
+                }
             }
         }
         // Ship every frame that is already ready so the producer never runs
@@ -1122,13 +1216,13 @@ impl Drop for Writer {
 /// background frames and hands the results to the writer thread.
 fn write_frames(
     mut bg_frames: BgFrames,
-    geometry: Geometry,
+    layer: Layer,
     mut progress: Progress,
     inbox: std::sync::mpsc::Receiver<Vec<u8>>,
     frames: std::sync::mpsc::SyncSender<Frame>,
     spares: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
-    let frame_bytes = geometry.frame_bytes();
+    let frame_bytes = layer.frame_bytes();
     let mut pending: Vec<u8> = Vec::new();
     let mut sent = 0u64;
     let mut bytes = 0u64;
@@ -1137,7 +1231,7 @@ fn write_frames(
             bg_frames.recycle(spent);
         }
         let mut image = bg_frames.next()?;
-        modulate(&mut image, geometry, &pending[..used]);
+        layer.modulate(&mut image, &pending[..used]);
         Ok(Frame { image, bits: used })
     };
     let mut done = false;
@@ -1163,6 +1257,12 @@ fn write_frames(
         // the payload arrives in byte chunks.
         let whole = pending.len() / frame_bytes * frame_bytes;
         for payload in pending[..whole].chunks_exact(frame_bytes) {
+            while layer.is_clean(sent) {
+                if frames.send(render(&[], 0)?).is_err() {
+                    anyhow::bail!("the stealth writer stopped accepting frames");
+                }
+                sent += 1;
+            }
             let frame = render(payload, frame_bytes)?;
             if frames.send(frame).is_err() {
                 anyhow::bail!("the stealth writer stopped accepting frames");
@@ -1177,11 +1277,21 @@ fn write_frames(
     // clamped background, and rogue decoder output is caught by the strict
     // stream length plus Reed-Solomon parity.
     if !pending.is_empty() {
+        while layer.is_clean(sent) {
+            let _ = frames.send(render(&[], 0)?);
+            sent += 1;
+        }
         let used = pending.len();
         let frame = render(&pending, used)?;
         let _ = frames.send(frame);
         sent += 1;
         bytes += used as u64;
+        progress.update(sent, bytes)?;
+    }
+    if matches!(layer, Layer::Lattice(_)) {
+        // The encoder uses the last frame as a reference.
+        let _ = frames.send(render(&[], 0)?);
+        sent += 1;
         progress.update(sent, bytes)?;
     }
     Ok(())
@@ -1213,9 +1323,81 @@ pub(crate) struct Reader<R> {
     progress: Progress,
 }
 
+/// A stealth video of either layer.
+pub(crate) enum AnyReader<R> {
+    Pairs(Box<Reader<std::io::Chain<std::io::Cursor<Vec<u8>>, R>>>),
+    Lattice(Box<lattice::Reader<R>>),
+}
+
+impl<R: Read> AnyReader<R> {
+    pub(crate) fn open(mut pipe: R, width: usize, height: usize) -> Result<Self> {
+        // The lattice starts in the second frame; the other layers in the
+        // first, which may be the only one.
+        let frame = frame_len((width, height));
+        let mut start = Vec::with_capacity(2 * frame);
+        Read::by_ref(&mut pipe)
+            .take(2 * frame as u64)
+            .read_to_end(&mut start)?;
+        if start.len() == 2 * frame {
+            match lattice::Reader::open(pipe, &start[frame..], width, height) {
+                Ok(reader) => return Ok(Self::Lattice(Box::new(reader))),
+                Err(back) => pipe = back,
+            }
+        }
+        let pipe = std::io::Cursor::new(start).chain(pipe);
+        Ok(Self::Pairs(Box::new(Reader::open(pipe, width, height)?)))
+    }
+
+    pub(crate) fn set_strict(&mut self, strict: bool) {
+        match self {
+            Self::Pairs(reader) => reader.strict = strict,
+            Self::Lattice(reader) => reader.strict = strict,
+        }
+    }
+
+    pub(crate) fn parity(&self) -> usize {
+        match self {
+            Self::Pairs(reader) => reader.parity(),
+            Self::Lattice(reader) => reader.parity(),
+        }
+    }
+
+    pub(crate) fn protected(&self) -> u64 {
+        match self {
+            Self::Pairs(reader) => reader.protected(),
+            Self::Lattice(reader) => reader.protected(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        match self {
+            Self::Pairs(reader) => reader.finish(),
+            Self::Lattice(reader) => reader.finish(),
+        }
+    }
+}
+
+impl<R: Read> Read for AnyReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Pairs(reader) => reader.read(out),
+            Self::Lattice(reader) => reader.read(out),
+        }
+    }
+}
+
+impl<R: Read> ecc::Reread for AnyReader<R> {
+    fn reread(&self, behind: usize, attempt: usize, out: &mut [u8]) -> bool {
+        match self {
+            Self::Pairs(reader) => reader.reread(behind, attempt, out),
+            Self::Lattice(reader) => reader.reread(behind, attempt, out),
+        }
+    }
+}
+
 /// The marker has no error correction, so accept some damage; a match by
 /// chance is still rejected by the first codeword or the transport header.
-fn resembles_marker(data: &[u8]) -> bool {
+pub fn resembles_marker(data: &[u8]) -> bool {
     let wrong: u32 = data
         .iter()
         .zip(MARKER)

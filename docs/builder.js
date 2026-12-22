@@ -97,6 +97,24 @@
       - faint - parityCost - (intra ? 3 : 0) - (block < 4 ? 5 : 0)));
   }
 
+  // Keep in step with Grid::new() and total_frames() in src/lattice.rs: the
+  // dense layer, unless something on the page asks for block pairs.
+  function denseGrid(width, height, intensity, size) {
+    if (!bEl("b-stealth-dense").checked || bNum("b-stealth-block") !== null
+      || bEl("b-intra").checked || !["", "auto", "off"].includes(bVal("b-gpu"))) return null;
+    const step = Math.max(4, Math.round(intensity / 5));
+    const share = Math.pow((0.6 * intensity) / (4.6 * step), 2);
+    const coefficients = Math.min(28, Math.max(6, Math.round(share * 32) * 2));
+    const blocks = Math.floor(width / 8) * Math.floor(height / 8);
+    const frameBytes = blocks * coefficients / 2;
+    return frameBytes >= 711 && size >= Math.floor(frameBytes / 8) ? { blocks, coefficients, frameBytes } : null;
+  }
+
+  function denseFrames(data) {
+    const rest = (data - 1) % 224;
+    return Math.floor((data - 1) / 224) * 257 + rest + Math.floor(rest / 7) + 3;
+  }
+
   // ---- Advice from the priority sliders --------------------------------------
   function buildAdvice() {
     const size = Number(bEl("b-priority-size").value);
@@ -107,18 +125,22 @@
     const why = [];
     const pick = {};
     if (stealth) {
-      pick.block = robust >= 8 ? 6 : 4;
+      pick.dense = robust <= 5;
+      pick.block = pick.dense ? null : robust >= 8 ? 6 : 4;
       pick.intensity = robust >= 8 ? 50 : robust >= 6 ? 40 : 25;
-      pick.dense = speed >= 8 && robust <= 5;
       if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); }
+      if (pick.dense) {
+        args.push("--stealth <background.mp4>", "--stealth-dense", "--stealth-intensity " + pick.intensity);
+        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when a site will compress the video again.");
+        return { args, why, pick };
+      }
       pick.ecc = robust >= 8 ? 96 : 64;
-      const spacing = (2 * pick.intensity) / ((1 << (pick.dense ? 4 : 2)) - 1);
+      const spacing = (2 * pick.intensity) / 3;
       pick.intra = robust >= 7;
-      const safe = safeStealthCrf(pick.dense ? 4 : 2, pick.intensity, pick.ecc, pick.intra, pick.block);
+      const safe = safeStealthCrf(2, pick.intensity, pick.ecc, pick.intra, pick.block);
       pick.crf = Math.min(safe, size >= 8 ? 17 : 15);
       args.push("--stealth <background.mp4>", "--stealth-block " + pick.block,
         "--stealth-intensity " + pick.intensity, "--ecc-symbols " + pick.ecc, "--crf " + pick.crf);
-      if (pick.dense) args.push("--stealth-dense");
       if (pick.intra) args.push("--intra");
       why.push(robust >= 8
         ? "Maximum robustness: block 6 and intensity 50 survive aggressive re-encoding (YouTube), and 96 parity symbols add margin \u2014 at a clear size and speed cost."
@@ -127,7 +149,7 @@
           : "Default balance: intensity 25 with block 4 keeps the layer subtle, the video small and the encode fast.");
       why.push("CRF " + pick.crf + " stays inside the measured restore boundary for a " +
         spacing.toFixed(1) + "-level spacing; raising CRF shrinks the MP4 but past that boundary the restore fails.");
-      why.push("Expect a stealth MP4 of roughly 4\u20137\u00d7 the payload regardless \u2014 the hidden layer is near-random noise, and that entropy has to fit in the video.");
+      why.push("Expect a stealth MP4 of roughly 5\u201320\u00d7 the payload \u2014 the hidden layer is near-random noise, and that entropy has to fit in the video.");
     } else {
       if (size >= 8) {
         pick.compress = "high";
@@ -171,11 +193,11 @@
     const a = buildAdvice();
     const p = a.pick;
     if (bStealth()) {
-      if (p.block) bEl("b-stealth-block").value = String(p.block);
+      bEl("b-stealth-block").value = p.block ? String(p.block) : "";
       if (p.intensity) bEl("b-stealth-intensity").value = String(p.intensity);
       bEl("b-stealth-dense").checked = !!p.dense;
-      if (p.ecc) bEl("b-ecc").value = String(p.ecc);
-      if (p.crf) bEl("b-crf").value = String(p.crf);
+      bEl("b-ecc").value = p.ecc ? String(p.ecc) : "";
+      bEl("b-crf").value = p.crf ? String(p.crf) : "";
       bEl("b-intra").checked = !!p.intra;
     } else {
       if (p.compress) bEl("b-compress").value = p.compress;
@@ -237,20 +259,30 @@
     const nameBytes = new TextEncoder().encode(name).length;
     const plain = size + 22 + nameBytes;
     const encrypted = plain + 128; // the crypto (or integrity) header precedes the payload
+    const grid = stealth ? denseGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
+      bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const parity = bNum("b-ecc") ?? (stealth
-      ? 64
+      ? (grid ? 16 : 64)
       : { light: 64, medium: 32, high: 16 }[bEl("b-compress").value] || 32);
     const { words, protectedLen } = layoutFor(encrypted, parity);
     const fps = bNum("b-fps") ?? 30;
     const noPassword = bEl("b-no-password").checked;
-    if (stealth && parity > 64) {
+    if (stealth && !grid && parity > 64) {
       addWarn(false, "Parity " + parity + " adds ~" + (parity - 64) + "% stream size over the 64 default; lower --ecc-symbols (or --stealth-intensity) if the file size matters.");
     }
 
     let frames = 0;
     let est = 0;
     let crosses = false;
-    if (stealth) {
+    if (grid) {
+      frames = denseFrames(Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes));
+      const intensity = bNum("b-stealth-intensity") ?? 25;
+      // Measured 720p and 1080p round trips on calm and busy backgrounds.
+      est = size * (intensity >= 25 ? 1.65 : 2.4) * 239 / (255 - parity);
+      addRow("Data per frame", fmtBytes(grid.frameBytes) + " (" + grid.blocks.toLocaleString() + " blocks \u00d7 " + grid.coefficients + " coefficients)");
+      addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.85) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
+      addWarn(false, "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
+    } else if (stealth) {
       const block = bNum("b-stealth-block") ?? 4;
       const intensity = bNum("b-stealth-intensity") ?? 25;
       const sb = bEl("b-stealth-dense").checked ? 4 : 2;
@@ -320,7 +352,9 @@
           addRow("Background audio", "muxed as AAC 192 kbit/s (\u2248 " + fmtBytes(audioBytes) + ") \u2014 tick --stealth-no-audio to drop it");
         }
       }
-      if (stealth) {
+      if (grid) {
+        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / (5 * 1024 * 1024)) + " on four CPU cores");
+      } else if (stealth) {
         const block = bNum("b-stealth-block") ?? 4;
         addRow("Encode wall-clock guess", "\u2248 " + fmtTime(frames / (275 * 16 / (block * block))) + " on an AMD 760M iGPU at 720p (\u2248275 fps measured at block 4; scale for your GPU)");
       } else {

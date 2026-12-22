@@ -787,8 +787,15 @@ fn stealth_dense_defaults_to_a_restorable_quality() {
             .unwrap(),
     );
     for (name, crf, flags) in [
-        ("dense", "CRF 12,", &[][..]),
-        ("bright", "CRF 15,", &["--stealth-intensity", "40"][..]),
+        ("dense", "QP 13,", &[][..]),
+        ("bright", "QP 19,", &["--stealth-intensity", "40"][..]),
+        ("faint", "QP 7,", &["--stealth-intensity", "5"][..]),
+        (
+            "weak",
+            "QP 17,",
+            &["--stealth-intensity", "40", "--ecc-symbols", "8"][..],
+        ),
+        ("pairs", "CRF 12,", &["--stealth-block", "4"][..]),
         (
             "intra",
             "CRF 12,",
@@ -809,6 +816,37 @@ fn stealth_dense_defaults_to_a_restorable_quality() {
         success(cli(dir, &["decode", &video, &restored]));
         assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{name}");
     }
+}
+
+// Long enough for several loops of the background and for a second key frame.
+#[test]
+fn the_dense_layer_is_small_over_many_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(2_000_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    success(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=242x146:rate=30:duration=3"])
+            .args(["-f", "lavfi", "-i", "sine=duration=3"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "background.mp4"])
+            .output()
+            .unwrap(),
+    );
+    let mut args = vec!["encode", "payload.bin", "video.mp4", "--no-password"];
+    args.extend(["--stealth", "background.mp4", "--stealth-dense"]);
+    args.extend(["--stealth-intensity", "40", "--preset", "veryfast"]);
+    let encoded = cli(dir, &args);
+    success(encoded.clone());
+    let stderr = String::from_utf8_lossy(&encoded.stderr);
+    assert!(stderr.contains("writing 326 frames"), "{stderr}");
+    let size = fs::metadata(dir.join("video.mp4")).unwrap().len();
+    assert!(size < 5_000_000, "{size}");
+    success(cli(dir, &["decode", "video.mp4", "restored.bin"]));
+    assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
 }
 
 #[test]

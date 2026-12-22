@@ -739,7 +739,7 @@ impl App {
                 Style::Stealth => {
                     hint(
                         ui,
-                        "Hides your file in a video you choose. The result is usually 5 to 20 times as large as your file.",
+                        "Hides your file in a video you choose. The result is usually 1.5 to 2 times as large as your file.",
                     );
                     if file_area(
                         ui,
@@ -761,7 +761,7 @@ impl App {
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
                     ui.checkbox(
                         &mut create.robust,
-                        "Extra robust, for sites that compress videos again (much larger)",
+                        "Extra robust, for sites that compress videos again (often over 10 times as large)",
                     );
                 }
             }

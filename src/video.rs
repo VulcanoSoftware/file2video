@@ -448,6 +448,12 @@ impl Tools {
             .collect()
     }
 
+    /// Whether this FFmpeg build has the named encoder.
+    pub fn has_encoder(&self, name: &str) -> bool {
+        self.encoder_list()
+            .is_ok_and(|list| list.split_whitespace().any(|word| word == name))
+    }
+
     fn encoder_list(&self) -> Result<Arc<str>> {
         crate::download::query(&self.ffmpeg, "-encoders")
             .with_context(|| format!("could not list the encoders of {}", self.ffmpeg.display()))
