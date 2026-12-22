@@ -833,7 +833,7 @@ fn encode_stealth(
             width,
             height,
             fps,
-            if grid.is_some() { "QP" } else { "CRF" },
+            data_layer.quality_name(),
             if keep_audio {
                 ", keeping the background audio"
             } else {
@@ -1020,10 +1020,11 @@ fn optimise_for_stealth(
     };
     let result = &best.result;
     eprintln!(
-        "Optimised for {}: {} with preset {} and CRF {} ({:.1}s per MiB, video {:.1}x the file size in the measurement).",
+        "Optimised for {}: {} with preset {} and {} {} ({:.1}s per MiB, video {:.1}x the file size in the measurement).",
         target.label(),
         result.backend,
         best.preset,
+        probe.layer.quality_name(),
         best.crf,
         (result.encode_s + result.decode_s) * 1_048_576.0 / result.payload.max(1) as f64,
         result.mp4 as f64 / result.payload.max(1) as f64,
@@ -1194,9 +1195,10 @@ fn measure_stealth(
             worker::check()?;
         }
         let name = format!(
-            "{} {} CRF {}",
+            "{} {} {} {}",
             encoder.gpu.short_name(),
             encoder.preset,
+            probe.layer.quality_name(),
             encoder.crf
         );
         match outcome {
@@ -2071,11 +2073,15 @@ fn run() -> Result<()> {
                 )?,
             };
             worker::send("done", &[&output.display()]);
+            let video_size = fs::metadata(&output)?.len();
+            let file_size = fs::metadata(&input)?.len();
             eprintln!(
-                "Wrote {} frames in {} in {:.2}s.",
+                "Wrote {} frames in {} in {:.2}s: {}, {:.2}x the file size.",
                 frames,
                 output.display(),
-                start.elapsed().as_secs_f64()
+                start.elapsed().as_secs_f64(),
+                video::size_text(video_size),
+                video_size as f64 / file_size.max(1) as f64
             );
         }
         Operation::Decode {

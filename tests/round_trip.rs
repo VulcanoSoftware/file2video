@@ -1046,6 +1046,7 @@ fn optimise_measures_stealth_per_background_and_layer() {
     let first = encode("1.mp4", "one.mp4", &smallest);
     assert!(first.contains("Measuring 5 encoders"), "{first}");
     assert!(first.contains("Optimised for smallest: cpu"), "{first}");
+    assert!(first.contains(" QP ") && !first.contains("CRF"), "{first}");
     // Another target reuses the measurements of the same background.
     let fastest = ["--stealth-dense", "--optimise", "fastest"];
     let second = encode("2.mp4", "one.mp4", &fastest);
@@ -1188,6 +1189,9 @@ fn the_log_has_everything_except_the_password() {
     for part in ["=== file2video", "Running: ", "libx264", "--password ***"] {
         assert!(log.contains(part), "{part} is missing in:\n{log}");
     }
+    let video = fs::metadata(dir.join("out.mp4")).unwrap().len();
+    let ratio = format!("{:.2}x the file size.", video as f64 / 9.0);
+    assert!(log.contains(&ratio), "{ratio} is missing in:\n{log}");
 
     // A second run is added to the file, also when it fails.
     let equals = format!("--password=wrong {password}");

@@ -113,6 +113,14 @@ impl Layer {
         }
     }
 
+    /// What x264 calls the quality setting of this layer.
+    pub fn quality_name(&self) -> &'static str {
+        match self {
+            Self::Pairs(_) => "CRF",
+            Self::Lattice(_) => "QP",
+        }
+    }
+
     /// The lossiest quality (CRF, or QP for the lattice) that still restores.
     pub fn safe_quality(&self, parity: usize, intra: bool) -> u8 {
         match self {

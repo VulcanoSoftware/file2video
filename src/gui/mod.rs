@@ -251,7 +251,10 @@ fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
         Some(path) => (
             name_of(path),
             match std::fs::metadata(path) {
-                Ok(file) => format!("{}  -  click to change", size_text(file.len())),
+                Ok(file) => format!(
+                    "{}  -  click to change",
+                    crate::video::size_text(file.len())
+                ),
                 Err(_) => "this file can no longer be read".to_owned(),
             },
         ),
@@ -330,23 +333,6 @@ fn name_of(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
-}
-
-fn size_text(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = "bytes";
-    for next in ["KB", "MB", "GB", "TB"] {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = next;
-    }
-    if unit == "bytes" {
-        format!("{bytes} bytes")
-    } else {
-        format!("{value:.1} {unit}")
-    }
 }
 
 fn time_text(left: Duration) -> String {
@@ -851,7 +837,7 @@ impl App {
                     None,
                     format!(
                         "Downloading FFmpeg, only needed once ({})...",
-                        size_text(*bytes)
+                        crate::video::size_text(*bytes)
                     ),
                 ),
                 Stage::Measuring { step, steps } => (
@@ -904,7 +890,7 @@ impl App {
                     ui.label(RichText::new("Done!").heading().color(SUCCESS));
                     ui.strong(name_of(path));
                     if let Ok(file) = std::fs::metadata(path) {
-                        hint(ui, &size_text(file.len()));
+                        hint(ui, &crate::video::size_text(file.len()));
                     }
                     ui.add_space(6.0);
                     if ui
@@ -1320,8 +1306,8 @@ mod tests {
 
     #[test]
     fn numbers_read_naturally() {
-        assert_eq!(size_text(12), "12 bytes");
-        assert_eq!(size_text(953 * 1024 * 1024), "953.0 MB");
+        assert_eq!(crate::video::size_text(12), "12 bytes");
+        assert_eq!(crate::video::size_text(953 * 1024 * 1024), "953.0 MB");
         assert_eq!(time_text(Duration::from_secs(61)), "about 2 min left");
         assert_eq!(
             time_text(Duration::from_secs(3900)),

@@ -974,6 +974,24 @@ fn human_duration(seconds: u64) -> String {
     }
 }
 
+/// A file size in the units that Windows shows.
+pub fn size_text(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "bytes";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "bytes" {
+        format!("{bytes} bytes")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
 pub fn speed(bytes: u64, seconds: f64) -> String {
     let rate = bytes as f64 / seconds / (1024.0 * 1024.0);
     format!("{rate:.1} MB/s")
