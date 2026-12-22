@@ -274,45 +274,31 @@ pub fn modulate_at(image: &mut [u8], geometry: Geometry, dx: usize, dy: usize, b
     }
 }
 
-/// Per-block scan results gathered in a single read pass: the pixel sum,
-/// the total headroom towards the fixed 30..=225 sample extremes, and the
-/// extremes themselves (with the run length of the maximum) that gate the
-/// uniform-share fast path of `set_block_sum`.
+/// Per-block scan results gathered in a single read pass: the pixel sum and
+/// the extremes that gate the uniform-share fast path of `set_block_sum`.
 #[derive(Clone, Copy)]
 struct BlockStats {
     sum: i32,
-    head_down: i32,
-    head_up: i32,
     min: i32,
     max: i32,
-    max_count: i32,
 }
 
 impl BlockStats {
-    fn empty() -> Self {
+    #[inline(always)]
+    fn scan(image: &[u8], block: usize, width: usize, x0: usize, y0: usize) -> Self {
+        let (mut sum, mut min, mut max) = (0u32, u8::MAX, u8::MIN);
+        for y in y0..y0 + block {
+            let start = y * width + x0;
+            for &value in &image[start..start + block] {
+                sum += u32::from(value);
+                min = min.min(value);
+                max = max.max(value);
+            }
+        }
         Self {
-            sum: 0,
-            head_down: 0,
-            head_up: 0,
-            min: i32::MAX,
-            max: i32::MIN,
-            max_count: 0,
-        }
-    }
-
-    fn add(&mut self, value: u8) {
-        let v = i32::from(value);
-        self.sum += v;
-        self.head_down += v - 30;
-        self.head_up += 225 - v;
-        if v < self.min {
-            self.min = v;
-        }
-        if v > self.max {
-            self.max = v;
-            self.max_count = 1;
-        } else if v == self.max {
-            self.max_count += 1;
+            sum: sum as i32,
+            min: i32::from(min),
+            max: i32::from(max),
         }
     }
 }
@@ -326,7 +312,7 @@ impl BlockStats {
 /// The common case shares the needed change evenly: every pixel takes the
 /// same step and the first `remaining % area` pixels take one extra unit,
 /// taken only when neither the shared step nor the run-up can clamp any
-/// pixel (the scan's min/max and max run length prove that). The rare
+/// pixel (the scan's min/max prove that). The rare
 /// clamping case falls back to pixel-by-pixel distribution with suffix
 /// headroom bookkeeping: every pixel moves as far as needed while staying
 /// inside 30..=225, and the pair's mean-centring and level shift land
@@ -336,6 +322,7 @@ impl BlockStats {
 /// [30+intensity, 225-intensity] and the modulation levels never ask for
 /// more than `intensity * area` of sum change, so the target always lies
 /// within the block's reachable 30*area..=225*area sum span.
+#[inline(always)]
 fn set_block_sum(
     image: &mut [u8],
     block: usize,
@@ -356,19 +343,15 @@ fn set_block_sum(
     let share_fits = stats.min + share >= 30 && stats.max + share <= 225;
     let run_up_fits = rest == 0 || stats.max + share <= 224;
     if share_fits && run_up_fits {
-        let mut extra = rest;
-        for y in y0..y0 + block {
+        // Both bounds hold for every pixel, so the first `rest` pixels can
+        // take the extra unit without looking at their values.
+        for (y, first) in (y0..y0 + block).zip((0..).step_by(block)) {
             let start = y * width + x0;
-            for value in &mut image[start..start + block] {
-                let mut v = i32::from(*value) + share;
-                if extra > 0 && v <= 224 {
-                    v += 1;
-                    extra -= 1;
-                }
-                *value = v as u8;
+            for (inner, value) in image[start..start + block].iter_mut().enumerate() {
+                let extra = i32::from(first + (inner as i32) < rest);
+                *value = (i32::from(*value) + share + extra) as u8;
             }
         }
-        debug_assert_eq!(extra, 0, "the run-up must cover the whole remainder");
         return;
     }
     let mut remaining = remaining;
@@ -376,6 +359,8 @@ fn set_block_sum(
     // pixel the share it can actually take: the share is clamped to the
     // interval that still leaves the not-yet-visited pixels enough headroom
     // to absorb what is left, and to this pixel's own 30..=225 room.
+    let head_down = stats.sum - 30 * area;
+    let head_up = 225 * area - stats.sum;
     let mut seen_down = 0i32;
     let mut seen_up = 0i32;
     for y in y0..y0 + block {
@@ -383,8 +368,8 @@ fn set_block_sum(
         for (inner, value) in image[start..start + block].iter_mut().enumerate() {
             let position = (y - y0) * block + inner;
             let (down, up) = (i32::from(*value) - 30, 225 - i32::from(*value));
-            let suffix_down = stats.head_down - seen_down - down;
-            let suffix_up = stats.head_up - seen_up - up;
+            let suffix_down = head_down - seen_down - down;
+            let suffix_up = head_up - seen_up - up;
             let give = (remaining / (area - position as i32))
                 .clamp(remaining - suffix_up, remaining + suffix_down)
                 .clamp(-down, up);
@@ -458,8 +443,25 @@ fn modulate_row_at(
     bits: &[u8],
     row: usize,
 ) {
+    // A constant block size lets the compiler unroll the default's pixel
+    // loops; the other sizes share the generic copy.
+    match geometry.block {
+        BLOCK => modulate_row(image, geometry, BLOCK, dx, y0, bits, row),
+        block => modulate_row(image, geometry, block, dx, y0, bits, row),
+    }
+}
+
+#[inline(always)]
+fn modulate_row(
+    image: &mut [u8],
+    geometry: Geometry,
+    block: usize,
+    dx: usize,
+    y0: usize,
+    bits: &[u8],
+    row: usize,
+) {
     let width = geometry.width;
-    let block = geometry.block;
     for col in 0..geometry.columns {
         if geometry.is_anchor(col, row) {
             fill_block(
@@ -486,21 +488,9 @@ fn modulate_row_at(
         }
         let col = ANCHOR_COLS + 2 * pair;
         let x0 = col * block + dx;
-        // One scan over the pair's two adjacent blocks gathers both sums
-        // plus every headroom bookkeeping the write pass needs, replacing
-        // the older separate read passes per block.
-        let mut stats_a = BlockStats::empty();
-        let mut stats_b = BlockStats::empty();
-        for y in y0..y0 + block {
-            let row_pixels = &image[y * width + x0..y * width + x0 + 2 * block];
-            for &value in &row_pixels[..block] {
-                stats_a.add(value);
-            }
-            for &value in &row_pixels[block..] {
-                stats_b.add(value);
-            }
-        }
-        let x1 = (col + 1) * block + dx;
+        let x1 = x0 + block;
+        let stats_a = BlockStats::scan(image, block, width, x0, y0);
+        let stats_b = BlockStats::scan(image, block, width, x1, y0);
         let middle = i64::from((stats_a.sum + stats_b.sum) / 2);
         let (target_a, target_b) = if geometry.symbol_bits == 1 {
             if fetch_bit(bits, index) {
@@ -607,38 +597,86 @@ pub fn find_alignment(y: &[u8], geometry: Geometry, raster: &mut Raster) -> Opti
 pub fn demodulate(geometry: Geometry, offset: (usize, usize), raster: &Raster, out: &mut [u8]) {
     let (dx, dy) = offset;
     let block = geometry.block;
-    let area = (block * block) as i64;
-    let carrier = geometry.pairs * geometry.symbol_bits;
-    for (byte_index, byte) in out.iter_mut().enumerate() {
-        let mut value = 0u8;
-        for bit in 0..8 {
-            let index = byte_index * 8 + bit;
-            let row = index / carrier;
-            let within = index % carrier;
-            let pair = within / geometry.symbol_bits;
-            let sub = within % geometry.symbol_bits;
-            let col = ANCHOR_COLS + 2 * pair;
-            let a = raster.sum(col * block + dx, row * block + dy, block);
-            let b = raster.sum((col + 1) * block + dx, row * block + dy, block);
-            let one = if geometry.symbol_bits == 1 {
-                a > b
+    demodulate_with(geometry, out, |row, sums| {
+        for (col, sum) in (ANCHOR_COLS..).zip(sums) {
+            *sum = raster.sum(col * block + dx, row * block + dy, block) as u32;
+        }
+    });
+}
+
+/// Demodulates straight from the luma plane. Once the alignment is known
+/// every block is read exactly once, so summing the pixels beats building
+/// the integral image of the whole frame first.
+fn demodulate_plane(geometry: Geometry, offset: (usize, usize), luma: &[u8], out: &mut [u8]) {
+    let (dx, dy) = offset;
+    let block = geometry.block;
+    let first = ANCHOR_COLS * block + dx;
+    demodulate_with(geometry, out, |row, sums| {
+        sums.fill(0);
+        let lines = luma
+            .chunks_exact(geometry.width)
+            .skip(row * block + dy)
+            .take(block);
+        for line in lines {
+            match block {
+                BLOCK => add_line::<BLOCK>(&line[first..], sums),
+                _ => {
+                    for (sum, pixels) in sums.iter_mut().zip(line[first..].chunks(block)) {
+                        *sum += pixels.iter().map(|&value| u32::from(value)).sum::<u32>();
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn add_line<const B: usize>(line: &[u8], sums: &mut [u32]) {
+    let (blocks, partial) = line.as_chunks::<B>();
+    for (sum, pixels) in sums.iter_mut().zip(blocks) {
+        *sum += pixels.iter().map(|&value| u32::from(value)).sum::<u32>();
+    }
+    // A shifted grid can push the last block past the frame border.
+    if let Some(sum) = sums.get_mut(blocks.len()) {
+        *sum += partial.iter().map(|&value| u32::from(value)).sum::<u32>();
+    }
+}
+
+/// Shared symbol decision: `block_sums` fills the sums of one grid row's
+/// data blocks, and the symbols are packed most significant bit first.
+fn demodulate_with(
+    geometry: Geometry,
+    out: &mut [u8],
+    mut block_sums: impl FnMut(usize, &mut [u32]),
+) {
+    let area = (geometry.block * geometry.block) as i32;
+    let bits = geometry.symbol_bits;
+    let levels = 1i32 << bits;
+    let step = level_step(i64::from(area), bits, geometry.intensity) as i32;
+    let mut sums = vec![0u32; 2 * geometry.pairs];
+    let mut out = out.iter_mut();
+    let (mut value, mut filled) = (0u8, 0);
+    for row in 0..geometry.rows {
+        block_sums(row, &mut sums);
+        for &[a, b] in sums.as_chunks::<2>().0 {
+            let symbol = if bits == 1 {
+                u8::from(a > b)
             } else {
                 // Nearest-level decision: the levels sit 2*step apart, so
                 // (diff + n*step) / (2*step) rounds to the level index,
                 // clamped to the valid symbols.
-                let levels = 1i64 << geometry.symbol_bits;
-                let step = level_step(area, geometry.symbol_bits, geometry.intensity);
-                let diff = a as i64 - b as i64;
-                let symbol = (diff + levels * step)
-                    .div_euclid(2 * step)
-                    .clamp(0, levels - 1);
-                (symbol as u8 >> (geometry.symbol_bits - 1 - sub)) & 1 == 1
+                let diff = a as i32 - b as i32;
+                ((diff + levels * step).max(0) / (2 * step)).min(levels - 1) as u8
             };
-            if one {
-                value |= 1 << (7 - bit);
+            value = (value << bits) | symbol;
+            filled += bits;
+            if filled == 8 {
+                let Some(byte) = out.next() else {
+                    return;
+                };
+                *byte = value;
+                (value, filled) = (0, 0);
             }
         }
-        *byte = value;
     }
 }
 
@@ -651,7 +689,7 @@ const fn frame_len(geometry: Geometry) -> usize {
 /// encoder that muxes the looping background audio), modulates the
 /// Reed-Solomon stream into the frames, and returns the finished temporary
 /// video.
-pub(crate) fn encode<R: Read>(
+pub(crate) fn encode<R: Read + Send>(
     tools: &Tools,
     background: &Path,
     settings: &StealthSettings,
@@ -814,40 +852,44 @@ pub(crate) fn encode<R: Read>(
 /// then the pipe with it) makes FFmpeg exit with a broken pipe.
 struct BgFrames {
     frames: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// Spent buffers on their way back to the reader thread.
+    spares: std::sync::mpsc::Sender<Vec<u8>>,
     worker: Option<std::thread::JoinHandle<()>>,
-    len: usize,
 }
 
 impl BgFrames {
     fn start(pipe: ChildStdout, frame_len: usize) -> Self {
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        let (spares, spares_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let worker = std::thread::spawn(move || {
             let mut pipe = pipe;
-            let mut frame = vec![0; frame_len];
             loop {
-                if pipe.read_exact(&mut frame).is_err() || sender.send(frame.clone()).is_err() {
+                let mut frame = spares_rx.try_recv().unwrap_or_default();
+                frame.resize(frame_len, 0);
+                if pipe.read_exact(&mut frame).is_err() || sender.send(frame).is_err() {
                     break;
                 }
             }
         });
         Self {
             frames: Some(receiver),
+            spares,
             worker: Some(worker),
-            len: frame_len,
         }
     }
 
     /// The next background frame, or an error once the background reader
     /// stopped (end of stream or FFmpeg failure).
-    fn load(&mut self, image: &mut [u8]) -> Result<()> {
-        let frame = self
-            .frames
+    fn next(&mut self) -> Result<Vec<u8>> {
+        self.frames
             .as_ref()
             .and_then(|frames| frames.recv().ok())
-            .ok_or_else(|| anyhow::anyhow!("the stealth background video ended"))?;
-        ensure!(frame.len() == self.len, "unexpected background frame size");
-        image.copy_from_slice(&frame);
-        Ok(())
+            .ok_or_else(|| anyhow::anyhow!("the stealth background video ended"))
+    }
+
+    /// Returns a spent frame buffer for the next background frame.
+    fn recycle(&self, frame: Vec<u8>) {
+        let _ = self.spares.send(frame);
     }
 }
 
@@ -1013,13 +1055,14 @@ fn write_frames(
     spares: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
     let frame_bytes = geometry.frame_bytes();
-    let image_len = frame_len(geometry);
     let mut pending: Vec<u8> = Vec::new();
     let mut sent = 0u64;
     let mut bytes = 0u64;
     let mut render = |pending: &[u8], used: usize| -> Result<Frame> {
-        let mut image = spares.try_recv().unwrap_or_else(|_| vec![0; image_len]);
-        bg_frames.load(&mut image)?;
+        while let Ok(spent) = spares.try_recv() {
+            bg_frames.recycle(spent);
+        }
+        let mut image = bg_frames.next()?;
         modulate(&mut image, geometry, &pending[..used]);
         Ok(Frame { image, bits: used })
     };
@@ -1044,9 +1087,9 @@ fn write_frames(
         // Frame bit counts are multiples of eight, so frame boundaries sit
         // on byte boundaries and no bit-level bookkeeping is needed while
         // the payload arrives in byte chunks.
-        while pending.len() >= frame_bytes {
-            let frame = render(&pending, frame_bytes)?;
-            pending.drain(..frame_bytes);
+        let whole = pending.len() / frame_bytes * frame_bytes;
+        for payload in pending[..whole].chunks_exact(frame_bytes) {
+            let frame = render(payload, frame_bytes)?;
             if frames.send(frame).is_err() {
                 anyhow::bail!("the stealth writer stopped accepting frames");
             }
@@ -1054,6 +1097,7 @@ fn write_frames(
             bytes += frame_bytes as u64;
             progress.update(sent, bytes);
         }
+        pending.drain(..whole);
     }
     // The very last frame may carry fewer bits: missing bits keep the
     // clamped background, and rogue decoder output is caught by the strict
@@ -1076,7 +1120,6 @@ fn write_frames(
 pub(crate) struct Reader<R> {
     pipe: R,
     image: Vec<u8>,
-    raster: Raster,
     geometry: Geometry,
     offset: (usize, usize),
     buffer: Vec<u8>,
@@ -1199,7 +1242,6 @@ impl<R: Read> Reader<R> {
         Ok(Self {
             pipe,
             image,
-            raster,
             geometry,
             offset,
             buffer,
@@ -1224,15 +1266,10 @@ impl<R: Read> Reader<R> {
         let frame_bytes = self.geometry.frame_bytes();
         self.buffer.resize(frame_bytes, 0);
         self.pipe.read_exact(&mut self.image)?;
-        self.raster.scan(
-            &self.image[..self.geometry.width * self.geometry.height],
-            self.geometry.width,
-            self.geometry.height,
-        );
-        demodulate(
+        demodulate_plane(
             self.geometry,
             self.offset,
-            &self.raster,
+            &self.image[..self.geometry.width * self.geometry.height],
             &mut self.buffer[..frame_bytes],
         );
         self.pos = 0;
@@ -1308,7 +1345,8 @@ impl<R: Read> Read for Reader<R> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Geometry, Raster, demodulate, find_alignment, modulate, modulate_at, modulate_parallel,
+        Geometry, Raster, demodulate, demodulate_plane, find_alignment, modulate, modulate_at,
+        modulate_parallel,
     };
 
     const WIDTH: usize = 240;
@@ -1434,6 +1472,30 @@ mod tests {
             find_alignment(&background()[..WIDTH * HEIGHT], geometry, &mut raster),
             None
         );
+    }
+
+    #[test]
+    fn direct_demodulation_matches_the_integral_image() {
+        // Arbitrary pixels, every depth and grid shift: also blocks that a
+        // shift pushes past the right and bottom frame borders.
+        let (width, height) = (WIDTH * 2, HEIGHT * 2);
+        let luma: Vec<u8> = (0..width * height)
+            .map(|i| (i * 7919 + i / 13 * 31) as u8)
+            .collect();
+        let mut raster = Raster::default();
+        raster.scan(&luma, width, height);
+        for block in [2, 4, 6, 8, 12] {
+            for symbol_bits in [1, 2, 4] {
+                let geometry = Geometry::build(width, height, block, symbol_bits, 25).unwrap();
+                for offset in [(0, 0), (1, 0), (0, 1), (block - 1, block - 1)] {
+                    let mut expected = vec![0; geometry.frame_bytes()];
+                    demodulate(geometry, offset, &raster, &mut expected);
+                    let mut actual = vec![0; geometry.frame_bytes()];
+                    demodulate_plane(geometry, offset, &luma, &mut actual);
+                    assert_eq!(actual, expected, "block {block}, {symbol_bits} bits");
+                }
+            }
+        }
     }
 
     #[test]

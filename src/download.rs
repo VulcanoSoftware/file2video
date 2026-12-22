@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
 
 type Source = (&'static str, &'static str);
 
@@ -26,29 +28,44 @@ pub fn cached() -> Option<PathBuf> {
     (fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg)).then_some(ffmpeg)
 }
 
-pub fn ffmpeg_works(path: &Path) -> bool {
-    Command::new(path)
-        .args(["-hide_banner", "-version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-pub fn has_hardware_encoders(path: &Path) -> bool {
-    Command::new(path)
-        .args(["-hide_banner", "-encoders"])
+/// The output of an informational FFmpeg option such as `-version`. Every
+/// call used to start FFmpeg again (~40 ms each, several times per run), so
+/// successful answers are remembered; failures are retried because the binary
+/// may be installed in the meantime.
+pub fn query(ffmpeg: &Path, option: &'static str) -> Result<Arc<str>> {
+    type Answers = Mutex<HashMap<(PathBuf, &'static str), Arc<str>>>;
+    static ANSWERS: LazyLock<Answers> = LazyLock::new(Default::default);
+    let key = (ffmpeg.to_owned(), option);
+    let answers = || ANSWERS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(known) = answers().get(&key) {
+        return Ok(Arc::clone(known));
+    }
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", option])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map(|out| {
-            let list = String::from_utf8_lossy(&out.stdout);
-            HARDWARE_ENCODERS
-                .iter()
-                .any(|name| list.split_whitespace().any(|word| word == *name))
-        })
-        .unwrap_or(false)
+        .with_context(|| format!("could not run {}", ffmpeg.display()))?;
+    ensure!(
+        out.status.success(),
+        "FFmpeg {option} failed ({})",
+        out.status
+    );
+    let text: Arc<str> = String::from_utf8_lossy(&out.stdout).into();
+    answers().insert(key, Arc::clone(&text));
+    Ok(text)
+}
+
+pub fn ffmpeg_works(path: &Path) -> bool {
+    query(path, "-version").is_ok()
+}
+
+pub fn has_hardware_encoders(path: &Path) -> bool {
+    query(path, "-encoders").is_ok_and(|list| {
+        HARDWARE_ENCODERS
+            .iter()
+            .any(|name| list.split_whitespace().any(|word| word == *name))
+    })
 }
 
 // Download a full FFmpeg build (ffmpeg + ffprobe, with every hardware H.264

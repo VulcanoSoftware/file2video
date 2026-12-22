@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -18,6 +18,24 @@ const COMPACT_MAX_CRF: u8 = 8;
 // 10x more cells than crf 6 while the video only shrinks by 8%, so the intra
 // mode holds one CRF step in reserve.
 const INTRA_MAX_CRF: u8 = 6;
+
+// Encrypted cells are noise: no block resembles an earlier frame, so x264's
+// motion search, extra references, B-frames and lookahead cost time without
+// saving bits. Measured on random cells at crf 8, dropping them and spreading
+// the quality evenly (aq-mode 0) makes `faster` ~25% faster and 3% smaller and
+// `veryslow` ~4x faster (1% larger), with at most 3 damaged bytes per 255-byte codeword.
+const NOISE_PARAMS: &str = "ref=1:me=dia:bframes=0:rc-lookahead=0:mbtree=0:weightp=0:aq-mode=0";
+
+/// Extra libx264 parameters for a cell video. The presets below `faster`
+/// already skip most of that analysis and lose recovery margin or size with
+/// the override; all-intra videos have no motion search to begin with.
+fn noise_params(settings: &Settings) -> Option<&'static str> {
+    let fast = matches!(
+        settings.preset.as_str(),
+        "ultrafast" | "superfast" | "veryfast"
+    );
+    (settings.compact && !settings.intra && !fast).then_some(NOISE_PARAMS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Gpu {
@@ -352,8 +370,11 @@ impl Tools {
                 cmd.arg(&scale)
                     .args(["-c:v", "libx264", "-preset", &settings.preset])
                     .args(["-crf", &crf.to_string()])
-                    .args(["-threads:v", &self.threads.to_string()])
-                    .args(["-pix_fmt", "yuv420p", "-f", "mp4"]);
+                    .args(["-threads:v", &self.threads.to_string()]);
+                if let Some(params) = noise_params(settings) {
+                    cmd.args(["-x264-params", params]);
+                }
+                cmd.args(["-pix_fmt", "yuv420p", "-f", "mp4"]);
             }
             Encoder::Gpu(backend) => {
                 cmd.arg(backend.filter_chain(&scale))
@@ -387,19 +408,9 @@ impl Tools {
             .collect()
     }
 
-    fn encoder_list(&self) -> Result<String> {
-        let out = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .with_context(|| format!("could not run {}", self.ffmpeg.display()))?;
-        ensure!(
-            out.status.success(),
-            "FFmpeg encoder list failed ({})",
-            out.status
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    fn encoder_list(&self) -> Result<Arc<str>> {
+        crate::download::query(&self.ffmpeg, "-encoders")
+            .with_context(|| format!("could not list the encoders of {}", self.ffmpeg.display()))
     }
 
     // A tiny trial encode: hardware encoders can be listed yet still fail
@@ -574,24 +585,13 @@ impl Tools {
         )
     }
 
-    fn version_line(&self) -> Result<String> {
-        let out = Command::new(&self.ffmpeg)
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .with_context(|| {
-                format!(
-                    "could not run {} (install FFmpeg or pass --ffmpeg)",
-                    self.ffmpeg.display()
-                )
-            })?;
-        ensure!(
-            out.status.success(),
-            "FFmpeg version check failed ({})",
-            out.status
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    fn version_line(&self) -> Result<Arc<str>> {
+        crate::download::query(&self.ffmpeg, "-version").with_context(|| {
+            format!(
+                "could not run {} (install FFmpeg or pass --ffmpeg)",
+                self.ffmpeg.display()
+            )
+        })
     }
 
     fn command(&self) -> Command {
@@ -861,17 +861,6 @@ pub fn speed(bytes: u64, seconds: f64) -> String {
     format!("{rate:.1} MB/s")
 }
 
-const fn luma_levels() -> [u8; 16] {
-    let mut levels = [0; 16];
-    let mut level = 0;
-    while level < 16 {
-        levels[level] = (level * 17) as u8;
-        level += 1;
-    }
-    levels
-}
-static LUMA_LEVELS: [u8; 16] = luma_levels();
-
 pub struct Sink<W> {
     pipe: W,
     grid: Vec<u8>,
@@ -898,18 +887,28 @@ impl<W: Write> Sink<W> {
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
         self.bytes += bytes.len() as u64;
-        for &byte in bytes {
-            self.place(byte >> 4)?;
-            self.place(byte & 0x0f)?;
-        }
-        Ok(())
-    }
-
-    fn place(&mut self, nibble: u8) -> Result<()> {
-        self.grid[self.pos] = LUMA_LEVELS[usize::from(nibble)];
-        self.pos += 1;
-        if self.pos == self.grid.len() {
-            self.flush_frame()?;
+        let mut bytes = bytes;
+        while let Some((&first, rest)) = bytes.split_first() {
+            let room = self.grid.len() - self.pos;
+            if room == 1 {
+                // An odd cell count splits this byte over two frames.
+                self.grid[self.pos] = (first >> 4) * 17;
+                self.flush_frame()?;
+                self.grid[0] = (first & 0x0f) * 17;
+                self.pos = 1;
+                bytes = rest;
+                continue;
+            }
+            let (now, later) = bytes.split_at(bytes.len().min(room / 2));
+            let cells = &mut self.grid[self.pos..self.pos + 2 * now.len()];
+            for (pair, &byte) in cells.as_chunks_mut::<2>().0.iter_mut().zip(now) {
+                *pair = [(byte >> 4) * 17, (byte & 0x0f) * 17];
+            }
+            self.pos += 2 * now.len();
+            if self.pos == self.grid.len() {
+                self.flush_frame()?;
+            }
+            bytes = later;
         }
         Ok(())
     }
@@ -934,11 +933,9 @@ impl<W: Write> Sink<W> {
 }
 
 type Sampler = fn(&[u8], Grid, &mut [u8]);
-type Packer = fn(&[u8]) -> u8;
 
 fn sampler(block: usize) -> Sampler {
     match block {
-        1 => sample4::<1>,
         8 => sample4::<8>,
         10 => sample4::<10>,
         12 => sample4::<12>,
@@ -981,18 +978,114 @@ fn unmap_studio_range(plane: &mut [u8]) {
     }
 }
 
+/// A full-range pixel's nearest of the 16 levels: exactly `(v + 8) / 17`.
+fn full_range_nibble(value: u8) -> u8 {
+    ((u16::from(value) * 15 + 135) >> 8) as u8
+}
+
+/// The same level for a limited-range pixel: exactly `unmap_studio_range`
+/// followed by `(v + 8) / 17`, in one step that vectorizes well.
+fn studio_range_nibble(value: u8) -> u8 {
+    let scaled = u16::from(value.saturating_sub(16).min(219)) * 5 + 36;
+    ((u32::from(scaled) * 898) >> 16) as u8
+}
+
+/// Packs one-pixel cells straight into payload bytes. In chroma mode the
+/// planes follow each other just like the cells the encoder wrote.
+fn pack_pixels(pixels: &[u8], studio: bool, out: &mut [u8]) {
+    let pairs = pixels.as_chunks::<2>().0;
+    if studio {
+        for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+            *byte = (studio_range_nibble(high) << 4) | studio_range_nibble(low);
+        }
+    } else {
+        for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+            *byte = (full_range_nibble(high) << 4) | full_range_nibble(low);
+        }
+    }
+}
+
+/// Reads a pipe ahead on its own thread, so FFmpeg keeps decoding while the
+/// previous frames are corrected, decrypted and written. The thread ends when
+/// the pipe closes or this reader is dropped.
+pub struct Prefetch {
+    chunks: mpsc::Receiver<io::Result<Vec<u8>>>,
+    spare: mpsc::Sender<Vec<u8>>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl Prefetch {
+    const CHUNK: usize = 1 << 20;
+    /// Finished chunks that may wait for the consumer.
+    const AHEAD: usize = 16;
+
+    pub fn new(mut pipe: impl Read + Send + 'static) -> Self {
+        let (ready, chunks) = mpsc::sync_channel(Self::AHEAD);
+        let (spare, spares) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            loop {
+                let mut chunk = spares.try_recv().unwrap_or_default();
+                chunk.clear();
+                chunk.reserve_exact(Self::CHUNK);
+                let outcome = pipe
+                    .by_ref()
+                    .take(Self::CHUNK as u64)
+                    .read_to_end(&mut chunk);
+                let message = match outcome {
+                    Ok(0) => return,
+                    Ok(_) => Ok(chunk),
+                    Err(error) => Err(error),
+                };
+                let failed = message.is_err();
+                if ready.send(message).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Self {
+            chunks,
+            spare,
+            current: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for Prefetch {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.current.len() {
+            // A closed channel is the end of the stream.
+            let Ok(chunk) = self.chunks.recv() else {
+                return Ok(0);
+            };
+            let _ = self
+                .spare
+                .send(std::mem::replace(&mut self.current, chunk?));
+            self.pos = 0;
+        }
+        let n = out.len().min(self.current.len() - self.pos);
+        out[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 pub struct Source<R> {
     pipe: R,
     image: Vec<u8>,
+    /// The current frame: packed payload bytes in compact mode, otherwise
+    /// one nibble per cell.
     units: Vec<u8>,
     pos: usize,
     grid: Grid,
-    sampler: Sampler,
-    packer: Packer,
+    /// Averages block-scaled cells; compact videos have one pixel per cell.
+    sampler: Option<Sampler>,
     cell_bits: u8,
-    compact: bool,
     chroma: bool,
-    luma_cells: usize,
     read: u64,
     bytes: u64,
     progress: Progress,
@@ -1052,12 +1145,9 @@ impl<R: Read> Source<R> {
                         units: cells,
                         pos: TRANSPORT_SIZE * 2,
                         grid,
-                        sampler: sample,
-                        packer: pack_nibbles,
+                        sampler: Some(sample),
                         cell_bits: 4,
-                        compact: false,
                         chroma: false,
-                        luma_cells: grid.bits(),
                         read: 1,
                         bytes: 0,
                         progress: Progress::new("Decode", 1),
@@ -1073,50 +1163,26 @@ impl<R: Read> Source<R> {
                 height,
                 block: 1,
             };
-            let sample = sampler(1);
-            let chroma_grid = Grid {
-                width: width / 2,
-                height: height / 2,
-                block: 1,
-            };
             for chroma in [false, true] {
-                let mut cells = vec![0u8; grid.bits() + if chroma { quarter_plane * 2 } else { 0 }];
-                if chroma {
-                    sample(&image[..luma_pixels], grid, &mut cells[..grid.bits()]);
-                    sample4::<1>(
-                        &image[luma_pixels..luma_pixels + quarter_plane],
-                        chroma_grid,
-                        &mut cells[grid.bits()..grid.bits() + quarter_plane],
-                    );
-                    sample4::<1>(
-                        &image[luma_pixels + quarter_plane..],
-                        chroma_grid,
-                        &mut cells[grid.bits() + quarter_plane..],
-                    );
-                } else {
-                    sample(&luma, grid, &mut cells);
-                }
-                for (byte, unit) in head.iter_mut().zip(cells.as_chunks::<2>().0) {
-                    *byte = pack_nibbles(unit);
-                }
+                pack_pixels(&image[..TRANSPORT_SIZE * 2], !chroma, &mut head);
                 if let Ok(header) = parse_transport(&head)
                     && header.compact
                     && header.cell_bits == 4
                     && header.chroma == chroma
                 {
+                    let pixels = if chroma { image.len() } else { luma_pixels };
+                    let mut units = vec![0; pixels / 2];
+                    pack_pixels(&image[..pixels], !chroma, &mut units);
                     return Ok((
                         Self {
                             pipe,
                             image,
-                            units: cells,
-                            pos: TRANSPORT_SIZE * 2,
+                            units,
+                            pos: TRANSPORT_SIZE,
                             grid,
-                            sampler: sample,
-                            packer: pack_nibbles,
+                            sampler: None,
                             cell_bits: 4,
-                            compact: true,
                             chroma,
-                            luma_cells: grid.bits(),
                             read: 1,
                             bytes: 0,
                             progress: Progress::new("Decode", 1),
@@ -1147,38 +1213,21 @@ impl<R: Read> Source<R> {
     }
 
     pub fn compact(&self) -> bool {
-        self.compact
+        self.sampler.is_none()
     }
 
     fn next_frame(&mut self) -> io::Result<()> {
         self.pipe.read_exact(&mut self.image)?;
-        if !self.chroma {
-            let luma_pixels = self.image.len() * 2 / 3;
-            unmap_studio_range(&mut self.image[..luma_pixels]);
-        }
-        (self.sampler)(&self.image, self.grid, &mut self.units[..self.luma_cells]);
-        if self.chroma {
-            let luma = self.luma_cells;
-            let quarter = luma / 4;
-            let image = &self.image;
-            let chroma_grid = Grid {
-                width: self.grid.width / 2,
-                height: self.grid.height / 2,
-                block: 1,
-            };
-            sample4::<1>(
-                &image[luma..luma + quarter],
-                chroma_grid,
-                &mut self.units[luma..luma + quarter],
-            );
-            sample4::<1>(
-                &image[luma + quarter..luma + 2 * quarter],
-                chroma_grid,
-                &mut self.units[luma + quarter..luma + 2 * quarter],
-            );
+        if let Some(sample) = self.sampler {
+            let luma = &mut self.image[..self.grid.width * self.grid.height];
+            unmap_studio_range(luma);
+            sample(luma, self.grid, &mut self.units);
+            self.bytes += self.units.len() as u64 / 2;
+        } else {
+            pack_pixels(&self.image, !self.chroma, &mut self.units);
+            self.bytes += self.units.len() as u64;
         }
         self.read += 1;
-        self.bytes += self.units.len() as u64;
         self.progress.update(self.read, self.bytes);
         self.pos = 0;
         Ok(())
@@ -1199,11 +1248,16 @@ impl<R: Read> Read for Source<R> {
         if out.is_empty() {
             return Ok(0);
         }
-        let units = usize::from(8 / self.cell_bits);
-        let packer = self.packer;
         if self.pos == self.units.len() {
             self.next_frame()?;
         }
+        if self.sampler.is_none() {
+            let n = out.len().min(self.units.len() - self.pos);
+            out[..n].copy_from_slice(&self.units[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        let units = usize::from(8 / self.cell_bits);
         let n = out.len().min((self.units.len() - self.pos) / units);
         if n != 0 {
             let end = self.pos + n * units;
@@ -1211,7 +1265,7 @@ impl<R: Read> Read for Source<R> {
                 .iter_mut()
                 .zip(self.units[self.pos..end].chunks_exact(units))
             {
-                *byte = packer(chunk);
+                *byte = pack_nibbles(chunk);
             }
             self.pos = end;
             return Ok(n);
@@ -1222,7 +1276,7 @@ impl<R: Read> Read for Source<R> {
         self.next_frame()?;
         chunk[tail..units].copy_from_slice(&self.units[..units - tail]);
         self.pos = units - tail;
-        out[0] = packer(&chunk[..units]);
+        out[0] = pack_nibbles(&chunk[..units]);
         Ok(1)
     }
 }
@@ -1238,11 +1292,67 @@ pub fn default_ffmpeg() -> &'static OsStr {
 #[cfg(test)]
 mod tests {
     use super::{
-        Gpu, Sink, Source, amf_quality, frame_sync_for, human_duration, nvenc_preset, pack_nibbles,
-        sampler, speed, trial_failure, vt_quality,
+        Gpu, Prefetch, Settings, Sink, Source, amf_quality, frame_sync_for, full_range_nibble,
+        human_duration, noise_params, nvenc_preset, pack_nibbles, sampler, speed,
+        studio_range_nibble, trial_failure, unmap_studio_range, vt_quality,
     };
     use crate::format::{self, Grid};
     use std::io::{Cursor, Read};
+
+    #[test]
+    fn fast_nibble_conversion_matches_the_reference_for_every_pixel() {
+        for value in 0..=255u8 {
+            assert_eq!(
+                full_range_nibble(value),
+                ((u16::from(value) + 8) / 17) as u8
+            );
+            let mut plane = [value];
+            unmap_studio_range(&mut plane);
+            assert_eq!(
+                studio_range_nibble(value),
+                ((u16::from(plane[0]) + 8) / 17) as u8,
+                "pixel {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefetch_keeps_the_stream_intact() {
+        let data: Vec<u8> = (0..Prefetch::CHUNK * 3 + 17)
+            .map(|i| (i * 31 + i / 251) as u8)
+            .collect();
+        let mut out = Vec::new();
+        Prefetch::new(Cursor::new(data.clone()))
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, data);
+        // Dropping it early must not hang on the waiting thread.
+        drop(Prefetch::new(std::io::repeat(1)));
+    }
+
+    #[test]
+    fn only_motion_searching_cell_encodes_get_the_noise_parameters() {
+        let grid = Grid {
+            width: 256,
+            height: 256,
+            block: 1,
+        };
+        let settings = |preset: &str, intra| Settings {
+            grid,
+            display: grid,
+            fps: 30,
+            crf: 8,
+            preset: preset.to_owned(),
+            cell_bits: 4,
+            compact: true,
+            chroma: false,
+            intra,
+        };
+        assert!(noise_params(&settings("faster", false)).is_some());
+        assert!(noise_params(&settings("veryslow", false)).is_some());
+        assert!(noise_params(&settings("ultrafast", false)).is_none());
+        assert!(noise_params(&settings("faster", true)).is_none());
+    }
 
     #[test]
     fn packs_nibbles() {

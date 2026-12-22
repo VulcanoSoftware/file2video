@@ -533,7 +533,7 @@ fn encode(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_video<R: Read>(
+fn write_video<R: Read + Send>(
     tools: &video::Tools,
     settings: &video::Settings,
     dir: &Path,
@@ -1029,7 +1029,8 @@ fn decode_regular(
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
-    let (mut frames, parity, protected) = video::Source::open(pipe, width, height, options.block)?;
+    let (mut frames, parity, protected) =
+        video::Source::open(video::Prefetch::new(pipe), width, height, options.block)?;
     let chroma = frames.chroma();
     let grid = frames.grid();
     let cell_bits = frames.cell_bits();
@@ -1077,7 +1078,7 @@ fn decode_stealth(
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
-    let mut reader = stealth::Reader::open(pipe, width, height)?;
+    let mut reader = stealth::Reader::open(video::Prefetch::new(pipe), width, height)?;
     let parity = reader.parity();
     let protected = reader.protected();
     let codec = ecc::Codec::new(parity);

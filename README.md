@@ -73,7 +73,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--block-size` | `8` | Pixels per bit. One of `8`, `10`, `12`, `16`, `20`. Larger blocks hold less data per frame, so the video gets longer. |
 | `--fps` | `30` | Frames per second (1–60). |
 | `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (6 with `--intra`) because every cell must survive H.264 quantization exactly. |
-| `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. |
+| `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. Encrypted cells are noise, so from `faster` upwards the CPU encoder skips x264's motion search and lookahead (they cost time without saving bits). `ultrafast` is roughly 2.5x faster than the default for a ~20% larger MP4. |
 | `--chroma` | off | Also store data in the U and V color planes: +50% capacity per frame with about the same compression, so roughly a third fewer frames and a third faster to encode and decode. Verify with `benchmark` or a round trip, since hardware encoders handle color planes differently. |
 | `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 6 to keep the error-correction margin. |
 | `--ecc-symbols` | `32` | Reed-Solomon parity bytes per 255-byte codeword (1–127). |
@@ -351,6 +351,8 @@ cargo build --release --locked      # binary: target/release/file2video
 cargo test --release --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+On ARM64, [`.cargo/config.toml`](.cargo/config.toml) turns on the hardware AES and GHASH code paths. Setting `RUSTFLAGS` yourself overrides that file, so repeat its `--cfg` flags if you do. ARM64 builds also need a C compiler (for the SHA-256 dependency).
 
 Optional error-correction throughput measurement:
 
