@@ -818,6 +818,52 @@ fn stealth_dense_defaults_to_a_restorable_quality() {
     }
 }
 
+#[test]
+fn the_robust_layer_survives_another_compression() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(60_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    let ffmpeg = |args: &[&str]| {
+        let mut command = Command::new("ffmpeg");
+        command.current_dir(dir);
+        command.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        success(command.args(args).output().unwrap());
+    };
+    let source = "testsrc2=size=640x360:rate=30:duration=1";
+    ffmpeg(&["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "bg.mp4"]);
+    for preset in ["veryfast", "medium"] {
+        let video = format!("{preset}.mp4");
+        let mut args = vec!["encode", "payload.bin", &video, "--no-password"];
+        args.extend(["--stealth", "bg.mp4", "--stealth-intensity", "40"]);
+        args.extend(["--preset", preset]);
+        let encoded = cli(dir, &args);
+        success(encoded.clone());
+        let stderr = String::from_utf8_lossy(&encoded.stderr);
+        assert!(stderr.contains("robust at intensity 40"), "{stderr}");
+        for detail in ["Runs on: CPU", "Encoder: libx264", " Mbit/s), ", " fps, "] {
+            assert!(stderr.contains(detail), "{detail}: {stderr}");
+        }
+        let size = fs::metadata(dir.join(&video)).unwrap().len();
+        assert!(size < 6 * data.len() as u64, "{size}");
+        for quality in [["-crf", "28"], ["-qp", "38"]] {
+            let copy = format!("{preset}{}.mp4", quality[0]);
+            let mut args = vec!["-i", &video, "-c:v", "libx264", "-preset", "veryfast"];
+            args.extend(quality);
+            args.push(&copy);
+            ffmpeg(&args);
+            let restored = format!("{copy}.bin");
+            let decoded = cli(dir, &["decode", &copy, &restored]);
+            success(decoded.clone());
+            assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{copy}");
+            let stderr = String::from_utf8_lossy(&decoded.stderr);
+            for detail in ["Runs on: CPU", "Decoder: FFmpeg, h264", "Average speed: "] {
+                assert!(stderr.contains(detail), "{detail}: {stderr}");
+            }
+        }
+    }
+}
+
 // Long enough for several loops of the background and for a second key frame.
 #[test]
 fn the_dense_layer_is_small_over_many_frames() {

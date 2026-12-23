@@ -270,7 +270,7 @@ impl Gpu {
 /// The GPU VA-API uses: the first one that passed a trial encode.
 static VAAPI_NODE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn vaapi_node() -> PathBuf {
+pub fn vaapi_node() -> PathBuf {
     let known = VAAPI_NODE.lock().unwrap_or_else(|error| error.into_inner());
     known
         .clone()
@@ -319,6 +319,12 @@ impl Tools {
     }
 
     pub fn dimensions(&self, input: &Path) -> Result<(usize, usize)> {
+        let stream = self.probe(input)?;
+        Ok((stream.width, stream.height))
+    }
+
+    /// Reads the properties of the first video stream.
+    pub fn probe(&self, input: &Path) -> Result<Stream> {
         let probe = self.probe_path();
         let out = Command::new(&probe)
             .args([
@@ -331,9 +337,9 @@ impl Tools {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height",
+                "stream=codec_name,width,height,r_frame_rate",
                 "-of",
-                "csv=p=0:s=x",
+                "default=noprint_wrappers=1",
             ])
             .arg(local_path(input))
             .stdin(Stdio::null())
@@ -347,10 +353,9 @@ impl Tools {
             })?;
         ensure!(out.status.success(), "ffprobe failed ({})", out.status);
         let text = std::str::from_utf8(&out.stdout)?.trim();
-        let (w, h) = text.split_once('x').context("video dimensions not found")?;
-        let dimensions = (w.parse()?, h.parse()?);
-        validate_resolution(dimensions.0, dimensions.1)?;
-        Ok(dimensions)
+        let stream = Stream::parse(text).context("video dimensions not found")?;
+        validate_resolution(stream.width, stream.height)?;
+        Ok(stream)
     }
 
     pub fn encode(&self, settings: &Settings, output: &Path) -> Result<Process> {
@@ -570,7 +575,8 @@ impl Tools {
 
     pub(crate) fn select_encoder(&self, crf: u8, preset: &str) -> Result<Encoder> {
         if self.gpu == Gpu::Off {
-            eprintln!("Encoding with libx264 on the CPU (preset {preset}, CRF {crf}).");
+            crate::details::runs_on_cpu();
+            crate::details::show("Encoder", &format!("libx264, preset {preset}, CRF {crf}"));
             return Ok(Encoder::Cpu);
         }
         let forced = self.gpu != Gpu::Auto && self.gpu != Gpu::Off;
@@ -606,10 +612,9 @@ impl Tools {
             }
             match self.preflight(backend, crf) {
                 Ok(()) => {
-                    eprintln!(
-                        "Encoding with {name} on the GPU ({}).",
-                        backend.mode_label(crf, preset)
-                    );
+                    crate::details::runs_on_gpu(backend);
+                    let mode = backend.mode_label(crf, preset);
+                    crate::details::show("Encoder", &format!("{name}, {mode}"));
                     return Ok(Encoder::Gpu(backend));
                 }
                 Err(reason) if forced => bail!(
@@ -627,6 +632,8 @@ impl Tools {
                 "No usable GPU encoder found; falling back to CPU encoding (libx264).\nRun \"file2video drivers\" to check your GPU driver, or pass --gpu off to silence this."
             );
         }
+        crate::details::runs_on_cpu();
+        crate::details::show("Encoder", &format!("libx264, preset {preset}, CRF {crf}"));
         Ok(Encoder::Cpu)
     }
 
@@ -910,9 +917,38 @@ impl Drop for Process {
     }
 }
 
+/// The first video stream of a file.
+#[derive(Debug, PartialEq)]
+pub struct Stream {
+    pub codec: String,
+    pub width: usize,
+    pub height: usize,
+    /// Frames per second; zero when unknown.
+    pub fps: f64,
+}
+
+impl Stream {
+    fn parse(text: &str) -> Option<Self> {
+        let field = |name: &str| {
+            text.lines()
+                .filter_map(|line| line.trim().split_once('='))
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let fps = field("r_frame_rate").and_then(|rate| {
+            let (frames, seconds) = rate.split_once('/')?;
+            Some(frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?)
+        });
+        Some(Self {
+            codec: field("codec_name").unwrap_or("unknown").to_owned(),
+            width: field("width")?.parse().ok()?,
+            height: field("height")?.parse().ok()?,
+            fps: fps.filter(|fps| fps.is_finite()).unwrap_or(0.0),
+        })
+    }
+}
+
 pub struct Progress {
     label: &'static str,
-    started: Instant,
     interval: Instant,
     reported: Instant,
     enabled: bool,
@@ -924,7 +960,6 @@ impl Progress {
         use std::io::IsTerminal;
         Self {
             label,
-            started: Instant::now(),
             interval: Instant::now(),
             reported: Instant::now(),
             enabled: io::stderr().is_terminal(),
@@ -935,26 +970,28 @@ impl Progress {
     /// Reports a finished frame; fails when the window cancelled the job.
     pub fn update(&mut self, n: u64, bytes: u64) -> io::Result<()> {
         crate::worker::check()?;
+        let crate::details::Status { seconds, bytes } =
+            crate::details::advance(n, self.total, bytes);
         if crate::worker::active()
             && (n == self.total || self.reported.elapsed().as_millis() >= 200)
         {
-            crate::worker::progress(self.label, n, self.total, bytes);
+            crate::worker::progress(self.label, n, self.total, bytes, seconds);
             self.reported = Instant::now();
         }
         if self.enabled && self.interval.elapsed().as_secs() >= 2 {
-            let elapsed = self.started.elapsed().as_secs_f64();
             let eta = if n > 0 && self.total > n {
-                human_duration((elapsed / n as f64 * (self.total - n) as f64).ceil() as u64)
+                human_duration((seconds / n as f64 * (self.total - n) as f64).ceil() as u64)
             } else {
                 "?".to_owned()
             };
             eprintln!(
-                "{}: {n}/{} frames ({:.1}%) | {} | elapsed {} | eta {}",
+                "{}: {n}/{} frames ({:.1}%) | {} | {} | elapsed {} | eta {}",
                 self.label,
                 self.total,
                 (n as f64 / self.total as f64) * 100.0,
-                speed(bytes, elapsed),
-                human_duration(elapsed.ceil() as u64),
+                crate::details::frame_rate(n, seconds),
+                crate::details::rate(bytes, seconds),
+                human_duration(seconds.ceil() as u64),
                 eta
             );
             self.interval = Instant::now();
@@ -1456,9 +1493,9 @@ pub fn default_ffmpeg() -> &'static OsStr {
 #[cfg(test)]
 mod tests {
     use super::{
-        Gpu, Prefetch, Settings, Sink, Source, amf_quality, frame_sync_for, full_range_nibble,
-        human_duration, noise_params, nvenc_preset, pack_nibbles, sampler, speed,
-        studio_range_nibble, trial_failure, unmap_studio_range, vt_quality,
+        Gpu, Prefetch, Settings, Sink, Source, Stream, amf_quality, frame_sync_for,
+        full_range_nibble, human_duration, noise_params, nvenc_preset, pack_nibbles, sampler,
+        speed, studio_range_nibble, trial_failure, unmap_studio_range, vt_quality,
     };
     use crate::format::{self, Grid};
     use std::io::{Cursor, Read};
@@ -1782,6 +1819,20 @@ mod tests {
         } else {
             assert_eq!(first, Gpu::Qsv);
         }
+    }
+
+    #[test]
+    fn stream_properties_are_understood() {
+        let text = "codec_name=h264\nwidth=1280\r\nheight=720\nr_frame_rate=30000/1001";
+        let stream = Stream::parse(text).unwrap();
+        assert_eq!(
+            (&*stream.codec, stream.width, stream.height),
+            ("h264", 1280, 720)
+        );
+        assert!((stream.fps - 29.97).abs() < 0.01);
+        let stream = Stream::parse("width=2\nheight=4\nr_frame_rate=0/0").unwrap();
+        assert_eq!(stream.fps, 0.0);
+        assert_eq!(Stream::parse("codec_name=h264"), None);
     }
 
     #[test]

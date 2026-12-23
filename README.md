@@ -99,9 +99,9 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
 | `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
-| `--stealth-block <PIXELS>` | `4` | Stealth mode only: modulation block size (even, 2–16). Smaller blocks carry more data per frame and encode proportionally faster; the default 4 brings a stealth encode close to a normal encode's wall time. Use 6 for maximum robustness against aggressive re-encoding. Block 2 is fragile: the H.264 deblocking filter smooths its 2 px pattern, so it defaults to a lower CRF and does not survive re-encoding. See [Stealth mode](#stealth-mode). |
-| `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). The modulation levels sit at ±this value around the pair's mean. Higher values make the layer a little more visible but survive aggressive re-encoding (YouTube, streaming platforms) much better. See [Stealth mode](#stealth-mode). |
-| `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2.5 times the size of the file instead of 5 to 20 times, and encodes much faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
+| `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
+| `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
+| `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2.5 times the size of the file instead of 3.5 to 5 times, and encodes several times faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
 | `--stealth-gaps` | off | With `--stealth-dense`: leave every eighth frame without data. Usually smaller over a calm background, but the noise flickers. See [The dense layer](#the-dense-layer). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
@@ -147,16 +147,42 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 - The quality is fixed (`--crf` sets the QP), so an error stays smaller than the distance between two values, and 16 parity symbols are enough by default.
 - A lower intensity uses smaller steps and fewer coefficients. That hides the layer better and makes the video larger; below 25 the size grows quickly.
 - A detailed or noisy background costs extra: a plain one gives about 1.5x the file, a very busy one 2.5x or more. The size does not depend on the kind of file.
-- It needs FFmpeg with `libx264`, and any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means block pairs with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
+- It needs FFmpeg with `libx264`, and any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means [block pairs](#block-pairs) with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
 - Older versions of file2video cannot read this layer. This version still reads all older videos.
 
 ### The robust layer
 
-Without `--stealth-dense` the data sits in brightness differences that can survive another video encoder. How it works:
+Without `--stealth-dense` the data can survive another video encoder. Measured with a 720p background at intensity 40 on four CPU cores (12 MB file; 1.2 MB for the block pairs):
+
+| Layer | Video size | Encoding | Decoding |
+| --- | --- | --- | --- |
+| Robust layer, preset `faster` (default) | 4.5x the file | 1.0 MB/s | 2.1 MB/s |
+| Robust layer, preset `medium` | 3.6x the file | 0.7 MB/s | 2.4 MB/s |
+| Block pairs of 4 pixels (the previous default) | 22x the file | 0.2 MB/s | 0.7 MB/s |
+| Block pairs of 6 pixels (the previous advice for robustness) | 59x the file | 0.1 MB/s | 0.3 MB/s |
+
+- It stores one bit in each of the eight lowest frequencies of every 8×8 block: whether the coefficient lies in an even or an odd interval. The intervals are so wide (4.5 to 5 times the intensity) that a second, coarser encoder rarely moves a value into the next one. The average brightness of a block does not change.
+- Every frame is a key frame. Predicting one noisy frame from another made the video both larger and more fragile. The quality is fixed (`--crf` sets the QP), and 48 parity symbols are the default.
+- It needs FFmpeg with `libx264`. An explicit GPU encoder, `--stealth-block`, or a very small video (under 711 blocks of 8×8 pixels) gives [block pairs](#block-pairs) instead. Older versions of file2video cannot read this layer. This version still reads all older videos.
+
+**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 32 and at a fixed QP of 40, slightly beyond the old block pairs. It did **not** come back from CRF 34 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that. What helps most is a lower frame rate, because it leaves more bits for every frame:
+
+| Settings at 720p | H.264 at 8 Mbit/s | 5 Mbit/s | 2.5 Mbit/s | 1.5 Mbit/s | VP9 at 5 Mbit/s |
+| --- | --- | --- | --- | --- | --- |
+| `--stealth-intensity 50 --ecc-symbols 96` (30 fps) | lost | lost | lost | lost | lost |
+| `--stealth-intensity 50 --ecc-symbols 127 --fps 10` | restored | restored | lost | lost | lost |
+| `--stealth-intensity 50 --fps 5` | restored | restored | restored | lost | lost |
+| `--stealth-intensity 50 --ecc-symbols 127 --fps 5` | restored | restored | restored | lost | restored |
+
+These are measurements with FFmpeg, not with the sites themselves. A site that also scales the picture destroys the data. Always try a small file first. The background moves less smoothly at a low frame rate, and the video takes longer to play.
+
+### Block pairs
+
+This layer of earlier versions stores data in brightness differences between neighbouring blocks. `--stealth-block <PIXELS>` or an explicit GPU encoder selects it. How it works:
 
 - `benchmark` always writes `file2video-calibration.conf` in the working directory (change the location with `--calibration <PATH>`). It contains one measurement line per backend × mode (frames, payload, encode/decode seconds, MP4 size) plus `failed` lines for the combinations that do not work (for example a GPU driver that is missing).
 - When you run `encode` with `--optimise` and no fresh calibration file exists yet, the tool first calibrates itself: it generates an 8 MiB pseudo-random payload, measures every backend × mode, saves the file, and continues with the winner.
-- With `--stealth`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder (the dense layer only uses the CPU), and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
+- With `--stealth`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder (only block pairs can use a GPU), and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
 - You do **not** have to benchmark again every time: the calibration file is reused as long as it is fresh. It records a **fingerprint** of your machine — OS and CPU architecture, CPU model, thread count, GPU names and driver versions, and the FFmpeg version. A hardware upgrade, a GPU driver update, or a different FFmpeg build changes the fingerprint, so the next `--optimise` encode automatically recalibrates once and saves the new results.
 - With `--gpu <backend>` set, `--optimise` only chooses the frame mode (`--intra`/`--chroma`) within that backend; with `--gpu auto` (default) it may also choose between GPU backends and the CPU.
 - Supported but overridden by explicit flags: `--chroma`/`--intra`, when passed, restrict the candidates to those that honour them.
@@ -174,26 +200,27 @@ With `--stealth <VIDEO>`, `encode` does not store cells at all. Instead it hides
 
 How it works:
 
-- The data layer only touches the **brightness (Y) channel**; the colours (U/V) of the background stay untouched. The frame is divided into rows of block pairs (4×4 pixels each by default, `--stealth-block`); each pair stores a **symbol** — two bits (four levels) by default, four bits (sixteen levels) with `--stealth-dense --stealth-block 4` — by shifting the pair's mean luma into one of evenly spaced levels spanning ±`--stealth-intensity` around the pair's own mean. Base values are clamped to 30–225, each block's pixel sum is met exactly, and the shift is applied around the pair's mean, so the symbols survive strong background gradients and re-encoding.
+- The data layer only touches the **brightness (Y) channel**; the colours (U/V) of the background stay untouched. The frame is divided into rows of block pairs (4×4 pixels each when `--stealth-block` is not given); each pair stores a **symbol** — two bits (four levels) by default, four bits (sixteen levels) with `--stealth-dense --stealth-block 4` — by shifting the pair's mean luma into one of evenly spaced levels spanning ±`--stealth-intensity` around the pair's own mean. Base values are clamped to 30–225, each block's pixel sum is met exactly, and the shift is applied around the pair's mean, so the symbols survive strong background gradients and re-encoding.
 - The layer's `--stealth-intensity` (default 25 luma levels) is the visibility/robustness dial: the level spacing is `2 × intensity / (levels − 1)` brightness units, so a higher intensity makes encoding more visible but resists aggressive platform re-encoding far better. The decoder **measures** the intensity from the anchor contrast, so encoded and decoded intensity never need to match by hand.
 - Video encoding also shrinks the pattern by a few percent. The decoder estimates that loss per frame, and when Reed-Solomon cannot repair a codeword it reads the same pixels again with other thresholds and with the runner-up values of the least certain bytes. This also recovers many videos from older versions that used to fail.
-- A checkerboard anchor pattern along the frame edges lets the decoder align the grid even after scaling or a few dropped frames.
+- A checkerboard anchor pattern along the frame edges lets the decoder align the grid.
 - The background video is looped (`-stream_loop -1`) for both picture and audio as long as data remains, and its audio is muxed into the output (as AAC 192 kbit/s) so the result looks and sounds like the original footage; `-shortest` ends the video with the last data frame. Pass `--stealth-no-audio` (or `stealth_no_audio = on` in the config file) to drop the audio and shave a few percent off the MP4.
 - Decoding is **blind**: `decode` detects a stealth video automatically (it first tries the normal format, then falls back to the stealth decoder), aligns on the anchors, and reads each pair by quantising the first block's mean luma minus the second's into the nearest of the modulation levels. The stealth block size, the layer depth (default or dense) and the intensity are all detected automatically — no decoder-side flag is needed. You never need the background video again.
 - Videos encoded before the density increase (one bit per pair) still restore: the decoder probes the old binary layer beside the current one.
-- Because re-encoded guerrilla data (streaming platforms use VP9/AV1) demands extra robustness, stealth defaults to 64 Reed-Solomon parity symbols per codeword (25% redundancy). The default CRF is 18, or lower when the layer needs it: 12 for sixteen levels, 15 with intensity 40 and 16 with intensity 50, minus 3 with `--intra` and minus 5 with `--stealth-block 2`. An explicit `--crf` (or `crf` in the config file) always wins, with a warning when it is above the measured safe value. Measured sandbox round trips showed the older 96-symbol default never rescued a re-encoded dense layer but cost ~25% more frames and output size. Raise `--ecc-symbols` yourself (up to 127) if you accept the size for extra margin.
+- Block pairs default to 64 Reed-Solomon parity symbols per codeword (25% redundancy). The default CRF is 18, or lower when the layer needs it: 12 for sixteen levels, 15 with intensity 40 and 16 with intensity 50, minus 3 with `--intra` and minus 5 with `--stealth-block 2`. An explicit `--crf` (or `crf` in the config file) always wins, with a warning when it is above the measured safe value. Measured sandbox round trips showed the older 96-symbol default never rescued a re-encoded dense layer but cost ~25% more frames and output size. Raise `--ecc-symbols` yourself (up to 127) if you accept the size for extra margin.
 - Dimensions default to the background video's resolution rounded down to a multiple of the block size; `--width`, `--height`, `--fps`, `--crf`, `--preset`, `--ecc-symbols`, `--intra` and their config-file equivalents override the defaults as usual.
 
-Speed: every block pair carries two bits, so the block size directly sets the throughput. The default 4 is the speed lever that makes the stealth pipeline roughly as fast as a normal encode on most machines; `--stealth-block 2` carries 4x as much per frame again, while `--stealth-block 6` trades throughput for maximum robustness against aggressive re-encoding (YouTube, streaming platforms). Capacities at 1920×1080 and 30 fps (the video duration a 1 GiB file needs; on the default block 4 the encode wall time is comparable to a normal cell-format encode, decode the same again):
+Speed: every block pair carries two bits, so the block size directly sets the throughput. Capacities of all layers at 1920×1080 and 30 fps:
 
-| Block | Bytes/frame | Playback throughput | Video duration for 1 GiB |
+| Layer | Bytes/frame | Playback throughput | Video duration for 1 GiB |
 | --- | --- | --- | --- |
-| 4 (default) | 15,892 | 0.48 MB/s | ~38 minutes |
+| Robust layer (default) | 32,400 | 0.97 MB/s | ~18 minutes |
+| Block pairs, 4 | 15,892 | 0.48 MB/s | ~38 minutes |
 | `--stealth-dense` (intensity 25 and up) | 453,600 | 11 MB/s | ~2 minutes |
-| 6 (robustness) | 6,996 | 0.21 MB/s | ~1.4 hours |
-| 2 (fastest, near lossless only) | 64,186 | 1.93 MB/s | ~9 minutes |
+| Block pairs, 6 | 6,996 | 0.21 MB/s | ~1.4 hours |
+| Block pairs, 2 (does not survive re-encoding) | 64,186 | 1.93 MB/s | ~9 minutes |
 
-Output size without `--stealth-dense`: the encoder has to approximate a pattern of near-random noise in every frame, so the MP4 is 5 to 20 times the size of the file. Use the dense layer when the video will not be compressed again. Measured with the older dense block pairs (`--stealth-dense --stealth-block 4`) at 720p, intensity 50, 1 MiB payload, x264 ultrafast:
+Output size of block pairs: the encoder has to approximate a pattern of near-random noise in every frame, so the MP4 is often over 10 times the size of the file. Measured with the older dense block pairs (`--stealth-dense --stealth-block 4`) at 720p, intensity 50, 1 MiB payload, x264 ultrafast:
 
 | Settings | MP4 size relative to payload |
 | --- | --- |
@@ -210,20 +237,20 @@ Other levers, measured on a 1278×720 CPU-only encode of 5 MiB (your numbers var
 - `--fps` does not change encode or decode time either; it only shortens the video's playback duration (the same 593 frames at 60 fps last half as long and look even more like regular footage).
 - `--optimise fastest` measures which preset or GPU encoder is quickest for your background on this machine; `--optimise smallest` finds the one with the smallest MP4.
 
-Combined, `--stealth-block 2 --preset ultrafast --fps 60` measured ~7.5x the old default block 6 on the reference machine, byte-identical round trip. Block 2 only suits gentle channels: the H.264 deblocking filter smooths its 2 px pattern, so its default CRF is 5 lower and a platform that re-encodes the video destroys the layer. Prefer block 4 and probe with a small file when unsure. Use smaller block sizes and faster presets when your distribution channel is gentle (direct file transfer, mild re-encoding); keep `--stealth-block 6` and CRF 18 when the video will be re-encoded aggressively (YouTube, streaming platforms).
+About the look of block pairs: a frame shows faint vertical striping at the block-pair pitch. That striping **is** the data layer — every block pair forms one slab of the pattern, brighter/darker according to its symbol; the slabs that look untouched sit on the middle modulation levels, which legitimately preserve the background. 
 
-About the look of the layer: a stealth frame shows faint vertical striping at the block-pair pitch. That striping **is** the data layer — every block pair forms one slab of the pattern, brighter/darker according to its symbol; the slabs that look untouched sit on the middle modulation levels, which legitimately preserve the background. There is no unused space to reclaim: the whole block lattice minus the anchor border carries bits, and pushing the pattern finer (block 2) or wider (more levels, higher intensity past 50) tips it past what a real encoder's deblocking keeps readable.
+### Choosing the settings
 
-Example: encode a 1 GiB archive as a stealth layer at the maximum-robustness setting (the default encoder settings without `--stealth-block` are already 2.25x denser and proportionally faster):
+Example: a video that has the best chance on a site with a low bitrate:
 
 ```sh
-./file2video encode backup.zip hidden.mp4 --stealth gameplay.mp4 --stealth-block 6 --password s3cret
+./file2video encode backup.zip hidden.mp4 --stealth gameplay.mp4 --stealth-intensity 50 --fps 5 --password s3cret
 ```
 
-Visibility and robustness: the `--stealth-intensity` dial (5–50, default 25) sets how far the levels stray from the pair's mean brightness. A low value hides the layer better, but the level spacing shrinks with it — at the maximum depth (dense) the spacing is only `2 × intensity / 15` brightness units, which survives YouTube-grade re-encoding only with intensity 40–50. Rules of thumb:
+Rules of thumb:
 
-- Stealth over aggressive channels (YouTube, upload + platform re-encode): leave `--stealth-dense` off, and use `--stealth-block 6` with a higher intensity for the most margin. Always try a small file first.
-- Direct file transfer or gentle re-encoding: lower intensities (5–15) make the layer nearly invisible and still restore.
+- The video stays as it is (a disk, a USB stick, a file transfer): use `--stealth-dense`.
+- The video is compressed again: leave `--stealth-dense` off, raise the intensity, and lower `--fps` when the bitrate is low. Try a small file first.
 - The layer's visibility is proportional to the intensity; some visible fine noise over the footage is expected and harmless at higher settings.
 
 Limitations:
@@ -231,7 +258,7 @@ Limitations:
 - A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply: see [Calibration and automatic optimisation](#calibration-and-automatic-optimisation).
 - `estimate` and `benchmark` have no stealth support; use them in normal mode only.
 - The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. The decoder tolerates damage there, because the first codeword repeats every length with error correction. Only when the anchors or that codeword are damaged beyond repair, decoding stops.
-- Capacity per frame is much lower than the cell format (a default block 4 1920×1080 frame holds ~16 KB instead of ~130 KB; the dense layer does not have this limit), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
+- Capacity per frame is much lower than the cell format (a robust 1920×1080 frame holds ~32 KB instead of ~130 KB; the dense layer does not have this limit), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
 
 ### `decode <INPUT> <OUTPUT>`
 
@@ -334,11 +361,23 @@ FFmpeg: ffmpeg version N-118233-g... | hardware encoders: ["h264_amf", "h264_nve
 
 Virtual adapters are filtered from this list: mirrored USB displays, remote-desktop mirrors, and hypervisor graphics never appear as "GPU" (and never influence calibration or encoding).
 
-During long runs, progress lines show frames, percentage, throughput in MB/s, elapsed time and ETA:
+During long runs, progress lines show frames, percentage, speed in frames, megabytes and megabits per second, elapsed time and ETA:
 
 ```text
-Encode: 90000/353959 frames (25.4%) | 21.3 MB/s | elapsed 1m07s | eta 3m18s
+Encode: 90000/353959 frames (25.4%) | 1343 fps | 21.3 MB/s (178.7 Mbit/s) | elapsed 1m07s | eta 3m18s
 ```
+
+The speed is that of your file, without error correction. Before and after the work, `encode` and `decode` also show what they run on and what came out. The window shows the same details:
+
+```text
+Runs on: CPU, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (needs no GPU driver)
+Encoder: libx264, preset faster, QP 43
+Average speed: 1.0 MB/s (8.5 Mbit/s), 91 fps, 3.0x real time
+Wrote 1027 frames in hidden.mp4 in 11.35s: 50.9 MB, 4.45x the file size.
+Video: 1280x720, 30 fps, 1027 frames, 34.2 s, 12.5 Mbit/s
+```
+
+With a GPU encoder there is also a `Driver:` line with the name and version of the driver. Restoring always uses FFmpeg's software decoder on the CPU, so it needs no GPU driver.
 
 If FFmpeg dies in the middle of an encode instead of cleanly failing (for example a broken-pipe message), the error now carries the last lines of FFmpeg's own stderr (`FFmpeg reported: …`), so the real cause is visible without rerunning with `FILE2VIDEO_DEBUG=1`.
 

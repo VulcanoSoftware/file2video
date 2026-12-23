@@ -147,7 +147,7 @@ pub fn gpu_names() -> Vec<String> {
         .collect()
 }
 
-fn cpu_name() -> Option<String> {
+pub fn cpu_name() -> Option<String> {
     cpu().filter(|name| !name.trim().is_empty())
 }
 

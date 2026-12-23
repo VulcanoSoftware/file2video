@@ -97,17 +97,19 @@
       - faint - parityCost - (intra ? 3 : 0) - (block < 4 ? 5 : 0)));
   }
 
-  // Keep in step with Grid::new() in src/lattice.rs: the
-  // dense layer, unless something on the page asks for block pairs.
-  function denseGrid(width, height, intensity, size) {
-    if (!bEl("b-stealth-dense").checked || bNum("b-stealth-block") !== null
-      || bEl("b-intra").checked || !["", "auto", "off"].includes(bVal("b-gpu"))) return null;
+  // Keep in step with Grid::new() and Grid::robust() in src/lattice.rs: these
+  // layers are used unless something on the page asks for block pairs.
+  function latticeGrid(width, height, intensity, size) {
+    const robust = !bEl("b-stealth-dense").checked;
+    if (bNum("b-stealth-block") !== null || (!robust && bEl("b-intra").checked)
+      || !["", "auto", "off"].includes(bVal("b-gpu"))) return null;
     const step = Math.max(4, Math.round(intensity / 5));
     const share = Math.pow((0.6 * intensity) / (4.6 * step), 2);
-    const coefficients = Math.min(28, Math.max(6, Math.round(share * 32) * 2));
+    const coefficients = robust ? 8 : Math.min(28, Math.max(6, Math.round(share * 32) * 2));
     const blocks = Math.floor(width / 8) * Math.floor(height / 8);
-    const frameBytes = blocks * coefficients / 2;
-    return frameBytes >= 711 && size >= Math.floor(frameBytes / 8) ? { blocks, coefficients, frameBytes } : null;
+    const frameBytes = blocks * coefficients / (robust ? 8 : 2);
+    const enough = robust || size >= Math.floor(frameBytes / 8);
+    return frameBytes >= 711 && enough ? { robust, blocks, coefficients, frameBytes } : null;
   }
 
   // Keep in step with Grid::total_frames() in src/lattice.rs.
@@ -128,30 +130,20 @@
     const pick = {};
     if (stealth) {
       pick.dense = robust <= 5;
-      pick.block = pick.dense ? null : robust >= 8 ? 6 : 4;
       pick.intensity = robust >= 8 ? 50 : robust >= 6 ? 40 : 25;
       if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); }
       if (pick.dense) {
         args.push("--stealth <background.mp4>", "--stealth-dense", "--stealth-intensity " + pick.intensity);
-        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132.5\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when a site will compress the video again.");
+        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132.5\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when the video will be compressed again.");
         return { args, why, pick };
       }
-      pick.ecc = robust >= 8 ? 96 : 64;
-      const spacing = (2 * pick.intensity) / 3;
-      pick.intra = robust >= 7;
-      const safe = safeStealthCrf(2, pick.intensity, pick.ecc, pick.intra, pick.block);
-      pick.crf = Math.min(safe, size >= 8 ? 17 : 15);
-      args.push("--stealth <background.mp4>", "--stealth-block " + pick.block,
-        "--stealth-intensity " + pick.intensity, "--ecc-symbols " + pick.ecc, "--crf " + pick.crf);
-      if (pick.intra) args.push("--intra");
-      why.push(robust >= 8
-        ? "Maximum robustness: block 6 and intensity 50 survive aggressive re-encoding (YouTube), and 96 parity symbols add margin \u2014 at a clear size and speed cost."
-        : robust >= 6
-          ? "Elevated robustness: intensity 40 keeps the two luma layers readable on aggressive platforms while block 4 keeps throughput decent."
-          : "Default balance: intensity 25 with block 4 keeps the layer subtle, the video small and the encode fast.");
-      why.push("CRF " + pick.crf + " stays inside the measured restore boundary for a " +
-        spacing.toFixed(1) + "-level spacing; raising CRF shrinks the MP4 but past that boundary the restore fails.");
-      why.push("Expect a stealth MP4 of roughly 5\u201320\u00d7 the payload \u2014 the hidden layer is near-random noise, and that entropy has to fit in the video.");
+      pick.fps = robust >= 9 ? 5 : null;
+      args.push("--stealth <background.mp4>", "--stealth-intensity " + pick.intensity);
+      if (pick.fps) args.push("--fps " + pick.fps);
+      why.push("The robust layer survives another compression of good quality (x264 up to about CRF 32) and is roughly 4\u20135\u00d7 the payload.");
+      why.push(pick.fps
+        ? "At 5 frames per second a site has six times as many bits for every frame: at 720p this survived 2.5 Mbit/s in tests, while 30 frames per second needed over 10 Mbit/s. The background moves less smoothly. Always try a small file first."
+        : "Sites that compress hard, such as YouTube, can still destroy it; raise the robustness slider further for those, and always try a small file first.");
     } else {
       if (size >= 8) {
         pick.compress = "high";
@@ -195,7 +187,8 @@
     const a = buildAdvice();
     const p = a.pick;
     if (bStealth()) {
-      bEl("b-stealth-block").value = p.block ? String(p.block) : "";
+      bEl("b-stealth-block").value = "";
+      bEl("b-fps").value = p.fps ? String(p.fps) : "";
       if (p.intensity) bEl("b-stealth-intensity").value = String(p.intensity);
       bEl("b-stealth-dense").checked = !!p.dense;
       bEl("b-ecc").value = p.ecc ? String(p.ecc) : "";
@@ -261,10 +254,10 @@
     const nameBytes = new TextEncoder().encode(name).length;
     const plain = size + 22 + nameBytes;
     const encrypted = plain + 128; // the crypto (or integrity) header precedes the payload
-    const grid = stealth ? denseGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
+    const grid = stealth ? latticeGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
       bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const parity = bNum("b-ecc") ?? (stealth
-      ? (grid ? 16 : 64)
+      ? (grid ? (grid.robust ? 48 : 16) : 64)
       : { light: 64, medium: 32, high: 16 }[bEl("b-compress").value] || 32);
     const { words, protectedLen } = layoutFor(encrypted, parity);
     const fps = bNum("b-fps") ?? 30;
@@ -277,14 +270,19 @@
     let est = 0;
     let crosses = false;
     if (grid) {
-      frames = denseFrames(Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes));
+      frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
+      if (!grid.robust) frames = denseFrames(frames);
       const intensity = bNum("b-stealth-intensity") ?? 25;
       // Measured 720p and 1080p round trips on calm and busy backgrounds.
       const [strong, faint] = bEl("b-stealth-gaps").checked ? [1.65, 2.4] : [2, 3.6];
-      est = size * (intensity >= 25 ? strong : faint) * 239 / (255 - parity);
+      est = grid.robust
+        ? size * (intensity >= 25 ? 4.4 : 8) * 207 / (255 - parity)
+        : size * (intensity >= 25 ? strong : faint) * 239 / (255 - parity);
       addRow("Data per frame", fmtBytes(grid.frameBytes) + " (" + grid.blocks.toLocaleString() + " blocks \u00d7 " + grid.coefficients + " coefficients)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.75) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
-      addWarn(false, "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
+      addWarn(false, grid.robust
+        ? "The robust layer survives another compression of good quality, but not a low bitrate. A lower --fps leaves more bits for every frame and helps most. Always try a small file first."
+        : "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
     } else if (stealth) {
       const block = bNum("b-stealth-block") ?? 4;
       const intensity = bNum("b-stealth-intensity") ?? 25;
@@ -310,7 +308,7 @@
       }
       // Measured 720p x264 anchors: crf16/I50/64p \u2248 6.5\u00d7 payload, crf18/I50/96p \u2248 8\u00d7.
       const mult = 6.5 * Math.pow(2, (16 - crf) * 0.05) * (1 + (intensity - 50) * 0.006)
-        * (1 + (parity - 64) * 0.01) * (sb === 2 ? 0.97 : 1);
+        * (1 + (parity - 64) * 0.01) * (sb === 2 ? 3.6 * (block * block) / 16 : 1);
       est = size * mult;
       crosses = est / size > 3;
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.75) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)", crosses);
@@ -356,7 +354,7 @@
         }
       }
       if (grid) {
-        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / (5 * 1024 * 1024)) + " on four CPU cores");
+        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / ((grid.robust ? 1 : 5) * 1024 * 1024)) + " on four CPU cores");
       } else if (stealth) {
         const block = bNum("b-stealth-block") ?? 4;
         addRow("Encode wall-clock guess", "\u2248 " + fmtTime(frames / (275 * 16 / (block * block))) + " on an AMD 760M iGPU at 720p (\u2248275 fps measured at block 4; scale for your GPU)");

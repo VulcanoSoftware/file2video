@@ -20,9 +20,19 @@ pub struct Question {
     pub detail: String,
 }
 
+/// How far the job is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frames {
+    pub done: u64,
+    pub total: u64,
+    pub bytes: u64,
+    pub seconds: f64,
+}
+
 #[derive(Debug, PartialEq)]
 enum Event {
-    Frames { done: u64, total: u64 },
+    Frames(Frames),
+    Detail { name: String, value: String },
     Measuring { step: u32, steps: u32 },
     Downloading { bytes: u64 },
     Ask(Question),
@@ -38,11 +48,17 @@ fn parse(line: &str) -> Event {
         Some(match fields.next()? {
             "progress" => {
                 let _label = fields.next()?;
-                Event::Frames {
+                Event::Frames(Frames {
                     done: fields.next()?.parse().ok()?,
                     total: fields.next()?.parse().ok()?,
-                }
+                    bytes: fields.next()?.parse().ok()?,
+                    seconds: fields.next()?.parse().ok()?,
+                })
             }
+            "detail" => Event::Detail {
+                name: fields.next()?.to_owned(),
+                value: fields.next()?.to_owned(),
+            },
             "measure" => Event::Measuring {
                 step: fields.next()?.parse().ok()?,
                 steps: fields.next()?.parse().ok()?,
@@ -75,14 +91,18 @@ pub enum Stage {
     Working {
         fraction: f32,
         left: Option<Duration>,
+        frames: Frames,
     },
     Installing,
     Finishing,
     Cancelling,
 }
 
+/// Properties of the job, such as the hardware it runs on, in order.
+pub type Details = Vec<(String, String)>;
+
 pub enum Outcome {
-    Done(PathBuf),
+    Done { path: PathBuf, details: Details },
     Cancelled,
     Failed { message: String, log: String },
 }
@@ -98,6 +118,7 @@ pub struct Job {
     installing: bool,
     first_frame: Option<(Instant, u64)>,
     done: Option<PathBuf>,
+    details: Details,
     log: Vec<String>,
     cancelled: Option<Instant>,
 }
@@ -162,6 +183,7 @@ impl Job {
             installing: false,
             first_frame: None,
             done: None,
+            details: Vec::new(),
             log: Vec::new(),
             cancelled: None,
         })
@@ -169,6 +191,10 @@ impl Job {
 
     pub fn stage(&self) -> &Stage {
         &self.stage
+    }
+
+    pub fn details(&self) -> &Details {
+        &self.details
     }
 
     pub fn question(&self) -> Option<&Question> {
@@ -225,13 +251,20 @@ impl Job {
                 Event::Measuring { step, steps } => {
                     self.stage = Stage::Measuring { step, steps };
                 }
-                Event::Frames { done, total } => self.frames(done, total),
+                Event::Detail { name, value } => {
+                    match self.details.iter_mut().find(|(known, _)| *known == name) {
+                        Some((_, known)) => *known = value,
+                        None => self.details.push((name, value)),
+                    }
+                }
+                Event::Frames(frames) => self.frames(frames),
             }
         }
         None
     }
 
-    fn frames(&mut self, done: u64, total: u64) {
+    fn frames(&mut self, frames: Frames) {
+        let Frames { done, total, .. } = frames;
         // A decoder that does not know the length yet reports one frame.
         if total <= 1 {
             return;
@@ -247,6 +280,7 @@ impl Job {
         self.stage = Stage::Working {
             fraction: done as f32 / total as f32,
             left,
+            frames,
         };
     }
 
@@ -254,7 +288,10 @@ impl Job {
         self.stdin = None;
         let succeeded = self.child.wait().is_ok_and(|status| status.success());
         match self.done.take() {
-            Some(path) if succeeded => return Outcome::Done(path),
+            Some(path) if succeeded => {
+                let details = std::mem::take(&mut self.details);
+                return Outcome::Done { path, details };
+            }
             _ if self.cancelled.is_some() => return Outcome::Cancelled,
             _ => {}
         }
@@ -274,16 +311,25 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Question, parse};
+    use super::{Event, Frames, Question, parse};
     use std::path::PathBuf;
 
     #[test]
     fn worker_lines_are_understood() {
         assert_eq!(
-            parse("@progress\tEncode\t12\t96\t4096"),
-            Event::Frames {
+            parse("@progress\tEncode\t12\t96\t4096\t1.5"),
+            Event::Frames(Frames {
                 done: 12,
-                total: 96
+                total: 96,
+                bytes: 4096,
+                seconds: 1.5
+            })
+        );
+        assert_eq!(
+            parse("@detail\tRuns on\tGPU, Radeon"),
+            Event::Detail {
+                name: "Runs on".into(),
+                value: "GPU, Radeon".into()
             }
         );
         assert_eq!(

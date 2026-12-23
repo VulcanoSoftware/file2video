@@ -4,7 +4,7 @@
 
 mod job;
 
-use crate::download;
+use crate::{details, download};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use job::{Job, Outcome, Stage};
 use std::ffi::OsString;
@@ -335,6 +335,27 @@ fn name_of(path: &Path) -> String {
         .into_owned()
 }
 
+/// Names on the left, values that may wrap on the right.
+fn table(ui: &mut egui::Ui, rows: &[(String, String)]) {
+    if rows.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    for (name, value) in rows {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(110.0, 18.0),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.set_min_width(110.0);
+                    ui.weak(name);
+                },
+            );
+            ui.add(egui::Label::new(value).wrap());
+        });
+    }
+}
+
 fn time_text(left: Duration) -> String {
     match left.as_secs() {
         0..=59 => "less than a minute left".to_owned(),
@@ -463,9 +484,7 @@ impl Create {
                 "--stealth-intensity".into(),
                 self.intensity.to_string().into(),
             ]);
-            if self.robust {
-                arguments.extend(["--stealth-block".into(), "6".into()]);
-            } else {
+            if !self.robust {
                 arguments.push("--stealth-dense".into());
                 if self.gaps {
                     arguments.push("--stealth-gaps".into());
@@ -760,7 +779,7 @@ impl App {
                     );
                     ui.checkbox(
                         &mut create.robust,
-                        "Extra robust, for sites that compress videos again (often over 10 times as large)",
+                        "Extra robust, for videos that are compressed again (about 4 times as large)",
                     );
                 }
             }
@@ -857,7 +876,7 @@ impl App {
                     Some((*step as f32 - 0.5) / (*steps).max(1) as f32),
                     format!("Measuring what works best on this computer ({step} of {steps})..."),
                 ),
-                Stage::Working { fraction, left } => {
+                Stage::Working { fraction, left, .. } => {
                     let left =
                         left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
                     (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
@@ -883,6 +902,24 @@ impl App {
                 }
             }
             ui.label(text);
+            let mut rows = Vec::new();
+            if let Stage::Working { frames, .. } = job.stage() {
+                rows.push((
+                    "Speed".to_owned(),
+                    details::rate(frames.bytes, frames.seconds),
+                ));
+                rows.push((
+                    "Frames".to_owned(),
+                    format!(
+                        "{} of {}, {}",
+                        frames.done,
+                        frames.total,
+                        details::frame_rate(frames.done, frames.seconds)
+                    ),
+                ));
+            }
+            rows.extend(job.details().iter().cloned());
+            table(ui, &rows);
             ui.add_space(4.0);
             let busy = matches!(job.stage(), Stage::Cancelling | Stage::Installing);
             if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
@@ -898,7 +935,7 @@ impl App {
         };
         let mut close = false;
         match outcome {
-            Outcome::Done(path) => card(ui, "", |ui| {
+            Outcome::Done { path, details } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Done!").heading().color(SUCCESS));
                     ui.strong(name_of(path));
@@ -919,6 +956,7 @@ impl App {
                         })
                         .clicked();
                 });
+                table(ui, details);
             }),
             Outcome::Cancelled => return true,
             Outcome::Failed { message, log } => {
@@ -1130,7 +1168,7 @@ impl eframe::App for App {
                         self.progress(ui);
                     } else if self.outcome.is_some() {
                         if self.result(ui) {
-                            let done = matches!(self.outcome.take(), Some(Outcome::Done(_)));
+                            let done = matches!(self.outcome.take(), Some(Outcome::Done { .. }));
                             if done {
                                 match self.tab {
                                     Tab::Create => {

@@ -11,6 +11,7 @@ mod ask;
 mod calibrate;
 mod config;
 mod crypto;
+mod details;
 mod diag;
 mod download;
 mod driver;
@@ -118,18 +119,14 @@ enum Operation {
         /// (see the README, "Stealth mode").
         #[arg(long, value_name = "VIDEO_PATH")]
         stealth: Option<PathBuf>,
-        /// Stealth modulation block size in pixels (even, 2-16, default 4).
-        /// Each bit costs two blocks of pixels, so smaller blocks carry more
-        /// data per frame and encode proportionally faster: block 2 gives
-        /// about 4x the default throughput. Larger blocks (6, default 4
-        /// alternative) trade throughput for robustness to heavy
-        /// re-encoding such as YouTube.
+        /// Use the older stealth layer of block pairs, with this block size
+        /// in pixels (even, 2-16). It is several times larger and slower
+        /// than the default layer.
         #[arg(long, value_name = "PIXELS", value_parser = clap::value_parser!(u16).range(2..=16))]
         stealth_block: Option<u16>,
-        /// Stealth data layer visibility (luma levels, 5-50, default 25): the
-        /// outer modulation levels sit at ±this value. Higher values make the
-        /// layer easier to see but survive aggressive re-encoding (YouTube)
-        /// better.
+        /// Stealth data layer visibility (luma levels, 5-50, default 25).
+        /// Higher values make the layer easier to see, but it survives a
+        /// stronger second compression.
         #[arg(long, value_name = "LUMA", value_parser = clap::value_parser!(u16).range(5..=50))]
         stealth_intensity: Option<u16>,
         /// Store the data in the coefficients of the video encoder itself: a
@@ -573,6 +570,7 @@ fn encode(
     }
     let written = loop {
         staged.rewind()?;
+        details::begin(Some(size));
         let bytes = header.bytes();
         let attempt_frames = layout.frames(attempt.grid, attempt.cell_bits, attempt.chroma);
         let mut stream = bytes.as_slice().chain(&mut staged);
@@ -728,21 +726,26 @@ fn encode_stealth(
         .height
         .or(ctx.config.height)
         .unwrap_or_else(|| bg_height / block * block);
-    // The dense layer needs x264. Whoever picks a block size, a GPU or
-    // all-intra video gets the layer of brightness differences instead.
-    let grid = (dense
-        && chosen_block.is_none()
-        && !intra
+    // These layers need x264. Whoever picks a block size, a GPU or (for the
+    // dense layer) all-intra video gets block pairs instead.
+    let grid = (chosen_block.is_none()
+        && !(dense && intra)
         && matches!(tools.gpu, video::Gpu::Auto | video::Gpu::Off)
         && tools.has_encoder("libx264"))
-    .then(|| lattice::Grid::new(width, height, intensity).ok())
+    .then(|| {
+        if dense {
+            lattice::Grid::new(width, height, intensity).ok()
+        } else {
+            lattice::Grid::robust(width, height, intensity).ok()
+        }
+    })
     .flatten()
     .map(|mut grid| {
-        grid.gaps = gaps;
+        grid.gaps = gaps && dense;
         grid
     })
     .filter(|grid| fs::metadata(input).is_ok_and(|file| grid.suits(file.len())));
-    if layer.gaps && grid.is_none() && !ctx.quiet {
+    if layer.gaps && !grid.is_some_and(|grid| grid.gaps) && !ctx.quiet {
         eprintln!(
             "Warning: --stealth-gaps has no effect here; it belongs to the dense layer of --stealth-dense."
         );
@@ -777,7 +780,7 @@ fn encode_stealth(
         options
             .ecc_symbols
             .or(ctx.config.ecc_symbols)
-            .unwrap_or(if grid.is_some() { lattice::PARITY } else { 64 }),
+            .unwrap_or_else(|| grid.map_or(64, |grid| grid.parity())),
     );
     // Without an explicit choice, never pick a quality that this layer's
     // level spacing is known not to survive.
@@ -839,8 +842,9 @@ fn encode_stealth(
     let frames = data_layer.frames(layout.protected);
     if !ctx.quiet {
         let style = match (grid, dense) {
-            (Some(_), _) if gaps => "dense with gaps".to_owned(),
-            (Some(_), _) => "dense".to_owned(),
+            (Some(_), false) => "robust".to_owned(),
+            (Some(_), true) if gaps => "dense with gaps".to_owned(),
+            (Some(_), true) => "dense".to_owned(),
             (None, true) => format!("block {block}, dense"),
             (None, false) => format!("block {block}"),
         };
@@ -878,6 +882,7 @@ fn encode_stealth(
     let crypto_header = header.bytes();
     let mut write = |encoder: &StealthEncoder| {
         staged.rewind()?;
+        details::begin(Some(size));
         let mut stream = crypto_header.as_slice().chain(&mut staged);
         stealth::encode(
             &video::Tools {
@@ -1393,6 +1398,7 @@ fn decode(
     } else {
         tools.dimensions(input)?
     };
+    details::begin(None);
     match decode_regular(
         tools, input, output, password, &options, width, height, dir, is_dir,
     ) {
@@ -1507,7 +1513,9 @@ fn decrypt_staged<R: ecc::Reread>(
     let header = crypto::Header::parse(&header, layout.encrypted - CRYPTO_SIZE as u64)?;
     // Ask for a password only when the video actually carries ciphertext.
     let mut unseal = if header.sealed {
+        let asked = Instant::now();
         let password = password.get(false)?;
+        details::pause(asked.elapsed());
         Unseal::Sealed(Box::new(crypto::Stream::new(&header, &password)))
     } else {
         Unseal::Plain(Box::new(crypto::Plain::new(&header)))
@@ -1522,6 +1530,7 @@ fn decrypt_staged<R: ecc::Reread>(
     let metadata = format::parse_metadata(&buffer[..n], header.size)
         .map(|(name, offset)| (name.map(str::to_owned), offset));
     let offset = metadata.as_ref().map(|(_, offset)| *offset).unwrap_or(0);
+    details::set_bytes(header.size - offset as u64);
     tmp.write_all(&buffer[offset..n])?;
     let mut left = header.size - n as u64;
     while left != 0 {
@@ -2092,7 +2101,8 @@ fn run() -> Result<()> {
                     &ctx,
                 )?,
             };
-            worker::send("done", &[&output.display()]);
+            let video = tools.probe(&output).ok();
+            details::finish(video.as_ref().map_or(0.0, |video| video.fps));
             let video_size = fs::metadata(&output)?.len();
             let file_size = fs::metadata(&input)?.len();
             eprintln!(
@@ -2103,6 +2113,10 @@ fn run() -> Result<()> {
                 video::size_text(video_size),
                 video_size as f64 / file_size.max(1) as f64
             );
+            if let Some(video) = video {
+                details::video(&video, frames, video_size);
+            }
+            worker::send("done", &[&output.display()]);
         }
         Operation::Decode {
             input,
@@ -2113,6 +2127,16 @@ fn run() -> Result<()> {
             height,
             block_size,
         } => {
+            regular_file_len(fs::metadata(&input)?)?;
+            let video = match tools.probe(&input) {
+                // Somebody who names the size does not need ffprobe.
+                Err(_) if width.is_some() && height.is_some() => None,
+                video => Some(video?),
+            };
+            details::runs_on_cpu();
+            if let Some(video) = &video {
+                details::source(video, fs::metadata(&input)?.len());
+            }
             let done = decode(
                 &tools,
                 &input,
@@ -2126,12 +2150,13 @@ fn run() -> Result<()> {
                     strict: false,
                 },
             )?;
-            worker::send("done", &[&done.display()]);
             eprintln!(
                 "Restored {} in {:.2}s.",
                 done.display(),
                 start.elapsed().as_secs_f64()
             );
+            details::finish(video.map_or(0.0, |video| video.fps));
+            worker::send("done", &[&done.display()]);
         }
         Operation::Drivers => unreachable!("handled above"),
         Operation::Estimate { input, settings } => estimate(&tools, &input, settings, &ctx)?,

@@ -1,8 +1,14 @@
-//! The dense stealth layer. It writes data straight into the coefficients of
+//! The stealth layers that write data straight into the coefficients of
 //! H.264's own 8x8 transform, so the video encoder spends its bits on data
 //! instead of on a pattern it has to approximate.
 //!
-//! Two coefficients together carry one byte. Their values, counted in steps,
+//! The robust layer stores one bit in each of the eight lowest frequencies of
+//! a block: whether the coefficient lies in an even or an odd interval. The
+//! intervals are so wide that the data survives another, coarser video
+//! encoder. All its frames stand alone, which turned out both smaller and
+//! sturdier than predicting one noisy frame from another.
+//!
+//! The rest is about the dense layer. Two coefficients together carry one byte. Their values, counted in steps,
 //! form a point (a, b), and the byte is `(11a + 12b) mod 265`. With that rule
 //! every byte has a point within 11 steps of any background value (a perfect
 //! code), so the encoder only nudges the background to the nearest one, and
@@ -15,7 +21,7 @@
 //! error, which is why little parity is enough.
 
 use crate::ecc;
-use crate::format::{TRANSPORT_SIZE, filler, parse_transport, validate_resolution};
+use crate::format::{TRANSPORT_SIZE, Transport, filler, parse_transport, validate_resolution};
 use crate::stealth::{INTENSITIES, MARKER, resembles_marker};
 use crate::video::Progress;
 use anyhow::{Result, ensure};
@@ -24,8 +30,9 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::OnceLock;
 
-/// What the transport header records as the modulation depth of this layer.
-pub const SYMBOL_BITS: usize = 8;
+/// What the transport header records as the modulation depth of the layers.
+const DENSE_BITS: usize = 8;
+const ROBUST_BITS: usize = 1;
 /// The side of the transform block.
 pub const BLOCK: usize = 8;
 const AREA: usize = BLOCK * BLOCK;
@@ -44,7 +51,15 @@ const MAX_COEFFICIENTS: usize = 28;
 const HEADER_BYTES: usize = MARKER.len() + TRANSPORT_SIZE;
 const OPENING_BYTES: usize = HEADER_BYTES + ecc::WORD;
 /// Parity symbols per codeword unless the user chooses another number.
-pub const PARITY: u8 = 16;
+const DENSE_PARITY: u8 = 16;
+const ROBUST_PARITY: u8 = 48;
+/// Frequencies of the robust layer, which has one byte per block.
+const ROBUST_COEFFICIENTS: usize = 8;
+/// The first frequency it uses: the average brightness stays as it is.
+const ROBUST_FIRST: usize = 1;
+/// Interval width per unit of intensity. The changes are about as strong as
+/// those of the block pairs then.
+const ROBUST_STEP: f32 = 5.0;
 
 type Block = [f32; AREA];
 
@@ -56,6 +71,7 @@ pub struct Grid {
     pub intensity: i16,
     /// Whether some frames are plain, which makes the video smaller.
     pub gaps: bool,
+    pub robust: bool,
     columns: usize,
     rows: usize,
     /// The distance between two values of a coefficient.
@@ -95,41 +111,66 @@ fn basis() -> &'static [[f32; BLOCK]; BLOCK] {
     })
 }
 
-fn transpose(block: &Block) -> Block {
-    std::array::from_fn(|index| block[index % BLOCK * BLOCK + index / BLOCK])
-}
-
-/// Transforms the columns and transposes; twice gives the whole transform.
-fn forward_pass(block: &Block, basis: &[[f32; BLOCK]; BLOCK]) -> Block {
-    let mut out = [0.0; AREA];
-    for (row, wave) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(basis) {
+/// The coefficients at `frequencies`, which all lie in the first `reach` rows
+/// and columns of the transform.
+fn forward(block: &Block, frequencies: &[usize], reach: usize, out: &mut [f32]) {
+    let basis = basis();
+    let mut rows = [[0.0; BLOCK]; BLOCK];
+    for (row, wave) in rows.iter_mut().zip(&basis[..reach]) {
         for (line, weight) in block.as_chunks::<BLOCK>().0.iter().zip(wave) {
             for (sum, value) in row.iter_mut().zip(line) {
                 *sum += weight * value;
             }
         }
     }
-    transpose(&out)
+    for (value, at) in out.iter_mut().zip(frequencies) {
+        let (row, wave) = (&rows[at / BLOCK], &basis[at % BLOCK]);
+        *value = row.iter().zip(wave).map(|(a, b)| a * b).sum();
+    }
 }
 
-fn inverse_pass(block: &Block, basis: &[[f32; BLOCK]; BLOCK]) -> Block {
-    let mut out = [0.0; AREA];
-    for (line, wave) in block.as_chunks::<BLOCK>().0.iter().zip(basis) {
-        for (row, weight) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(wave) {
-            for (sum, value) in row.iter_mut().zip(line) {
+/// Adds the waves at `frequencies` with the given strengths to `block`.
+fn add_waves(block: &mut Block, frequencies: &[usize], reach: usize, strengths: &[f32]) {
+    let basis = basis();
+    let mut rows = [[0.0; BLOCK]; BLOCK];
+    for (strength, at) in strengths.iter().zip(frequencies) {
+        for (sum, value) in rows[at / BLOCK].iter_mut().zip(&basis[at % BLOCK]) {
+            *sum += strength * value;
+        }
+    }
+    for (row, wave) in rows.iter().zip(&basis[..reach]) {
+        for (line, weight) in block.as_chunks_mut::<BLOCK>().0.iter_mut().zip(wave) {
+            for (sum, value) in line.iter_mut().zip(row) {
                 *sum += weight * value;
             }
         }
     }
-    transpose(&out)
 }
 
-fn forward(block: &Block) -> Block {
-    forward_pass(&forward_pass(block, basis()), basis())
+fn extremes(block: &Block) -> (f32, f32) {
+    let (mut low, mut high) = ([f32::INFINITY; BLOCK], [f32::NEG_INFINITY; BLOCK]);
+    // Without `f32::min` the compiler handles a whole line at once.
+    for line in block.as_chunks::<BLOCK>().0 {
+        for ((low, high), &value) in low.iter_mut().zip(&mut high).zip(line) {
+            *low = if value < *low { value } else { *low };
+            *high = if value > *high { value } else { *high };
+        }
+    }
+    (
+        low.into_iter().fold(f32::INFINITY, f32::min),
+        high.into_iter().fold(f32::NEG_INFINITY, f32::max),
+    )
 }
 
-fn inverse(block: &Block) -> Block {
-    inverse_pass(&inverse_pass(block, basis()), basis())
+/// Rounds down. `f32::floor` is a slow function call on older processors;
+/// coefficients never come near the offset.
+fn floor(value: f32) -> i32 {
+    const OFFSET: f32 = 4096.0;
+    (value + OFFSET) as i32 - OFFSET as i32
+}
+
+fn round(value: f32) -> i32 {
+    floor(value + 0.5)
 }
 
 const fn meaning(a: i32, b: i32) -> i32 {
@@ -155,7 +196,7 @@ const MOVES: [(i8, i8); POINTS as usize] = {
 
 /// The point that means `byte`, close to the pair of coefficients.
 fn nearest(first: f32, second: f32, byte: u8) -> (f32, f32) {
-    let (a, b) = (first.round() as i32, second.round() as i32);
+    let (a, b) = (round(first), round(second));
     let (da, db) = MOVES[(i32::from(byte) - meaning(a, b)).rem_euclid(POINTS) as usize];
     ((a + i32::from(da)) as f32, (b + i32::from(db)) as f32)
 }
@@ -163,7 +204,7 @@ fn nearest(first: f32, second: f32, byte: u8) -> (f32, f32) {
 /// The byte at a pair of coefficients. The nine points without a byte only
 /// appear through damage; any answer is as good as another then.
 fn decide(first: f32, second: f32) -> u8 {
-    meaning(first.round() as i32, second.round() as i32) as u8
+    meaning(round(first), round(second)) as u8
 }
 
 const fn coprime(mut a: usize, mut b: usize) -> bool {
@@ -182,7 +223,6 @@ impl Grid {
             INTENSITIES.start(),
             INTENSITIES.end()
         );
-        let (columns, rows) = (width / BLOCK, height / BLOCK);
         // Steps below 4 drown in the rounding of the pixels, so faint layers
         // use fewer coefficients instead. The sum of the changes then follows
         // the intensity the way the levels of the other layers do.
@@ -190,10 +230,28 @@ impl Grid {
         let share = (0.6 * f32::from(intensity) / (4.6 * step)).powi(2);
         let coefficients = ((share * AREA as f32 / 2.0).round() as usize * 2)
             .clamp(MIN_COEFFICIENTS, MAX_COEFFICIENTS);
-        let slots = columns * rows * coefficients / 2;
+        Self::build((width, height), intensity, step, coefficients, false)
+    }
+
+    /// The layer that survives another video encoder.
+    pub fn robust(width: usize, height: usize, intensity: i16) -> Result<Self> {
+        validate_resolution(width, height)?;
+        let step = ROBUST_STEP * f32::from(intensity);
+        Self::build((width, height), intensity, step, ROBUST_COEFFICIENTS, true)
+    }
+
+    fn build(
+        (width, height): (usize, usize),
+        intensity: i16,
+        step: f32,
+        coefficients: usize,
+        robust: bool,
+    ) -> Result<Self> {
+        let (columns, rows) = (width / BLOCK, height / BLOCK);
+        let slots = columns * rows * coefficients / if robust { 8 } else { 2 };
         ensure!(
             slots >= OPENING_BYTES,
-            "the video is too small for the dense stealth layer at this intensity"
+            "the video is too small for this stealth layer at this intensity"
         );
         let stride = (slots * 618 / 1000..slots)
             .find(|&stride| coprime(stride, slots))
@@ -203,6 +261,7 @@ impl Grid {
             height,
             intensity,
             gaps: false,
+            robust,
             columns,
             rows,
             step,
@@ -211,14 +270,92 @@ impl Grid {
         })
     }
 
+    /// Coefficients that together make one byte.
+    fn per_byte(&self) -> usize {
+        if self.robust { 8 } else { 2 }
+    }
+
+    fn block_bytes(&self) -> usize {
+        self.coefficients / self.per_byte()
+    }
+
     pub fn frame_bytes(&self) -> usize {
-        self.columns * self.rows * self.coefficients / 2
+        self.columns * self.rows * self.block_bytes()
+    }
+
+    pub fn symbol_bits(&self) -> usize {
+        if self.robust { ROBUST_BITS } else { DENSE_BITS }
+    }
+
+    pub fn parity(&self) -> u8 {
+        if self.robust {
+            ROBUST_PARITY
+        } else {
+            DENSE_PARITY
+        }
+    }
+
+    /// The coefficients in use, in the order of the bits.
+    fn frequencies(&self) -> &'static [usize] {
+        let first = if self.robust { ROBUST_FIRST } else { 0 };
+        &order()[first..first + self.coefficients]
+    }
+
+    fn reach(&self) -> usize {
+        let furthest = |at: &usize| (at / BLOCK).max(at % BLOCK) + 1;
+        self.frequencies().iter().map(furthest).max().unwrap_or(0)
     }
 
     /// Whether `size` bytes are enough for this layer. Its frames are full
-    /// whatever they hold, so a tiny file is smaller in the other layer.
+    /// whatever they hold, so a tiny file is smaller in block pairs.
     pub fn suits(&self, size: u64) -> bool {
-        size >= self.frame_bytes() as u64 / 8
+        self.robust || size >= self.frame_bytes() as u64 / 8
+    }
+
+    /// Moves the coefficients (counted in steps) as little as possible to
+    /// make them mean `byte`.
+    fn write(&self, values: &mut [f32], byte: u8) {
+        if self.robust {
+            for (bit, value) in values.iter_mut().enumerate() {
+                let odd = f32::from(byte >> (7 - bit) & 1);
+                *value = 2.0 * round((*value - 0.5 - odd) / 2.0) as f32 + odd + 0.5;
+            }
+        } else {
+            (values[0], values[1]) = nearest(values[0], values[1], byte);
+        }
+    }
+
+    /// The byte that the coefficients of one slot mean.
+    fn read(&self, values: &[f32]) -> u8 {
+        if self.robust {
+            values
+                .iter()
+                .fold(0, |byte, value| byte << 1 | (floor(*value) & 1) as u8)
+        } else {
+            decide(values[0], values[1])
+        }
+    }
+
+    /// The second most likely byte, and how far away it is.
+    fn doubt(&self, values: &[f32]) -> (f32, u8) {
+        if self.robust {
+            let distance = |value: f32| (value - value.round()).abs();
+            let (bit, value) = (0..)
+                .zip(values)
+                .min_by(|a, b| distance(*a.1).total_cmp(&distance(*b.1)))
+                .expect("a byte has eight coefficients");
+            return (distance(*value), self.read(values) ^ (0x80 >> bit));
+        }
+        // An error is nearly always one coefficient just past a boundary.
+        let (first, second) = (values[0], values[1]);
+        let off = |value: f32| value - value.round();
+        let (a, b) = (off(first), off(second));
+        let other = if a.abs() > b.abs() {
+            decide(first.round() + a.signum(), second)
+        } else {
+            decide(first, second.round() + b.signum())
+        };
+        (0.5 - a.abs().max(b.abs()), other)
     }
 
     /// The coarsest quantiser that left less than one wrong byte per codeword
@@ -228,9 +365,16 @@ impl Grid {
     pub fn safe_qp(&self, parity: usize) -> u8 {
         /// H.264's quantiser steps for QP 0 to 5; every 6 more double them.
         const STEPS: [f32; 6] = [0.625, 0.6875, 0.8125, 0.875, 1.0, 1.125];
-        let limit = 1.02 * self.step - 2.34;
+        let limit = if self.robust {
+            0.49 * self.step
+        } else {
+            1.02 * self.step - 2.34
+        };
         let fits = |qp: &u8| STEPS[usize::from(qp % 6)] * f32::from(1u16 << (qp / 6)) <= limit;
         let qp = (0..=51).take_while(fits).last().unwrap_or(0);
+        if self.robust {
+            return qp.saturating_sub(if parity < 32 { 2 } else { 0 });
+        }
         let margin = match parity {
             0..8 => 3,
             8..16 => 2,
@@ -243,7 +387,18 @@ impl Grid {
     /// quantiser for all frames, coarse quantisation of every coefficient
     /// that carries no data, and data frames that nothing refers to.
     pub fn x264_params(&self, qp: u8, preset: &str) -> String {
-        let used = &order()[..self.coefficients];
+        if self.robust {
+            // The slower presets weigh every coefficient, which saves about
+            // 15% but takes three times as long.
+            let effort = match preset {
+                "ultrafast" | "superfast" | "veryfast" | "faster" => "trellis=0:subme=1",
+                _ => "trellis=1:subme=9",
+            };
+            return format!(
+                "qp={qp}:ipratio=1:aq-mode=0:mbtree=0:scenecut=0:keyint=1:cabac=1:8x8dct=1:no-psy=1:no-deblock=1:partitions=i8x8:{effort}"
+            );
+        }
+        let used = self.frequencies();
         let list = |values: &mut dyn Iterator<Item = u8>| {
             values
                 .map(|value| value.to_string())
@@ -303,83 +458,140 @@ impl Grid {
         for (index, byte) in (0..slots.len()).zip(bytes) {
             slots[self.slot(index)] = byte;
         }
-        let per_block = self.coefficients / 2;
+        let per_block = self.block_bytes();
+        let reach = self.reach();
         image[..self.width * self.rows * BLOCK]
             .par_chunks_mut(self.width * BLOCK)
             .zip(slots.par_chunks(self.columns * per_block))
             .for_each(|(strip, slots)| {
                 for (column, bytes) in slots.chunks_exact(per_block).enumerate() {
-                    self.modulate_block(strip, column * BLOCK, bytes);
+                    self.modulate_block(strip, column * BLOCK, reach, bytes);
                 }
             });
     }
 
-    fn modulate_block(&self, strip: &mut [u8], left: usize, bytes: &[u8]) {
-        let line = |row: usize| row * self.width + left..row * self.width + left + BLOCK;
+    fn modulate_block(&self, strip: &mut [u8], left: usize, reach: usize, bytes: &[u8]) {
         let mut block = [0.0; AREA];
-        for (row, out) in block.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-            for (value, &pixel) in out.iter_mut().zip(&strip[line(row)]) {
-                *value = f32::from(pixel);
-            }
-        }
-        let mut target = forward(&block);
-        let mut result = block;
+        self.load(strip, left, &mut block);
+        let frequencies = self.frequencies();
+        let mut found = [0.0; MAX_COEFFICIENTS];
+        let found = &mut found[..frequencies.len()];
+        forward(&block, frequencies, reach, found);
+        let average = block.iter().sum::<f32>() / AREA as f32;
         // Clipped pixels damage the data. Very dark, bright or contrasty
-        // blocks move away from the limits until everything fits.
+        // blocks move away from the limits until everything fits. A little
+        // clipping is nothing to the wide intervals of the robust layer.
+        let slack = if self.robust { self.step / 16.0 } else { 0.0 };
+        let (mut contrast, mut brightness) = (1.0f32, average);
+        let mut result = block;
         for _ in 0..8 {
-            let mut chosen = target;
-            for (pair, &byte) in order().as_chunks::<2>().0.iter().zip(bytes) {
-                let (a, b) = (target[pair[0]] / self.step, target[pair[1]] / self.step);
-                let (a, b) = nearest(a, b, byte);
-                chosen[pair[0]] = a * self.step;
-                chosen[pair[1]] = b * self.step;
+            let mut changes = [0.0; MAX_COEFFICIENTS];
+            let changes = &mut changes[..frequencies.len()];
+            for ((change, value), at) in changes.iter_mut().zip(&*found).zip(frequencies) {
+                *change = match at {
+                    0 => brightness * BLOCK as f32,
+                    _ => value * contrast,
+                };
             }
-            result = inverse(&chosen);
-            let low = result.iter().copied().fold(f32::INFINITY, f32::min);
-            let high = result.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            if low >= 0.0 && high <= 255.0 {
+            let faded = |value: f32| (value - average) * contrast + brightness;
+            result = block.map(faded);
+            let before: [f32; MAX_COEFFICIENTS] =
+                std::array::from_fn(|index| changes.get(index).copied().unwrap_or(0.0));
+            for (values, &byte) in changes.chunks_exact_mut(self.per_byte()).zip(bytes) {
+                for value in values.iter_mut() {
+                    *value /= self.step;
+                }
+                self.write(values, byte);
+                for value in values {
+                    *value *= self.step;
+                }
+            }
+            for (change, before) in changes.iter_mut().zip(before) {
+                *change -= before;
+            }
+            add_waves(&mut result, frequencies, reach, changes);
+            let (low, high) = extremes(&result);
+            if low >= -slack && high <= 255.0 + slack {
                 break;
             }
             let shift = (2.0 - low).max(0.0) - (high - 253.0).max(0.0);
-            let mean = target[0] + shift * BLOCK as f32;
-            for value in &mut target {
-                *value *= 0.8;
-            }
-            target[0] = mean.clamp(0.0, 255.0 * BLOCK as f32);
+            brightness = (brightness + shift).clamp(0.0, 255.0);
+            contrast *= 0.8;
         }
-        for (row, values) in result.as_chunks::<BLOCK>().0.iter().enumerate() {
-            for (pixel, value) in strip[line(row)].iter_mut().zip(values) {
-                *pixel = value.round() as u8;
+        let lines = strip.chunks_exact_mut(self.width);
+        for (line, values) in lines.zip(result.as_chunks::<BLOCK>().0) {
+            for (pixel, value) in line[left..left + BLOCK].iter_mut().zip(values) {
+                *pixel = (value + 0.5) as u8;
             }
         }
     }
 
-    /// The coefficient pairs of a frame, counted in steps, slot by slot.
-    fn measure(&self, image: &[u8], out: &mut Vec<[f32; 2]>) {
-        let per_block = self.coefficients / 2;
-        out.resize(self.frame_bytes(), [0.0; 2]);
+    /// Copies the block that starts at column `left` out of a row of blocks.
+    fn load(&self, strip: &[u8], left: usize, block: &mut Block) {
+        let lines = strip.chunks_exact(self.width);
+        for (line, out) in lines.zip(block.as_chunks_mut::<BLOCK>().0) {
+            for (value, &pixel) in out.iter_mut().zip(&line[left..left + BLOCK]) {
+                *value = f32::from(pixel);
+            }
+        }
+    }
+
+    /// The coefficients of a frame, counted in steps, slot by slot.
+    fn measure(&self, image: &[u8], out: &mut Vec<f32>) {
+        out.resize(self.frame_bytes() * self.per_byte(), 0.0);
+        let (frequencies, reach) = (self.frequencies(), self.reach());
         image[..self.width * self.rows * BLOCK]
             .par_chunks(self.width * BLOCK)
-            .zip(out.par_chunks_mut(self.columns * per_block))
-            .for_each(|(strip, slots)| {
-                for (column, pairs) in slots.chunks_exact_mut(per_block).enumerate() {
-                    let block: Block = std::array::from_fn(|index| {
-                        let (row, at) = (index / BLOCK, index % BLOCK);
-                        f32::from(strip[row * self.width + column * BLOCK + at])
-                    });
-                    let values = forward(&block);
-                    for (pair, &[a, b]) in pairs.iter_mut().zip(order().as_chunks::<2>().0) {
-                        *pair = [values[a] / self.step, values[b] / self.step];
+            .zip(out.par_chunks_mut(self.columns * self.coefficients))
+            .for_each(|(strip, measured)| {
+                for (column, out) in measured.chunks_exact_mut(self.coefficients).enumerate() {
+                    let mut block = [0.0; AREA];
+                    self.load(strip, column * BLOCK, &mut block);
+                    forward(&block, frequencies, reach, out);
+                    for value in out {
+                        *value /= self.step;
                     }
                 }
             });
     }
 
-    fn decide(&self, pairs: &[[f32; 2]], out: &mut [u8]) {
+    /// The measurements of the byte with number `index` in the stream.
+    fn values<'a>(&self, measured: &'a [f32], index: usize) -> &'a [f32] {
+        let start = self.slot(index) * self.per_byte();
+        &measured[start..start + self.per_byte()]
+    }
+
+    fn decide(&self, measured: &[f32], out: &mut [u8]) {
         for (index, byte) in out.iter_mut().enumerate() {
-            let [first, second] = pairs[self.slot(index)];
-            *byte = decide(first, second);
+            *byte = self.read(self.values(measured, index));
         }
+    }
+
+    /// The first bytes of the stream when this is the layout of the frame.
+    fn start(&self, measured: &[f32]) -> Option<[u8; OPENING_BYTES]> {
+        let mut opening = [0; OPENING_BYTES];
+        self.decide(measured, &mut opening);
+        resembles_marker(&opening).then_some(opening)
+    }
+
+    fn transport(&self, opening: &[u8; OPENING_BYTES]) -> Option<Transport> {
+        parse_transport(&opening[MARKER.len()..HEADER_BYTES])
+            .ok()
+            .filter(|parsed| {
+                (parsed.width, parsed.height) == (self.width, self.height)
+                    && usize::from(parsed.symbol_bits) == self.symbol_bits()
+            })
+    }
+
+    /// The parity and the length of the stream that starts in this frame.
+    fn opening(&self, measured: &[f32]) -> Option<(usize, u64)> {
+        let opening = self.start(measured)?;
+        let parsed = self.transport(&opening);
+        let word = &opening[HEADER_BYTES..];
+        let expected = parsed.as_ref().map(|parsed| parsed.parity);
+        ecc::first_layout(word, expected)
+            .map(|(parity, layout)| (parity, layout.protected))
+            .or_else(|| parsed.map(|parsed| (parsed.parity, parsed.protected)))
     }
 }
 
@@ -389,7 +601,7 @@ pub(crate) struct Reader<R> {
     image: Vec<u8>,
     grid: Grid,
     /// Measurements of recent data frames, oldest first, for second readings.
-    history: VecDeque<Vec<[f32; 2]>>,
+    history: VecDeque<Vec<f32>>,
     buffer: Vec<u8>,
     pos: usize,
     parity: usize,
@@ -401,10 +613,14 @@ pub(crate) struct Reader<R> {
     progress: Progress,
 }
 
-/// Finds the layer in the first data frame of a video.
+/// Finds a layer in the first data frame of a video.
 fn find(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)> {
+    find_dense(image, width, height).or_else(|| find_robust(image, width, height))
+}
+
+fn find_dense(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)> {
     let mut tried = Vec::new();
-    let mut pairs = Vec::new();
+    let mut measured = Vec::new();
     for intensity in INTENSITIES {
         let Ok(grid) = Grid::new(width, height, intensity) else {
             continue;
@@ -414,28 +630,32 @@ fn find(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)>
             continue;
         }
         tried.push(layout);
-        grid.measure(image, &mut pairs);
-        let mut opening = [0; OPENING_BYTES];
-        grid.decide(&pairs, &mut opening);
-        if !resembles_marker(&opening) {
-            continue;
-        }
-        let parsed = parse_transport(&opening[MARKER.len()..HEADER_BYTES])
-            .ok()
-            .filter(|parsed| {
-                (parsed.width, parsed.height) == (width, height)
-                    && usize::from(parsed.symbol_bits) == SYMBOL_BITS
-            });
-        let word = &opening[HEADER_BYTES..];
-        let expected = parsed.as_ref().map(|parsed| parsed.parity);
-        if let Some((parity, layout)) = ecc::first_layout(word, expected) {
-            return Some((grid, parity, layout.protected));
-        }
-        if let Some(parsed) = parsed {
-            return Some((grid, parsed.parity, parsed.protected));
+        grid.measure(image, &mut measured);
+        if let Some((parity, protected)) = grid.opening(&measured) {
+            return Some((grid, parity, protected));
         }
     }
     None
+}
+
+/// Small values mean the same with wrong intervals, so several intensities can
+/// give the right opening. The one in the transport header is the real one.
+fn find_robust(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)> {
+    let mut unit = Grid::robust(width, height, *INTENSITIES.start()).ok()?;
+    unit.step = 1.0;
+    let mut coefficients = Vec::new();
+    unit.measure(image, &mut coefficients);
+    let scaled = |grid: &Grid| -> Vec<f32> {
+        let values = coefficients.iter();
+        values.map(|value| value / grid.step).collect()
+    };
+    INTENSITIES.rev().find_map(|intensity| {
+        let grid = Grid::robust(width, height, intensity).ok()?;
+        let written = grid.transport(&grid.start(&scaled(&grid))?)?.intensity;
+        let grid = Grid::robust(width, height, i16::from(written)).ok()?;
+        let (parity, protected) = grid.opening(&scaled(&grid))?;
+        Some((grid, parity, protected))
+    })
 }
 
 impl<R: Read> Reader<R> {
@@ -552,20 +772,15 @@ impl<R: Read> ecc::Reread for Reader<R> {
         let Some(start) = end.checked_sub(behind + self.buffer.len() - self.pos) else {
             return false;
         };
-        // An error is nearly always one coefficient just past a boundary.
         let mut doubtful = Vec::with_capacity(out.len());
         for (index, byte) in out.iter_mut().enumerate() {
             let at = start + index;
-            let [first, second] = self.history[at / frame_bytes][self.grid.slot(at % frame_bytes)];
-            *byte = decide(first, second);
-            let off = |value: f32| value - value.round();
-            let (a, b) = (off(first), off(second));
-            let other = if a.abs() > b.abs() {
-                decide(first.round() + a.signum(), second)
-            } else {
-                decide(first, second.round() + b.signum())
-            };
-            doubtful.push((0.5 - a.abs().max(b.abs()), index, other));
+            let values = self
+                .grid
+                .values(&self.history[at / frame_bytes], at % frame_bytes);
+            *byte = self.grid.read(values);
+            let (distance, other) = self.grid.doubt(values);
+            doubtful.push((distance, index, other));
         }
         doubtful.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         for change in changes {
@@ -628,8 +843,11 @@ mod tests {
     fn round_trips_at_every_intensity_and_odd_sizes() {
         for (width, height) in [(320, 240), (426, 238)] {
             let image = background(width, height);
-            for intensity in INTENSITIES {
-                let grid = Grid::new(width, height, intensity).unwrap();
+            let grids = INTENSITIES.flat_map(|intensity| {
+                [Grid::new, Grid::robust].map(|new| new(width, height, intensity).unwrap())
+            });
+            for grid in grids {
+                let intensity = grid.intensity;
                 let payload: Vec<u8> = format::filler().take(grid.frame_bytes()).collect();
                 let mut frame = image.clone();
                 grid.modulate(&mut frame, &payload);
@@ -641,6 +859,62 @@ mod tests {
                 let wrong = read.iter().zip(&payload).filter(|(a, b)| a != b).count();
                 assert!(wrong * 200 < payload.len(), "{intensity}: {wrong}");
             }
+        }
+    }
+
+    /// A frame with the start of a stream, as the encoder writes it.
+    fn first_frame(grid: &Grid) -> Vec<u8> {
+        let parity = usize::from(grid.parity());
+        let layout = format::Layout::compact(100_000, parity).unwrap();
+        let picture = format::Grid {
+            width: grid.width,
+            height: grid.height,
+            block: 8,
+        };
+        let header = format::stealth_transport(
+            picture,
+            parity,
+            layout.protected,
+            grid.symbol_bits() as u8,
+            grid.intensity as u8,
+        );
+        let mut stream = super::MARKER.to_vec();
+        stream.extend(header);
+        let start = layout.ecc_header(parity);
+        crate::ecc::Codec::new(parity)
+            .encode(&start[..], start.len() as u64, |word| {
+                stream.extend_from_slice(word);
+                Ok(())
+            })
+            .unwrap();
+        let mut frame = background(grid.width, grid.height);
+        grid.modulate(&mut frame, &stream);
+        frame
+    }
+
+    #[test]
+    fn the_layer_and_its_intensity_are_recognised_through_noise() {
+        for intensity in [5, 23, 28, 40, 50] {
+            let grid = Grid::robust(320, 240, intensity).unwrap();
+            let mut frame = first_frame(&grid);
+            // Another encoder changes every pixel a little.
+            for (index, pixel) in frame.iter_mut().enumerate() {
+                let noise = ((index * 7919) >> 4) as i16 % 7 - 3;
+                *pixel = (i16::from(*pixel) + noise).clamp(0, 255) as u8;
+            }
+            let (found, parity, _) = find(&frame, 320, 240).unwrap();
+            assert!(found.robust);
+            assert_eq!(found.intensity, intensity);
+            assert_eq!(parity, usize::from(grid.parity()));
+        }
+    }
+
+    #[test]
+    fn rounding_matches_the_standard_library() {
+        for index in -40_000..40_000 {
+            let value = index as f32 / 16.0;
+            assert_eq!(super::floor(value), value.floor() as i32);
+            assert_eq!(super::round(value), (value + 0.5).floor() as i32);
         }
     }
 

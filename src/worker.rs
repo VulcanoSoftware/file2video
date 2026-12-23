@@ -99,10 +99,15 @@ pub fn send(kind: &str, fields: &[&dyn std::fmt::Display]) {
     }
 }
 
+/// Whether trial encodes are running.
+pub fn measuring() -> bool {
+    MEASURING.load(Ordering::Relaxed)
+}
+
 /// Frame progress of the job itself, not of trial encodes.
-pub fn progress(label: &str, frame: u64, frames: u64, bytes: u64) {
-    if !MEASURING.load(Ordering::Relaxed) {
-        send("progress", &[&label, &frame, &frames, &bytes]);
+pub fn progress(label: &str, frame: u64, frames: u64, bytes: u64, seconds: f64) {
+    if !measuring() {
+        send("progress", &[&label, &frame, &frames, &bytes, &seconds]);
     }
 }
 

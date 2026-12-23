@@ -89,6 +89,8 @@ pub struct Transport {
     pub chroma: bool,
     /// Stealth only: modulation bits per block pair (0 = not recorded).
     pub symbol_bits: u8,
+    /// How strong a stealth layer is; zero in other videos.
+    pub intensity: u8,
 }
 
 pub fn transport(
@@ -226,6 +228,7 @@ pub fn parse_transport(data: &[u8]) -> Result<Transport> {
         compact,
         chroma,
         symbol_bits: vote[10],
+        intensity: vote[11],
     })
 }
 

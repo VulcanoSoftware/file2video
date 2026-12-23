@@ -95,7 +95,7 @@ impl Layer {
     pub fn symbol_bits(&self) -> usize {
         match self {
             Self::Pairs(geometry) => geometry.symbol_bits,
-            Self::Lattice(_) => lattice::SYMBOL_BITS,
+            Self::Lattice(grid) => grid.symbol_bits(),
         }
     }
 
@@ -118,6 +118,7 @@ impl Layer {
     pub fn version(&self) -> u8 {
         match self {
             Self::Pairs(_) => 1,
+            Self::Lattice(grid) if grid.robust => 4,
             Self::Lattice(grid) => 2 + u8::from(grid.gaps),
         }
     }
@@ -912,9 +913,10 @@ pub(crate) fn encode<R: Read + Send>(
     let encoder = if matches!(layer, Layer::Lattice(_)) {
         // Only x264 has the settings this layer depends on.
         ensure!(tools.gpu == Gpu::Off, "this stealth layer needs libx264");
-        eprintln!(
-            "Encoding with libx264 on the CPU (preset {}, QP {}).",
-            settings.preset, settings.crf
+        crate::details::runs_on_cpu();
+        crate::details::show(
+            "Encoder",
+            &format!("libx264, preset {}, QP {}", settings.preset, settings.crf),
         );
         Encoder::Cpu
     } else {

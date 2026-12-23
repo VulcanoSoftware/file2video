@@ -38,6 +38,30 @@ impl Card {
         }
     }
 
+    /// The driver and its version.
+    pub fn driver_text(&self) -> Option<String> {
+        let driver = self.driver.clone()?;
+        if !cfg!(target_os = "linux") {
+            return Some(match &*self.date {
+                "" => driver,
+                date => format!("{driver} ({date})"),
+            });
+        }
+        // NVIDIA's driver has its own version, the others belong to Linux.
+        let version = |path: &str| {
+            let text = fs::read_to_string(path).ok()?;
+            Some(text.trim().to_owned())
+        };
+        Some(
+            match version(&format!("/sys/module/{driver}/version"))
+                .or_else(|| Some(format!("Linux {}", version("/proc/sys/kernel/osrelease")?)))
+            {
+                Some(version) => format!("{driver} ({version})"),
+                None => driver,
+            },
+        )
+    }
+
     fn key(&self) -> String {
         format!("{:04x}:{:04x}", self.vendor, self.device)
     }
@@ -103,6 +127,17 @@ fn remember_declined(offer: &str) {
 
 pub fn cards() -> Vec<Card> {
     platform::cards()
+}
+
+/// The GPU that `gpu` encodes on.
+pub fn card_for(gpu: Gpu) -> Option<Card> {
+    cards().into_iter().find(|card| match gpu {
+        Gpu::Nvenc => card.vendor == NVIDIA,
+        Gpu::Amf => card.vendor == AMD,
+        Gpu::Qsv => card.vendor == INTEL,
+        Gpu::Vaapi => card.node.as_deref() == Some(&*crate::video::vaapi_node()),
+        _ => false,
+    })
 }
 
 /// The FFmpeg encoders the GPUs in this computer need.
