@@ -138,6 +138,11 @@ enum Operation {
         /// or a GPU encoder it means sixteen levels per block pair instead.
         #[arg(long)]
         stealth_dense: bool,
+        /// With --stealth-dense: leave every eighth frame without data. That
+        /// makes the video smaller over most calm backgrounds, but the noise
+        /// visibly flickers.
+        #[arg(long)]
+        stealth_gaps: bool,
         /// Leave the looping background's audio out of the output instead of
         /// muxing it as AAC (default: keep it in sync with the video).
         #[arg(long)]
@@ -662,6 +667,7 @@ struct StealthLayer<'a> {
     block: Option<u16>,
     intensity: Option<u16>,
     dense: bool,
+    gaps: bool,
     no_audio: bool,
 }
 
@@ -699,6 +705,7 @@ fn encode_stealth(
     )
     .context("--stealth-intensity out of range")?;
     let dense = layer.dense || ctx.config.stealth_dense == Some(true);
+    let gaps = layer.gaps || ctx.config.stealth_gaps == Some(true);
     // The chroma planes carry the background colours in stealth encoding, so
     // any chroma request (explicit flag or config default) is ignored with a
     // warning; a config default must never block a stealth encode.
@@ -730,7 +737,16 @@ fn encode_stealth(
         && tools.has_encoder("libx264"))
     .then(|| lattice::Grid::new(width, height, intensity).ok())
     .flatten()
+    .map(|mut grid| {
+        grid.gaps = gaps;
+        grid
+    })
     .filter(|grid| fs::metadata(input).is_ok_and(|file| grid.suits(file.len())));
+    if layer.gaps && grid.is_none() && !ctx.quiet {
+        eprintln!(
+            "Warning: --stealth-gaps has no effect here; it belongs to the dense layer of --stealth-dense."
+        );
+    }
     let on_cpu;
     let (data_layer, tools) = match grid {
         Some(grid) => {
@@ -823,6 +839,7 @@ fn encode_stealth(
     let frames = data_layer.frames(layout.protected);
     if !ctx.quiet {
         let style = match (grid, dense) {
+            (Some(_), _) if gaps => "dense with gaps".to_owned(),
             (Some(_), _) => "dense".to_owned(),
             (None, true) => format!("block {block}, dense"),
             (None, false) => format!("block {block}"),
@@ -2044,6 +2061,7 @@ fn run() -> Result<()> {
             stealth_block,
             stealth_intensity,
             stealth_dense,
+            stealth_gaps,
             stealth_no_audio,
         } => {
             let frames = match stealth {
@@ -2056,6 +2074,7 @@ fn run() -> Result<()> {
                         block: stealth_block,
                         intensity: stealth_intensity,
                         dense: stealth_dense,
+                        gaps: stealth_gaps,
                         no_audio: stealth_no_audio,
                     },
                     password,

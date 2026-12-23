@@ -81,7 +81,7 @@
     const stealth = bStealth();
     bEl("b-chroma").disabled = stealth;
     bEl("b-block-size").disabled = stealth;
-    ["b-stealth", "b-stealth-block", "b-stealth-intensity", "b-stealth-dense", "b-stealth-no-audio", "b-bg-file"]
+    ["b-stealth", "b-stealth-block", "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-stealth-no-audio", "b-bg-file"]
       .forEach((id) => { bEl(id).disabled = !stealth; });
     const noPassword = bEl("b-no-password").checked;
     bEl("b-password").disabled = noPassword;
@@ -108,6 +108,13 @@
     const blocks = Math.floor(width / 8) * Math.floor(height / 8);
     const frameBytes = blocks * coefficients / 2;
     return frameBytes >= 711 && size >= Math.floor(frameBytes / 8) ? { blocks, coefficients, frameBytes } : null;
+  }
+
+  // Keep in step with Grid::total_frames() in src/lattice.rs.
+  function denseFrames(data) {
+    if (!bEl("b-stealth-gaps").checked) return data;
+    const rest = (data - 1) % 224;
+    return Math.floor((data - 1) / 224) * 257 + rest + Math.floor(rest / 7) + 3;
   }
 
   // ---- Advice from the priority sliders --------------------------------------
@@ -270,10 +277,11 @@
     let est = 0;
     let crosses = false;
     if (grid) {
-      frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
+      frames = denseFrames(Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes));
       const intensity = bNum("b-stealth-intensity") ?? 25;
       // Measured 720p and 1080p round trips on calm and busy backgrounds.
-      est = size * (intensity >= 25 ? 2 : 3.6) * 239 / (255 - parity);
+      const [strong, faint] = bEl("b-stealth-gaps").checked ? [1.65, 2.4] : [2, 3.6];
+      est = size * (intensity >= 25 ? strong : faint) * 239 / (255 - parity);
       addRow("Data per frame", fmtBytes(grid.frameBytes) + " (" + grid.blocks.toLocaleString() + " blocks \u00d7 " + grid.coefficients + " coefficients)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.75) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
       addWarn(false, "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
@@ -380,6 +388,7 @@
       if (bNum("b-stealth-block") !== null) parts.push("--stealth-block " + bNum("b-stealth-block"));
       if (bNum("b-stealth-intensity") !== null) parts.push("--stealth-intensity " + bNum("b-stealth-intensity"));
       if (bEl("b-stealth-dense").checked) parts.push("--stealth-dense");
+      if (bEl("b-stealth-gaps").checked) parts.push("--stealth-gaps");
       if (bEl("b-stealth-no-audio").checked) parts.push("--stealth-no-audio");
     } else {
       if (bNum("b-block-size") !== null) parts.push("--block-size " + bNum("b-block-size"));
@@ -424,7 +433,7 @@
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
     "b-stealth-no-audio",
-    "b-stealth-intensity", "b-stealth-dense", "b-gpu", "b-threads", "b-optimise", "b-log"];
+    "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };
 
@@ -507,6 +516,7 @@
       gpu: bVal("b-gpu"), optimise: bVal("b-optimise"),
       stealth_intensity: bVal("b-stealth-intensity"), stealth_block: bVal("b-stealth-block"),
       stealth_dense: bEl("b-stealth-dense").checked,
+      stealth_gaps: bEl("b-stealth-gaps").checked,
       stealth_no_audio: bEl("b-stealth-no-audio").checked,
     };
     FIELDS.forEach((field) => {

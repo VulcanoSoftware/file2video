@@ -836,21 +836,26 @@ fn the_dense_layer_is_small_over_many_frames() {
             .output()
             .unwrap(),
     );
-    let mut args = vec!["encode", "payload.bin", "video.mp4", "--no-password"];
-    args.extend(["--stealth", "background.mp4", "--stealth-dense"]);
-    args.extend(["--stealth-intensity", "40", "--preset", "veryfast"]);
-    let encoded = cli(dir, &args);
-    success(encoded.clone());
-    let stderr = String::from_utf8_lossy(&encoded.stderr);
     let frames = 283;
-    assert!(
-        stderr.contains(&format!("writing {frames} frames")),
-        "{stderr}"
-    );
-    let size = fs::metadata(dir.join("video.mp4")).unwrap().len();
-    assert!(size < 5_000_000, "{size}");
-    success(cli(dir, &["decode", "video.mp4", "restored.bin"]));
-    assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
+    for (option, frames) in [(Some("--stealth-gaps"), 326), (None, frames)] {
+        let _ = fs::remove_file(dir.join("video.mp4"));
+        let _ = fs::remove_file(dir.join("restored.bin"));
+        let mut args = vec!["encode", "payload.bin", "video.mp4", "--no-password"];
+        args.extend(["--stealth", "background.mp4", "--stealth-dense"]);
+        args.extend(option);
+        args.extend(["--stealth-intensity", "40", "--preset", "veryfast"]);
+        let encoded = cli(dir, &args);
+        success(encoded.clone());
+        let stderr = String::from_utf8_lossy(&encoded.stderr);
+        assert!(
+            stderr.contains(&format!("writing {frames} frames")),
+            "{stderr}"
+        );
+        let size = fs::metadata(dir.join("video.mp4")).unwrap().len();
+        assert!(size < 5_000_000, "{size}");
+        success(cli(dir, &["decode", "video.mp4", "restored.bin"]));
+        assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
+    }
 
     // The noise is about as strong in every frame, so it does not blink.
     let brightness = |name: &str| {

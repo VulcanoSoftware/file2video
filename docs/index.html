@@ -218,6 +218,10 @@ fps = 30
       <span><b>stealth_dense</b> — a several times smaller and faster stealth video, for videos that are not compressed again (so not for YouTube or chat apps)</span>
     </div>
     <div class="check">
+      <input type="checkbox" id="stealth_gaps">
+      <span><b>stealth_gaps</b> — with stealth_dense: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
+    </div>
+    <div class="check">
       <input type="checkbox" id="stealth_no_audio">
       <span><b>stealth_no_audio</b> — leave the background's audio out of the output (by default it is muxed in as AAC 192 kbit/s to complete the camouflage)</span>
     </div>
@@ -450,6 +454,10 @@ fps = 30
             <span><b>--stealth-dense</b> &#8212; several times smaller and faster, but does not survive another compression; leave --stealth-block empty</span>
           </div>
           <div class="check">
+            <input type="checkbox" id="b-stealth-gaps" disabled>
+            <span><b>--stealth-gaps</b> &#8212; with --stealth-dense: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
+          </div>
+          <div class="check">
             <input type="checkbox" id="b-stealth-no-audio" disabled>
             <span><b>--stealth-no-audio</b> &#8212; drop the background's audio instead of muxing it as AAC 192 kbit/s (slightly smaller output)</span>
           </div>
@@ -507,7 +515,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_no_audio"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio"];
 
   const el = (id) => document.getElementById(id);
 
@@ -572,7 +580,7 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_no_audio"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio"];
   const SELECT_ALIASES = {
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },

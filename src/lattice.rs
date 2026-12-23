@@ -8,9 +8,11 @@
 //! code), so the encoder only nudges the background to the nearest one, and
 //! reading the byte does not take the background.
 //!
-//! Every frame carries data. Plain frames in between would be cheap to predict
-//! from, but the noise would visibly blink. A constant quantiser that is finer
-//! than the step bounds the error, which is why little parity is enough.
+//! Every frame carries data, unless the user accepts [gaps](Grid::gaps): then
+//! every [`PERIOD`]th frame is plain. The others are predicted from those only,
+//! so the noise of one frame is never paid for again in the next, but it
+//! visibly blinks. A constant quantiser that is finer than the step bounds the
+//! error, which is why little parity is enough.
 
 use crate::ecc;
 use crate::format::{TRANSPORT_SIZE, filler, parse_transport, validate_resolution};
@@ -29,6 +31,12 @@ pub const BLOCK: usize = 8;
 const AREA: usize = BLOCK * BLOCK;
 /// Points on the lattice with different meanings; the first 256 are bytes.
 const POINTS: i32 = 265;
+/// With gaps: one plain frame, then `PERIOD - 1` data frames.
+const PERIOD: usize = 8;
+/// With gaps: frames between key frames. A group also ends with a plain frame,
+/// because the frame before a key frame serves as a reference.
+const GROUP: usize = 32 * PERIOD + 1;
+const GROUP_DATA: usize = 32 * (PERIOD - 1);
 /// With fewer, whole macroblocks differ so little from the background that
 /// x264 skips them.
 const MIN_COEFFICIENTS: usize = 6;
@@ -46,6 +54,8 @@ pub struct Grid {
     pub width: usize,
     pub height: usize,
     pub intensity: i16,
+    /// Whether some frames are plain, which makes the video smaller.
+    pub gaps: bool,
     columns: usize,
     rows: usize,
     /// The distance between two values of a coefficient.
@@ -192,6 +202,7 @@ impl Grid {
             width,
             height,
             intensity,
+            gaps: false,
             columns,
             rows,
             step,
@@ -249,15 +260,38 @@ impl Grid {
         } else {
             ":subme=7"
         };
-        // Averaging two frames halves the noise in a prediction, and blocks
-        // for which that is still too noisy are predicted from within.
+        // Without plain frames, averaging two frames halves the noise in a
+        // prediction, and blocks for which that is still too noisy are
+        // predicted from within.
+        let (group, references, partitions) = if self.gaps {
+            (GROUP, 1, "none")
+        } else {
+            (250, 3, "i8x8")
+        };
         format!(
-            "qp={qp}:ipratio=1:pbratio=1:aq-mode=0:mbtree=0:scenecut=0:bframes=7:b-adapt=0:b-pyramid=0:keyint=250:min-keyint=250:open-gop=0:weightp=0:ref=3:cabac=1:8x8dct=1:trellis=0:no-psy=1:no-deblock=1:no-dct-decimate=1:no-fast-pskip=1:deadzone-inter=0:deadzone-intra=0:partitions=i8x8:cqm8p={large}:cqm8i={large}:cqm4py={small}:cqm4iy={small}:cqm4pc={chroma}:cqm4ic={chroma}{search}"
+            "qp={qp}:ipratio=1:pbratio=1:aq-mode=0:mbtree=0:scenecut=0:bframes={}:b-adapt=0:b-pyramid=0:keyint={group}:min-keyint={group}:open-gop=0:weightp=0:ref={references}:cabac=1:8x8dct=1:trellis=0:no-psy=1:no-deblock=1:no-dct-decimate=1:no-fast-pskip=1:deadzone-inter=0:deadzone-intra=0:partitions={partitions}:cqm8p={large}:cqm8i={large}:cqm4py={small}:cqm4iy={small}:cqm4pc={chroma}:cqm4ic={chroma}{search}",
+            PERIOD - 1
         )
     }
 
     fn slot(&self, index: usize) -> usize {
         (index as u64 * self.stride as u64 % self.frame_bytes() as u64) as usize
+    }
+
+    /// Whether frame `index` of the video carries no data.
+    pub fn is_plain(&self, index: u64) -> bool {
+        self.gaps && (index % GROUP as u64).is_multiple_of(PERIOD as u64)
+    }
+
+    /// The length of a video with `data` data frames. With gaps it also ends
+    /// with a plain frame, so that no data frame is used as a reference.
+    pub fn total_frames(&self, data: u64) -> u64 {
+        if !self.gaps {
+            return data;
+        }
+        let last = data.saturating_sub(1);
+        let (groups, rest) = (last / GROUP_DATA as u64, last % GROUP_DATA as u64);
+        groups * GROUP as u64 + rest + rest / (PERIOD as u64 - 1) + 3
     }
 
     /// Writes `payload` into the brightness of a frame. Noise fills the rest
@@ -367,7 +401,7 @@ pub(crate) struct Reader<R> {
     progress: Progress,
 }
 
-/// Finds the layer in the first frame of a video.
+/// Finds the layer in the first data frame of a video.
 fn find(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)> {
     let mut tried = Vec::new();
     let mut pairs = Vec::new();
@@ -405,19 +439,21 @@ fn find(image: &[u8], width: usize, height: usize) -> Option<(Grid, usize, u64)>
 }
 
 impl<R: Read> Reader<R> {
-    /// Continues behind the first frame when that one, `image`, carries this
-    /// layer; otherwise hands the pipe back.
+    /// Continues behind `image` when that frame carries this layer; otherwise
+    /// hands the pipe back. It is the first frame, or the second with `gaps`.
     pub(crate) fn open(
         pipe: R,
         image: &[u8],
         width: usize,
         height: usize,
+        gaps: bool,
     ) -> std::result::Result<Self, R> {
-        let Some((grid, parity, protected)) = find(image, width, height) else {
+        let Some((mut grid, parity, protected)) = find(image, width, height) else {
             return Err(pipe);
         };
         let stream = HEADER_BYTES as u64 + protected - crate::format::ECC_SIZE as u64;
-        let frames = stream.div_ceil(grid.frame_bytes() as u64);
+        grid.gaps = gaps;
+        let frames = grid.total_frames(stream.div_ceil(grid.frame_bytes() as u64));
         let mut reader = Self {
             pipe,
             image: image.to_vec(),
@@ -428,7 +464,7 @@ impl<R: Read> Reader<R> {
             parity,
             protected,
             strict: false,
-            frames: 1,
+            frames: 1 + u64::from(gaps),
             bytes: 0,
             progress: Progress::new("Decode", frames),
         };
@@ -457,20 +493,25 @@ impl<R: Read> Reader<R> {
     }
 
     fn next_frame(&mut self) -> std::io::Result<()> {
-        self.pipe.read_exact(&mut self.image)?;
-        self.frames += 1;
+        loop {
+            self.pipe.read_exact(&mut self.image)?;
+            self.frames += 1;
+            if !self.grid.is_plain(self.frames - 1) {
+                break;
+            }
+        }
         self.demodulate();
         self.pos = 0;
         self.bytes += self.buffer.len() as u64;
         self.progress.update(self.frames, self.bytes)
     }
 
-    /// Nothing may follow the data.
+    /// Only the closing plain frame of a video with gaps may follow the data.
     pub(crate) fn finish(mut self) -> Result<()> {
-        ensure!(
-            self.pipe.read(&mut [0])? == 0,
-            "unexpected extra video frames"
-        );
+        let allowed = self.image.len() as u64 * u64::from(self.grid.gaps);
+        let mut rest = (&mut self.pipe).take(allowed + 1);
+        let left = std::io::copy(&mut rest, &mut std::io::sink())?;
+        ensure!(left <= allowed, "unexpected extra video frames");
         Ok(())
     }
 }
@@ -611,6 +652,23 @@ mod tests {
         grid.modulate(&mut frame, &[1, 2, 3]);
         let same = frame.iter().zip(&image).filter(|(a, b)| a == b).count();
         assert!(same < image.len() / 2);
+    }
+
+    #[test]
+    fn frames_are_counted_like_they_are_written() {
+        let mut grid = Grid::new(320, 240, 40).unwrap();
+        assert_eq!(grid.total_frames(1000), 1000);
+        grid.gaps = true;
+        for data in 1..=1000u64 {
+            let mut index = 0;
+            for _ in 0..data {
+                while grid.is_plain(index) {
+                    index += 1;
+                }
+                index += 1;
+            }
+            assert_eq!(grid.total_frames(data), index + 1, "{data}");
+        }
     }
 
     #[test]

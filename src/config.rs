@@ -51,6 +51,7 @@ pub struct Config {
     pub stealth_intensity: Option<usize>,
     pub stealth_block: Option<usize>,
     pub stealth_dense: Option<bool>,
+    pub stealth_gaps: Option<bool>,
     pub stealth_no_audio: Option<bool>,
 }
 
@@ -153,6 +154,9 @@ impl Config {
                     config.stealth_dense =
                         Some(parse_bool(value).with_context(|| which().clone())?);
                 }
+                "stealth_gaps" => {
+                    config.stealth_gaps = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
                 "stealth_no_audio" => {
                     config.stealth_no_audio =
                         Some(parse_bool(value).with_context(|| which().clone())?);
@@ -239,6 +243,7 @@ mod tests {
             optimise = balanced
             stealth_intensity = 40
             stealth_dense = on
+            stealth_gaps = on
             stealth_block = 6
         ";
         let config = Config::from_text(text, "file2video.conf").unwrap();
@@ -258,6 +263,7 @@ mod tests {
         assert_eq!(config.optimise, Some(Target::Balanced));
         assert_eq!(config.stealth_intensity, Some(40));
         assert_eq!(config.stealth_dense, Some(true));
+        assert_eq!(config.stealth_gaps, Some(true));
         assert_eq!(config.stealth_block, Some(6));
     }
 

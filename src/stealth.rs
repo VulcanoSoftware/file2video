@@ -118,7 +118,7 @@ impl Layer {
     pub fn version(&self) -> u8 {
         match self {
             Self::Pairs(_) => 1,
-            Self::Lattice(_) => 2,
+            Self::Lattice(grid) => 2 + u8::from(grid.gaps),
         }
     }
 
@@ -141,7 +141,15 @@ impl Layer {
     /// The number of frames that store `protected` bytes of codewords.
     pub fn frames(&self, protected: u64) -> u64 {
         let stream = HEADER_BYTES as u64 + protected - ECC_SIZE as u64;
-        stream.div_ceil(self.frame_bytes() as u64)
+        let data = stream.div_ceil(self.frame_bytes() as u64);
+        match self {
+            Self::Pairs(_) => data,
+            Self::Lattice(grid) => grid.total_frames(data),
+        }
+    }
+
+    fn is_plain(&self, index: u64) -> bool {
+        matches!(self, Self::Lattice(grid) if grid.is_plain(index))
     }
 
     fn modulate(&self, image: &mut [u8], payload: &[u8]) {
@@ -1240,7 +1248,9 @@ fn write_frames(
             bg_frames.recycle(spent);
         }
         let mut image = bg_frames.next()?;
-        layer.modulate(&mut image, &pending[..used]);
+        if used > 0 {
+            layer.modulate(&mut image, &pending[..used]);
+        }
         Ok(Frame { image, bits: used })
     };
     let mut done = false;
@@ -1266,6 +1276,12 @@ fn write_frames(
         // the payload arrives in byte chunks.
         let whole = pending.len() / frame_bytes * frame_bytes;
         for payload in pending[..whole].chunks_exact(frame_bytes) {
+            while layer.is_plain(sent) {
+                if frames.send(render(&[], 0)?).is_err() {
+                    anyhow::bail!("the stealth writer stopped accepting frames");
+                }
+                sent += 1;
+            }
             let frame = render(payload, frame_bytes)?;
             if frames.send(frame).is_err() {
                 anyhow::bail!("the stealth writer stopped accepting frames");
@@ -1280,11 +1296,21 @@ fn write_frames(
     // clamped background, and rogue decoder output is caught by the strict
     // stream length plus Reed-Solomon parity.
     if !pending.is_empty() {
+        while layer.is_plain(sent) {
+            let _ = frames.send(render(&[], 0)?);
+            sent += 1;
+        }
         let used = pending.len();
         let frame = render(&pending, used)?;
         let _ = frames.send(frame);
         sent += 1;
         bytes += used as u64;
+        progress.update(sent, bytes)?;
+    }
+    if matches!(layer, Layer::Lattice(grid) if grid.gaps) {
+        // The encoder uses the last frame as a reference.
+        let _ = frames.send(render(&[], 0)?);
+        sent += 1;
         progress.update(sent, bytes)?;
     }
     Ok(())
@@ -1324,13 +1350,19 @@ pub(crate) enum AnyReader<R> {
 
 impl<R: Read> AnyReader<R> {
     pub(crate) fn open(mut pipe: R, width: usize, height: usize) -> Result<Self> {
+        // The lattice starts in the first frame, or in the second when it has
+        // gaps.
         let frame = frame_len((width, height));
-        let mut start = Vec::with_capacity(frame);
-        Read::by_ref(&mut pipe)
-            .take(frame as u64)
-            .read_to_end(&mut start)?;
-        if start.len() == frame {
-            match lattice::Reader::open(pipe, &start, width, height) {
+        let mut start = Vec::with_capacity(2 * frame);
+        for gaps in [false, true] {
+            let before = start.len();
+            Read::by_ref(&mut pipe)
+                .take(frame as u64)
+                .read_to_end(&mut start)?;
+            if start.len() < before + frame {
+                break;
+            }
+            match lattice::Reader::open(pipe, &start[before..], width, height, gaps) {
                 Ok(reader) => return Ok(Self::Lattice(Box::new(reader))),
                 Err(back) => pipe = back,
             }

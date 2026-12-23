@@ -102,6 +102,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--stealth-block <PIXELS>` | `4` | Stealth mode only: modulation block size (even, 2–16). Smaller blocks carry more data per frame and encode proportionally faster; the default 4 brings a stealth encode close to a normal encode's wall time. Use 6 for maximum robustness against aggressive re-encoding. Block 2 is fragile: the H.264 deblocking filter smooths its 2 px pattern, so it defaults to a lower CRF and does not survive re-encoding. See [Stealth mode](#stealth-mode). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). The modulation levels sit at ±this value around the pair's mean. Higher values make the layer a little more visible but survive aggressive re-encoding (YouTube, streaming platforms) much better. See [Stealth mode](#stealth-mode). |
 | `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2.5 times the size of the file instead of 5 to 20 times, and encodes much faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
+| `--stealth-gaps` | off | With `--stealth-dense`: leave every eighth frame without data. Usually smaller over a calm background, but the noise flickers. See [The dense layer](#the-dense-layer). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
 `--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
@@ -138,10 +139,11 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 | Layer | Video size | Encoding speed |
 | --- | --- | --- |
 | Dense layer | 2.0x the file | 4.5 MB/s |
+| Dense layer with `--stealth-gaps` | 1.5x the file | 5.9 MB/s |
 | The dense layer of earlier versions | 11x the file | 0.2 MB/s |
 
 - H.264 stores a picture as 8×8 blocks of 64 coefficients. This layer moves up to 28 of them per block to nearby values that spell the data, two coefficients per byte, so the encoder spends its bits on data instead of on a pattern it has to approximate.
-- Every frame carries data, so the noise is equally strong all the time and does not blink.
+- Every frame carries data, so the noise is equally strong all the time. With `--stealth-gaps` every eighth frame is the plain background and the others are predicted from those only, so the noise of one frame is never stored again in the next. That saves space over calm backgrounds and little or nothing over busy ones, but the noise visibly flickers. `decode` recognises both.
 - The quality is fixed (`--crf` sets the QP), so an error stays smaller than the distance between two values, and 16 parity symbols are enough by default.
 - A lower intensity uses smaller steps and fewer coefficients. That hides the layer better and makes the video larger; below 25 the size grows quickly.
 - A detailed or noisy background costs extra: a plain one gives about 1.5x the file, a very busy one 2.5x or more. The size does not depend on the kind of file.
@@ -296,6 +298,7 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `stealth_intensity` | 5–50 (25) | Stealth mode only: the data layer's outer luma level, see [Stealth mode](#stealth-mode). |
 | `stealth_block` | even 2–16 (4) | Stealth mode only: modulation block size in pixels. |
 | `stealth_dense` | `on`/`off` (off) | Stealth mode only: the [dense layer](#the-dense-layer). |
+| `stealth_gaps` | `on`/`off` (off) | With `stealth_dense`: leave every eighth frame without data, for a smaller video that flickers. |
 | `stealth_no_audio` | `on`/`off` (off) | Stealth mode only: leave the background's audio out of the output instead of muxing it as AAC. |
 
 Example:
@@ -311,6 +314,7 @@ pbkdf2_iterations = 600000
 # intra = off
 # stealth_intensity = 40
 # stealth_dense = on
+# stealth_gaps = off
 # stealth_no_audio = off
 ```
 

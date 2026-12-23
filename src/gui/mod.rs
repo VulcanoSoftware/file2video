@@ -417,6 +417,8 @@ struct Create {
     background: Option<PathBuf>,
     intensity: u8,
     robust: bool,
+    /// Leave some frames without data.
+    gaps: bool,
     sound: bool,
     goal: Goal,
     password: Zeroizing<String>,
@@ -465,6 +467,9 @@ impl Create {
                 arguments.extend(["--stealth-block".into(), "6".into()]);
             } else {
                 arguments.push("--stealth-dense".into());
+                if self.gaps {
+                    arguments.push("--stealth-gaps".into());
+                }
             }
             if !self.sound {
                 arguments.push("--stealth-no-audio".into());
@@ -520,6 +525,7 @@ impl App {
                 background: None,
                 intensity: 40,
                 robust: false,
+                gaps: false,
                 sound: true,
                 goal: Goal::Balanced,
                 password: Zeroizing::default(),
@@ -725,7 +731,7 @@ impl App {
                 Style::Stealth => {
                     hint(
                         ui,
-                        "Hides your file in a video you choose. The result is usually 1.5 to 2 times as large as your file.",
+                        "Hides your file in a video you choose. The result is usually 1.5 to 2.5 times as large as your file.",
                     );
                     if file_area(
                         ui,
@@ -745,6 +751,13 @@ impl App {
                         "A stronger pattern is easier to see, but usually gives a smaller video.",
                     );
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
+                    ui.add_enabled(
+                        !create.robust,
+                        egui::Checkbox::new(
+                            &mut create.gaps,
+                            "Smaller video, but the pattern flickers",
+                        ),
+                    );
                     ui.checkbox(
                         &mut create.robust,
                         "Extra robust, for sites that compress videos again (often over 10 times as large)",
@@ -1197,6 +1210,7 @@ mod tests {
                     app.create.style = style;
                     app.create.goal = goal;
                     app.create.robust = flag;
+                    app.create.gaps = !flag;
                     app.create.sound = flag;
                     app.create.password = Zeroizing::new(if flag { "secret" } else { "" }.into());
                     let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
