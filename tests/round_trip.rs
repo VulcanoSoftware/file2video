@@ -1134,10 +1134,7 @@ fn a_direct_video_is_small_and_survives_damage() {
         .unwrap();
     video[header] ^= 1;
     for at in (100_000..1_900_000).step_by(20_011) {
-        // Not the two bytes in front of every block, nor their neighbours.
-        if !video[at - 3..at + 4].contains(&0x0d) {
-            video[at] ^= 0x40;
-        }
+        video[at] ^= 0x40;
     }
     fs::write(dir.join("damaged.mp4"), &video).unwrap();
     success(cli(dir, &["decode", "damaged.mp4", "back.bin"]));
@@ -1152,6 +1149,53 @@ fn a_direct_video_is_small_and_survives_damage() {
             .success()
     );
     assert!(!dir.join("no.bin").exists());
+}
+
+// These kinds are made and read by file2video alone.
+#[test]
+fn some_videos_need_no_ffmpeg() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = b"many words that can become much smaller, ".repeat(9_000);
+    fs::write(dir.join("in.txt"), &data).unwrap();
+    let missing = ["--ffmpeg", "no-ffmpeg", "--ffprobe", "no-ffprobe"];
+    let run = |args: &[&str]| cli(dir, &[&missing[..], args].concat());
+    success(run(&["encode", "in.txt", "out.mp4", "--password", "x"]));
+    assert!(fs::metadata(dir.join("out.mp4")).unwrap().len() < data.len() as u64);
+    assert!(
+        !run(&["decode", "out.mp4", "no.txt", "--password", "y"])
+            .status
+            .success()
+    );
+    assert!(!dir.join("no.txt").exists());
+    success(run(&["decode", "out.mp4", "back.txt", "--password", "x"]));
+    assert!(fs::read(dir.join("back.txt")).unwrap() == data);
+
+    success(run(&[
+        "encode",
+        "in.txt",
+        "online.mp4",
+        "--no-password",
+        "--online",
+    ]));
+    success(cli(dir, &["decode", "online.mp4", "online.txt"]));
+    assert!(fs::read(dir.join("online.txt")).unwrap() == data);
+
+    // FFmpeg reads both without any complaint, and still finds the file after
+    // it wrote the video again.
+    for name in ["out", "online"] {
+        let output = Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-v", "warning", "-i", &format!("{name}.mp4")])
+            .args(["-c", "copy", &format!("{name}-copy.mkv")])
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        let (copy, back) = (format!("{name}-copy.mkv"), format!("{name}-copy.txt"));
+        success(cli(dir, &["decode", &copy, &back, "--password", "x"]));
+        assert!(fs::read(dir.join(&back)).unwrap() == data);
+    }
 }
 
 // What websites do: other codecs and containers, few bits, other sizes and

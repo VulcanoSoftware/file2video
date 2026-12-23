@@ -288,7 +288,7 @@
         return;
       }
       frames = layout.frames;
-      est = size * (stealth ? 38 : 18);
+      est = size * (stealth ? 25 : 4.2);
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
@@ -386,14 +386,14 @@
         }
       }
       if (online) {
-        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(frames / 55) + " on four CPU cores at 1080p");
+        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(frames / (stealth ? 150 : 2000)) + " on four CPU cores at 1080p");
       } else if (grid) {
         addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / ((grid.robust ? 1 : 5) * 1024 * 1024)) + " on four CPU cores");
       } else if (stealth) {
         const block = bNum("b-stealth-block") ?? 4;
         addRow("Encode wall-clock guess", "\u2248 " + fmtTime(frames / (275 * 16 / (block * block))) + " on an AMD 760M iGPU at 720p (\u2248275 fps measured at block 4; scale for your GPU)");
       } else if (direct) {
-        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / (150 * 1024 * 1024)) + ", mostly limited by the disk");
+        addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / (400 * 1024 * 1024)) + ", mostly limited by the disk");
       } else {
         addRow("Encode wall-clock guess", "\u2248 " + fmtTime(size / (11.8 * 1024 * 1024)) + " on the calibrated CPU; with a GPU encoder usually faster \u2014 run `file2video benchmark` for real numbers");
       }

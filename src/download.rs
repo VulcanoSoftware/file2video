@@ -71,9 +71,15 @@ pub fn has_hardware_encoders(path: &Path) -> bool {
 /// Whether this FFmpeg can do everything. Some distributions leave out
 /// libx264 or ship FFmpeg without ffprobe.
 pub fn is_complete(ffmpeg: &Path, needs_gpu: bool) -> bool {
+    let ffprobe = ffmpeg.with_file_name(executable("ffprobe"));
+    // Each of these takes a while to start, and all answers are remembered.
+    std::thread::scope(|scope| {
+        scope.spawn(|| query(ffmpeg, "-version"));
+        scope.spawn(|| query(&ffprobe, "-version"));
+        let _ = query(ffmpeg, "-encoders");
+    });
     let has_x264 = query(ffmpeg, "-encoders")
         .is_ok_and(|list| list.split_whitespace().any(|word| word == "libx264"));
-    let ffprobe = ffmpeg.with_file_name(executable("ffprobe"));
     has_x264 && ffmpeg_works(&ffprobe) && (!needs_gpu || knows_the_gpus(ffmpeg))
 }
 

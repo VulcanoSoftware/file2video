@@ -336,18 +336,46 @@ pub fn metadata(path: &Path, size: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// Called only on the first plaintext chunk; it holds the entire filename.
-pub fn parse_metadata(first: &[u8], size: u64) -> Result<(Option<&str>, usize)> {
+/// Says that the contents of the file are compressed with Zstandard.
+pub fn mark_compressed(metadata: &mut [u8]) {
+    metadata[8] = 2;
+}
+
+/// What is in front of the contents of a file.
+#[derive(Debug, PartialEq)]
+pub struct Metadata<'a> {
+    /// Absent in the oldest videos.
+    pub name: Option<&'a str>,
+    /// Where the contents start.
+    pub offset: usize,
+    pub compressed: bool,
+    /// The size of the file.
+    pub original: u64,
+}
+
+/// Reads the start of a payload of `size` bytes. Called only on the first
+/// plaintext chunk; it holds the entire filename.
+pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
     if first.len() < META_SIZE || &first[..8] != b"CFMETA01" {
-        return Ok((None, 0));
+        return Ok(Metadata {
+            name: None,
+            offset: 0,
+            compressed: false,
+            original: size,
+        });
     }
-    ensure!(first[8] == 1, "unsupported file metadata version");
+    ensure!(
+        matches!(first[8], 1 | 2),
+        "this video was made with a newer version of file2video"
+    );
+    let compressed = first[8] == 2;
     let n = usize::from(u16_at(first, 12));
     let offset = META_SIZE + n;
+    let original = u64_at(first, 14);
     ensure!(
         (1..=MAX_NAME).contains(&n)
             && offset <= first.len()
-            && size - offset as u64 == u64_at(first, 14),
+            && (compressed || size - offset as u64 == original),
         "invalid file metadata lengths"
     );
     let name = std::str::from_utf8(&first[META_SIZE..offset])?;
@@ -355,7 +383,12 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<(Option<&str>, usize)> 
         !name.contains(['/', '\\']),
         "invalid path in stored filename"
     );
-    Ok((Some(name), offset))
+    Ok(Metadata {
+        name: Some(name),
+        offset,
+        compressed,
+        original,
+    })
 }
 
 #[cfg(test)]

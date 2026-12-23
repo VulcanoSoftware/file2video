@@ -638,14 +638,25 @@ impl Tools {
     }
 
     pub fn decode(&self, input: &Path) -> Result<Process> {
-        self.decode_scaled(input, None, None)
+        self.decode_with(input, None, None)
     }
 
-    /// Decodes a video, or only its first `frames` frames, at another size.
+    /// Gives the brightness of a video, or only of its first `frames` frames,
+    /// at another size.
     pub fn decode_scaled(
         &self,
         input: &Path,
-        size: Option<(usize, usize)>,
+        (width, height): (usize, usize),
+        frames: Option<usize>,
+    ) -> Result<Process> {
+        let filter = format!("scale={width}:{height}:flags=bicubic,format=yuv420p,extractplanes=y");
+        self.decode_with(input, Some(&filter), frames)
+    }
+
+    fn decode_with(
+        &self,
+        input: &Path,
+        filter: Option<&str>,
         frames: Option<usize>,
     ) -> Result<Process> {
         let frame_sync = self.frame_sync_args()?;
@@ -675,12 +686,11 @@ impl Tools {
             "1",
             "-f",
             "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
         ]);
-        if let Some((width, height)) = size {
-            cmd.args(["-vf", &format!("scale={width}:{height}:flags=bicubic")]);
-        }
+        match filter {
+            Some(filter) => cmd.args(["-vf", filter]),
+            None => cmd.args(["-pix_fmt", "yuv420p"]),
+        };
         if let Some(frames) = frames {
             cmd.args(["-frames:v", &frames.to_string()]);
         }

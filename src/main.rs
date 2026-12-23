@@ -8,6 +8,7 @@ macro_rules! println {
 }
 
 mod ask;
+mod avc;
 mod calibrate;
 mod config;
 mod crypto;
@@ -24,7 +25,9 @@ mod ldpc;
 #[cfg(target_os = "linux")]
 mod linux;
 mod log;
+mod mp4;
 mod online;
+mod payload;
 mod stealth;
 mod video;
 mod worker;
@@ -36,6 +39,7 @@ use video::speed;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video_dimension};
+use payload::{Effort, Payload, Restorer, file_size};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
@@ -219,6 +223,18 @@ impl Password {
 
     // Borrows the stored password so a failed regular decode can retry the
     // same credentials in stealth mode.
+    /// The password for a new video, with the number of PBKDF2 iterations.
+    fn for_encoding(
+        &self,
+        without: bool,
+        iterations: u32,
+    ) -> Result<Option<(Zeroizing<Vec<u8>>, u32)>> {
+        if without {
+            return Ok(None);
+        }
+        Ok(Some((self.get(true)?, iterations)))
+    }
+
     fn get(&self, confirm: bool) -> Result<Zeroizing<Vec<u8>>> {
         let value = Zeroizing::new(if let Some(s) = &self.password {
             s.clone()
@@ -314,6 +330,15 @@ impl Encoding {
                 || self.intra.or(config.intra) == Some(true)
                 || !matches!(gpu, video::Gpu::Auto | video::Gpu::Off),
         )
+    }
+
+    /// Whether an online video over grey can be written directly. Choices for a
+    /// video encoder need that encoder.
+    fn online_without_encoder(&self, config: &Config, gpu: video::Gpu) -> bool {
+        self.crf.or(config.crf).is_none()
+            && self.preset.is_none()
+            && config.preset.is_none()
+            && forced_backend(gpu).is_none_or(|backend| backend == "cpu")
     }
 
     fn resolve(&self, config: &Config) -> Result<(video::Settings, usize, u32)> {
@@ -426,98 +451,38 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn regular_file_len(meta: fs::Metadata) -> Result<u64> {
-    ensure!(meta.is_file(), "input must be a regular file");
-    Ok(meta.len())
-}
-
-// Stages the plaintext (metadata + file content) into a scratch file: either
-// encrypted under the given password, or in the clear with a SHA-256
-// integrity hash when no password is used. Returns the 128-byte video header
-// plus the staged stream; the header bytes are what the video writers
-// prepend to the payload stream.
-fn stage_stream<R: Read>(
-    source: R,
-    plain_size: u64,
-    encrypt: Option<(&Zeroizing<Vec<u8>>, u32)>,
+/// Encrypts or scrambles the file into a temporary file. An encoder that fails
+/// can start again from there.
+fn stage(
+    payload: Payload,
+    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
     dir: &Path,
-) -> Result<(crypto::Header, File)> {
-    match encrypt {
-        Some((password, iterations)) => {
-            encrypt_stream(source, plain_size, password, iterations, dir)
-        }
-        None => stage_plain(source, plain_size, dir),
-    }
-}
-
-fn encrypt_stream<R: Read>(
-    mut source: R,
-    plain_size: u64,
-    password: &Zeroizing<Vec<u8>>,
-    iterations: u32,
-    dir: &Path,
-) -> Result<(crypto::Header, File)> {
-    let mut header = crypto::Header::new(iterations, plain_size)?;
-    let mut crypto = crypto::Stream::new(&header, password);
-    let mut staged = tempfile::tempfile_in(dir).with_context(|| {
-        format!(
-            "could not create ciphertext scratch file in {}",
-            dir.display()
-        )
-    })?;
-    let mut buffer = Zeroizing::new(vec![0; CHUNK]);
-    let mut left = plain_size;
-    while left != 0 {
-        worker::check()?;
-        let n = left.min(CHUNK as u64) as usize;
-        let chunk = &mut buffer[..n];
-        source
-            .read_exact(chunk)
-            .context("could not read input file (it may have shrunk)")?;
-        crypto.update(chunk, true)?;
-        staged
-            .write_all(chunk)
-            .context("could not stage ciphertext (check free disk space)")?;
-        left -= n as u64;
-    }
-    ensure!(
-        source.read(&mut [0])? == 0,
-        "input file grew while encoding"
-    );
-    (header.tag, header.hash) = crypto.finish()?;
-    Ok((header, staged))
-}
-
-fn stage_plain<R: Read>(
-    mut source: R,
-    plain_size: u64,
-    dir: &Path,
-) -> Result<(crypto::Header, File)> {
-    let mut header = crypto::Header::plain(plain_size)?;
-    let mut plain = crypto::Plain::new(&header);
+) -> Result<([u8; CRYPTO_SIZE], File)> {
     let mut staged = tempfile::tempfile_in(dir)
-        .with_context(|| format!("could not create scratch file in {}", dir.display()))?;
-    let mut buffer = Zeroizing::new(vec![0; CHUNK]);
-    let mut left = plain_size;
-    while left != 0 {
-        worker::check()?;
-        let n = left.min(CHUNK as u64) as usize;
-        let chunk = &mut buffer[..n];
-        source
-            .read_exact(chunk)
-            .context("could not read input file (it may have shrunk)")?;
-        plain.update(chunk, true)?;
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    let mut sealer = seal(payload, password)?;
+    sealer.read_exact(&mut [0; CRYPTO_SIZE])?;
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        let count = sealer.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
         staged
-            .write_all(chunk)
+            .write_all(&buffer[..count])
             .context("could not stage the file (check free disk space)")?;
-        left -= n as u64;
     }
-    ensure!(
-        source.read(&mut [0])? == 0,
-        "input file grew while encoding"
-    );
-    header.hash = plain.finish();
-    Ok((header, staged))
+    staged.rewind()?;
+    Ok((sealer.finish()?.bytes(), staged))
+}
+
+fn seal(
+    payload: Payload,
+    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
+) -> Result<crypto::Sealer<impl Read + Send>> {
+    let size = payload.size;
+    let password = password.map(|(password, iterations)| (password.as_slice(), *iterations));
+    crypto::Sealer::new(payload.into_reader(), size, password)
 }
 
 fn encode(
@@ -536,28 +501,21 @@ fn encode(
         parity = chosen.map_or(direct::PARITY, usize::from);
     }
     check_output(output)?;
-    regular_file_len(fs::metadata(input)?)?;
-    let file = File::open(input)?;
-    let size = regular_file_len(file.metadata()?)?;
-    let metadata = format::metadata(input, size)?;
-    let plain_size = size
-        .checked_add(metadata.len() as u64)
-        .context("input size overflow")?;
+    file_size(input)?;
+    let password = password.for_encoding(no_password, iterations)?;
+    let dir = parent(output);
+    let effort = if direct { Effort::Fast } else { Effort::None };
+    let payload = Payload::open(input, effort, dir)?;
+    let (size, plain_size) = (payload.original, payload.size);
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = if settings.compact {
         Layout::compact(encrypted_size, parity)?
     } else {
         Layout::new(encrypted_size, parity)?
     };
-    let password = if no_password {
-        None
-    } else {
-        Some(password.get(true)?)
-    };
-
     if direct {
-        let size = direct::dimensions(settings.grid.width, settings.grid.height);
-        let frames = direct::frames(layout.words, size.0, size.1);
+        let shape = direct::dimensions(settings.grid.width, settings.grid.height);
+        let frames = direct::frames(layout.words, shape.0, shape.1);
         if !ctx.quiet {
             let what = if no_password {
                 format!("Storing {plain_size} bytes without a password (integrity hash only)")
@@ -566,20 +524,10 @@ fn encode(
             };
             eprintln!("{what}; writing {frames} video frames (bytes as pixels).");
         }
-        let dir = parent(output);
-        let (header, mut staged) = stage_stream(
-            metadata.as_slice().chain(file),
-            plain_size,
-            password.as_ref().map(|password| (password, iterations)),
-            dir,
-        )?;
-        drop(password);
-        staged.rewind()?;
-        details::begin(Some(plain_size - metadata.len() as u64));
+        details::begin(Some(size));
         details::show("Encoder", "none needed, the bytes are the pixels");
-        let start = header.bytes();
-        let stream = start.as_slice().chain(&mut staged);
-        let written = direct::encode(tools, size, settings.fps, parity, layout, dir, stream)?;
+        let stream = seal(payload, password.as_ref())?;
+        let written = direct::encode(shape, settings.fps, parity, layout, dir, stream)?;
         publish(written, output)?;
         return Ok(frames);
     }
@@ -611,13 +559,7 @@ fn encode(
 
     // The format places the final GCM tag before the ciphertext. Stage only
     // the ciphertext (never the input file) so the original is read once.
-    let dir = parent(output);
-    let (header, mut staged) = stage_stream(
-        metadata.as_slice().chain(file),
-        plain_size,
-        password.as_ref().map(|password| (password, iterations)),
-        dir,
-    )?;
+    let (bytes, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let ecc_header = layout.ecc_header(parity);
     let mut attempt = settings;
@@ -632,7 +574,6 @@ fn encode(
     let written = loop {
         staged.rewind()?;
         details::begin(Some(size));
-        let bytes = header.bytes();
         let attempt_frames = layout.frames(attempt.grid, attempt.cell_bits, attempt.chroma);
         let mut stream = bytes.as_slice().chain(&mut staged);
         match write_video(
@@ -764,7 +705,7 @@ fn encode_online(
     // Faster presets need more bits for the same strength.
     let (preset, crf) = match options.optimise_target(config) {
         Target::Fastest => ("superfast", online::FAST_CRF),
-        _ => ("faster", online::CRF),
+        _ => ("medium", online::CRF),
     };
     let crf = options.crf.or(config.crf).unwrap_or(crf);
     let preset = options
@@ -777,13 +718,11 @@ fn encode_online(
         .or(config.pbkdf2_iterations)
         .unwrap_or(600_000);
     check_output(output)?;
-    regular_file_len(fs::metadata(input)?)?;
-    let file = File::open(input)?;
-    let size = regular_file_len(file.metadata()?)?;
-    let metadata = format::metadata(input, size)?;
-    let plain_size = size
-        .checked_add(metadata.len() as u64)
-        .context("input size overflow")?;
+    file_size(input)?;
+    let password = password.for_encoding(no_password, iterations)?;
+    let dir = parent(output);
+    let payload = Payload::open(input, Effort::Thorough, dir)?;
+    let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
     let header = online::Header {
         width,
@@ -795,18 +734,7 @@ fn encode_online(
         words: layout.words,
     };
     header.check()?;
-    let password = if no_password {
-        None
-    } else {
-        Some(password.get(true)?)
-    };
-    let dir = parent(output);
-    let (crypto_header, mut staged) = stage_stream(
-        metadata.as_slice().chain(file),
-        plain_size,
-        password.as_ref().map(|password| (password, iterations)),
-        dir,
-    )?;
+    let (start, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let frames = header.frames();
     if !ctx.quiet {
@@ -820,17 +748,23 @@ fn encode_online(
             video::human_duration(frames.div_ceil(u64::from(fps)))
         );
     }
+    details::begin(Some(size));
+    // Over grey no video encoder can do better than file2video itself.
+    if plain && options.online_without_encoder(config, tools.gpu) {
+        details::show("Encoder", "built in, made for this pattern");
+        let stream = start.as_slice().chain(&mut staged);
+        let (written, frames) = online::encode_waves(header, fps, layout, dir, stream)?;
+        publish(written, output)?;
+        return Ok(frames);
+    }
+    let keep_audio =
+        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
     // The pattern hardly changes, so a processor is fast enough, and x264
     // makes far smaller videos than a GPU at this quality.
     let gpu = match tools.gpu {
         video::Gpu::Auto if tools.has_encoder("libx264") => video::Gpu::Off,
         gpu => gpu,
     };
-    staged.rewind()?;
-    details::begin(Some(size));
-    let start = crypto_header.bytes();
-    let keep_audio =
-        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
     let written = online::encode(
         &video::Tools {
             gpu,
@@ -920,6 +854,16 @@ fn encode_stealth(
         .height
         .or(ctx.config.height)
         .unwrap_or_else(|| bg_height / block * block);
+    check_output(output)?;
+    file_size(input)?;
+    let iterations = options
+        .pbkdf2_iterations
+        .or(ctx.config.pbkdf2_iterations)
+        .unwrap_or(600_000);
+    let password = password.for_encoding(no_password, iterations)?;
+    let dir = parent(output);
+    let payload = Payload::open(input, Effort::Thorough, dir)?;
+    let size = payload.original;
     // These layers need x264. Whoever picks a block size, a GPU or (for the
     // dense layer) all-intra video gets block pairs instead.
     let grid = (chosen_block.is_none()
@@ -938,7 +882,7 @@ fn encode_stealth(
         grid.gaps = gaps && dense;
         grid
     })
-    .filter(|grid| fs::metadata(input).is_ok_and(|file| grid.suits(file.len())));
+    .filter(|grid| grid.suits(payload.size));
     if layer.gaps && !grid.is_some_and(|grid| grid.gaps) && !ctx.quiet {
         eprintln!(
             "Warning: --stealth-gaps has no effect here; it belongs to the dense layer of --stealth-dense."
@@ -984,32 +928,10 @@ fn encode_stealth(
         stealth::Layer::Lattice(_) => safe_crf,
         stealth::Layer::Pairs(_) => safe_crf.min(18),
     });
-    let iterations = options
-        .pbkdf2_iterations
-        .or(ctx.config.pbkdf2_iterations)
-        .unwrap_or(600_000);
-    check_output(output)?;
-    regular_file_len(fs::metadata(input)?)?;
-    let file = File::open(input)?;
-    let size = regular_file_len(file.metadata()?)?;
-    let metadata = format::metadata(input, size)?;
-    let plain_size = size
-        .checked_add(metadata.len() as u64)
-        .context("input size overflow")?;
+    let plain_size = payload.size;
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = Layout::compact(encrypted_size, parity)?;
-    let password = if no_password {
-        None
-    } else {
-        Some(password.get(true)?)
-    };
-    let dir = parent(output);
-    let (header, mut staged) = stage_stream(
-        metadata.as_slice().chain(file),
-        plain_size,
-        password.as_ref().map(|password| (password, iterations)),
-        dir,
-    )?;
+    let (crypto_header, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let configured = StealthEncoder {
         gpu: tools.gpu,
@@ -1073,7 +995,6 @@ fn encode_stealth(
             );
         }
     }
-    let crypto_header = header.bytes();
     let mut write = |encoder: &StealthEncoder| {
         staged.rewind()?;
         details::begin(Some(size));
@@ -1443,7 +1364,7 @@ fn quick_calibration(tools: &video::Tools, options: &Encoding, ctx: &Ctx) -> Res
         "Calibrating the encoders with {:.0} MiB of generated payload...",
         CALIBRATION_PAYLOAD_MIB
     );
-    let bytes = regular_file_len(fs::metadata(&payload)?)?;
+    let bytes = file_size(&payload)?;
     let rows = run_matrix(tools, &payload, bytes, options, true, ctx);
     worker::check()?;
     let calibration = calibration_from(diag::fingerprint(&tools.ffmpeg), &rows, ctx.calibration);
@@ -1579,42 +1500,56 @@ fn decode(
     password: &Password,
     options: DecodeOptions,
 ) -> Result<PathBuf> {
-    regular_file_len(fs::metadata(input)?)?;
+    file_size(input)?;
     let is_dir = output.is_dir();
     if !is_dir && !options.restore_name {
         check_output(output)?;
     }
     let dir = if is_dir { output } else { parent(output) };
+    details::begin(None);
+    if let Some(reader) = direct::Reader::open_file(input)? {
+        return restore_direct(reader, output, password, &options, dir, is_dir);
+    }
     let (width, height) = if let Some((width, height)) = options.width.zip(options.height) {
         format::validate_resolution(width, height)?;
         (width, height)
     } else {
-        tools.dimensions(input)?
+        let video = describe(tools, input)?;
+        (video.width, video.height)
     };
-    details::begin(None);
     if let Some(done) = decode_direct(
         tools, input, output, password, &options, width, height, dir, is_dir,
     )? {
         return Ok(done);
     }
-    match decode_regular(
+    // Another kind of video may show itself in the meantime.
+    let (regular, online) = std::thread::scope(|scope| {
+        let online = scope.spawn(|| online::detect(tools, input, width, height, true));
+        let regular = decode_regular(
+            tools, input, output, password, &options, width, height, dir, is_dir,
+        );
+        (regular, online.join())
+    });
+    match regular {
+        Err(error) if error.to_string().contains(NOT_A_FILE2VIDEO_VIDEO) => {}
+        result => return result,
+    }
+    if let Ok(Ok(Some(header))) = online {
+        return decode_online(
+            tools, input, output, password, &options, header, dir, is_dir,
+        );
+    }
+    eprintln!("Not a regular file2video video; trying the stealth decoder...");
+    match decode_stealth(
         tools, input, output, password, &options, width, height, dir, is_dir,
     ) {
-        Err(error) if error.to_string().contains(NOT_A_FILE2VIDEO_VIDEO) => {
-            eprintln!("Not a regular file2video video; trying the stealth decoder...");
-            match decode_stealth(
-                tools, input, output, password, &options, width, height, dir, is_dir,
-            ) {
-                Err(error) if error.to_string().contains(stealth::NOT_STEALTH) => {
-                    let Some(header) = online::detect(tools, input, width, height)? else {
-                        return Err(error);
-                    };
-                    decode_online(
-                        tools, input, output, password, &options, header, dir, is_dir,
-                    )
-                }
-                result => result,
-            }
+        Err(error) if error.to_string().contains(stealth::NOT_STEALTH) => {
+            let Some(header) = online::detect(tools, input, width, height, false)? else {
+                return Err(error);
+            };
+            decode_online(
+                tools, input, output, password, &options, header, dir, is_dir,
+            )
         }
         result => result,
     }
@@ -1639,9 +1574,21 @@ fn decode_direct(
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
-    let Some(mut reader) = direct::Reader::open(video::Prefetch::new(pipe), width, height)? else {
+    let pictures = direct::Pictures::Pipe(video::Prefetch::new(pipe));
+    let Some(reader) = direct::Reader::open(pictures, width, height)? else {
         return Ok(None);
     };
+    restore_direct(reader, output, password, options, dir, is_dir).map(Some)
+}
+
+fn restore_direct(
+    mut reader: direct::Reader,
+    output: &Path,
+    password: &Password,
+    options: &DecodeOptions,
+    dir: &Path,
+    is_dir: bool,
+) -> Result<PathBuf> {
     let (parity, words) = (reader.parity(), reader.words());
     let codec = ecc::Codec::new(parity);
     let mut stream = codec.reader(&mut reader, words * (255 - parity) as u64);
@@ -1650,11 +1597,9 @@ fn decode_direct(
     let protected = ECC_SIZE as u64 + words * 255;
     let layout = Layout::parse(&ecc_header, parity, protected, true)?;
     let (tmp, name) = decrypt_staged(stream, layout, password, dir)?;
-    drop(reader);
-    drop(process);
     let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
     publish(tmp, &destination)?;
-    Ok(Some(destination))
+    Ok(destination)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1762,7 +1707,7 @@ fn decode_online(
         "Found a video for websites, made at {}x{}.",
         header.width, header.height
     );
-    let size = Some((header.width, header.height));
+    let size = (header.width, header.height);
     let mut process = tools.decode_scaled(input, size, None)?;
     let pipe = process
         .child
@@ -1794,7 +1739,7 @@ fn decode_online(
     Ok(destination)
 }
 
-fn decrypt_staged<R: ecc::Reread>(
+fn decrypt_staged<R: ecc::Reread + Send>(
     mut reader: ecc::Reader<'_, R>,
     layout: Layout,
     password: &Password,
@@ -1804,60 +1749,22 @@ fn decrypt_staged<R: ecc::Reread>(
     reader.read_exact(&mut header)?;
     let header = crypto::Header::parse(&header, layout.encrypted - CRYPTO_SIZE as u64)?;
     // Ask for a password only when the video actually carries ciphertext.
-    let mut unseal = if header.sealed {
-        let asked = Instant::now();
-        let password = password.get(false)?;
-        details::pause(asked.elapsed());
-        Unseal::Sealed(Box::new(crypto::Stream::new(&header, &password)))
+    let asked = Instant::now();
+    let password = if header.sealed {
+        password.get(false)?
     } else {
-        Unseal::Plain(Box::new(crypto::Plain::new(&header)))
+        Zeroizing::default()
     };
-    let mut tmp = temporary(dir)?;
-    let mut buffer = Zeroizing::new(vec![0; CHUNK]);
-
-    let n = header.size.min(CHUNK as u64) as usize;
-    reader.read_exact(&mut buffer[..n])?;
-    unseal.update(&mut buffer[..n])?;
-    // Do not trust metadata until authentication has succeeded.
-    let metadata = format::parse_metadata(&buffer[..n], header.size)
-        .map(|(name, offset)| (name.map(str::to_owned), offset));
-    let offset = metadata.as_ref().map(|(_, offset)| *offset).unwrap_or(0);
-    details::set_bytes(header.size - offset as u64);
-    tmp.write_all(&buffer[offset..n])?;
-    let mut left = header.size - n as u64;
-    while left != 0 {
-        let n = left.min(CHUNK as u64) as usize;
-        let chunk = &mut buffer[..n];
-        reader.read_exact(chunk)?;
-        unseal.update(chunk)?;
-        tmp.write_all(chunk)?;
-        left -= n as u64;
-    }
-    unseal.verify(&header)?;
-    let (name, _) = metadata?;
-    drop(reader);
-    Ok((tmp, name))
-}
-
-enum Unseal {
-    Sealed(Box<crypto::Stream>),
-    Plain(Box<crypto::Plain>),
-}
-
-impl Unseal {
-    fn update(&mut self, data: &mut [u8]) -> Result<()> {
-        match self {
-            Unseal::Sealed(crypto) => crypto.update(data, false),
-            Unseal::Plain(plain) => plain.update(data, false),
-        }
-    }
-
-    fn verify(self, header: &crypto::Header) -> Result<()> {
-        match self {
-            Unseal::Sealed(crypto) => crypto.verify(header),
-            Unseal::Plain(plain) => plain.verify(header),
-        }
-    }
+    details::pause(asked.elapsed());
+    let tmp = temporary(dir)?;
+    let mut restorer = Restorer::new(tmp.as_file().try_clone()?, header.size);
+    crypto::unseal(
+        &header,
+        &password,
+        |out| reader.read_exact(out),
+        |data| restorer.write(data),
+    )?;
+    Ok((tmp, restorer.finish()?))
 }
 
 fn destination_for(
@@ -1912,7 +1819,7 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
         });
     }
     let (settings, parity, _) = options.resolve(ctx.config)?;
-    let size = regular_file_len(fs::metadata(input)?)?;
+    let size = file_size(input)?;
     let metadata = format::metadata(input, size)?.len() as u64;
     let encrypted = size
         .checked_add(metadata + CRYPTO_SIZE as u64)
@@ -1960,15 +1867,20 @@ fn estimate_direct(input: &Path, options: &Encoding, ctx: &Ctx) -> Result<()> {
     let (settings, _, _) = options.resolve(ctx.config)?;
     let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
     let parity = chosen.map_or(direct::PARITY, usize::from);
-    let size = regular_file_len(fs::metadata(input)?)?;
+    let size = file_size(input)?;
     let metadata = format::metadata(input, size)?.len() as u64;
-    let encrypted = size
+    let part = payload::estimate(&mut File::open(input)?, size)?.min(1.0);
+    let packed = (size as f64 * part).ceil() as u64;
+    let encrypted = packed
         .checked_add(metadata + CRYPTO_SIZE as u64)
         .context("input size overflow")?;
     let layout = Layout::compact(encrypted, parity)?;
     let (width, height) = direct::dimensions(settings.grid.width, settings.grid.height);
     let frames = direct::frames(layout.words, width, height);
     println!("Input:            {size} bytes");
+    if packed < size {
+        println!("Compressed:       about {packed} bytes");
+    }
     println!("Encrypted:        {} bytes", layout.encrypted);
     println!("Video:            {width}x{height} pixels, bytes as pixels");
     println!("Frames:           {frames}");
@@ -2259,7 +2171,7 @@ fn benchmark(
             path
         }
     };
-    let bytes = regular_file_len(fs::metadata(&payload)?)?;
+    let bytes = file_size(&payload)?;
     println!(
         "Payload: {:.1} MB | {} fps | {} parity symbols | CRF cap 8 (intra: 6)",
         bytes as f64 / (1024.0 * 1024.0),
@@ -2293,6 +2205,43 @@ fn benchmark(
 // The estimate command never touches FFmpeg; encode and decode do.
 fn uses_video(cli: &Cli) -> bool {
     !matches!(cli.command, Operation::Estimate { .. })
+}
+
+/// Whether file2video does this job itself, so that FFmpeg may be missing.
+fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
+    let gpu = cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto);
+    Ok(match &cli.command {
+        Operation::Encode {
+            stealth: None,
+            online,
+            settings,
+            ..
+        } => {
+            if *online || config.online == Some(true) {
+                settings.online_without_encoder(config, gpu)
+            } else {
+                !settings.cells(config, gpu)
+            }
+        }
+        Operation::Decode { input, .. } => direct::Reader::open_file(input)?.is_some(),
+        _ => false,
+    })
+}
+
+/// Describes a finished or given video, if possible without FFmpeg.
+fn describe(tools: &video::Tools, path: &Path) -> Result<video::Stream> {
+    let index = File::open(path)
+        .ok()
+        .and_then(|file| mp4::Index::read(&file));
+    match index {
+        Some(index) => Ok(video::Stream {
+            codec: "h264".to_owned(),
+            width: index.width,
+            height: index.height,
+            fps: index.fps,
+        }),
+        None => tools.probe(path),
+    }
 }
 
 fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
@@ -2355,18 +2304,23 @@ fn run() -> Result<()> {
         calibration: &calibration,
         quiet: false,
     };
-    let with_video = uses_video(&cli);
-    let tools = video::Tools {
-        ffmpeg: pick_ffmpeg(&cli, cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto))?,
-        ffprobe: cli.ffprobe,
-        threads,
-        gpu: cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto),
-    };
+    // Before anything uses the threads.
     if threads != 0 {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global()?;
     }
+    let alone = needs_no_ffmpeg(&cli, &config)?;
+    let with_video = uses_video(&cli) && !alone;
+    let tools = video::Tools {
+        ffmpeg: match &cli.ffmpeg {
+            None if alone => PathBuf::from(video::default_ffmpeg()),
+            _ => pick_ffmpeg(&cli, cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto))?,
+        },
+        ffprobe: cli.ffprobe,
+        threads,
+        gpu: cli.gpu.or(config.gpu).unwrap_or(video::Gpu::Auto),
+    };
     if with_video {
         diag::print(&tools.ffmpeg);
     }
@@ -2376,6 +2330,7 @@ fn run() -> Result<()> {
     }
     // Check before the work starts, so that this video already benefits.
     if matches!(cli.command, Operation::Encode { .. })
+        && !alone
         && tools.gpu != video::Gpu::Off
         && !cli.no_download
     {
@@ -2438,7 +2393,7 @@ fn run() -> Result<()> {
                     &ctx,
                 )?,
             };
-            let video = tools.probe(&output).ok();
+            let video = describe(&tools, &output).ok();
             details::finish(video.as_ref().map_or(0.0, |video| video.fps));
             let video_size = fs::metadata(&output)?.len();
             let file_size = fs::metadata(&input)?.len();
@@ -2464,15 +2419,15 @@ fn run() -> Result<()> {
             height,
             block_size,
         } => {
-            regular_file_len(fs::metadata(&input)?)?;
-            let video = match tools.probe(&input) {
+            file_size(&input)?;
+            let video = match describe(&tools, &input) {
                 // Somebody who names the size does not need ffprobe.
                 Err(_) if width.is_some() && height.is_some() => None,
                 video => Some(video?),
             };
             details::runs_on_cpu();
             if let Some(video) = &video {
-                details::source(video, fs::metadata(&input)?.len());
+                details::source(video, fs::metadata(&input)?.len(), alone);
             }
             let done = decode(
                 &tools,

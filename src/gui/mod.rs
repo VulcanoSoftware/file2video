@@ -802,17 +802,17 @@ impl App {
                     ui,
                     match create.style {
                         Style::Compact => {
-                            "For small files: every MB takes about half a minute of video and 18 MB."
+                            "For small files: every MB takes about half a minute of video and 4 MB."
                         }
                         Style::Stealth => {
-                            "For small files: every MB takes about 50 seconds of 1080p video and 40 MB. The background moves about 4 times per second."
+                            "For small files: every MB takes about 50 seconds of 1080p video and 25 MB. The background moves about 4 times per second."
                         }
                     },
                 );
             }
         });
         // A compact video is always both the smallest and the fastest.
-        if create.style == Style::Stealth || create.online {
+        if create.style == Style::Stealth {
             card(ui, "Optimise for", |ui| {
                 choices(
                     ui,
@@ -826,7 +826,7 @@ impl App {
                 hint(
                     ui,
                     if create.online {
-                        "Fastest takes about half the time and gives a larger video."
+                        "Fastest saves some time and gives a larger video."
                     } else {
                         "file2video measures what works best on this computer and remembers the result."
                     },

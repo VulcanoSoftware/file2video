@@ -159,8 +159,12 @@ pub fn video(video: &Stream, frames: u64, bytes: u64) {
 }
 
 /// Describes the video that is being restored.
-pub fn source(video: &Stream, bytes: u64) {
-    show("Decoder", &format!("FFmpeg, {} in software", video.codec));
+pub fn source(video: &Stream, bytes: u64, alone: bool) {
+    if alone {
+        show("Decoder", "none needed, the pixels are the bytes");
+    } else {
+        show("Decoder", &format!("FFmpeg, {} in software", video.codec));
+    }
     show(
         "Video",
         &format!(

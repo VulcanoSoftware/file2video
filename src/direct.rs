@@ -4,28 +4,29 @@
 //! (I_PCM). A video made of only those needs no video encoder. It is less than
 //! one percent larger than the pixels, every pixel comes back exactly as it was
 //! written, and there is nothing to calculate for the reader either. This
-//! module writes that video stream itself; FFmpeg only puts it in an MP4 file.
+//! module writes and reads that video itself, without FFmpeg.
 //!
 //! Every frame starts with a small header, so one damaged header or repeated
 //! frame does no harm. Everything after it is scrambled, because long runs of
 //! zeros would need escape bytes in the video stream.
 
-use crate::ecc;
-use crate::format::{ECC_SIZE, Layout, validate_resolution};
+use crate::avc::{Bits, Headers, Kind, SIDE, escape, unescape};
+use crate::crypto::Sealer;
+use crate::format::{CRYPTO_SIZE, ECC_SIZE, Layout, validate_resolution};
 use crate::online::checksum;
-use crate::video::{Prefetch, Progress, Tools, local_path};
+use crate::video::{Prefetch, Progress};
+use crate::{ecc, mp4};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read};
+use std::ops::Range;
 use std::path::Path;
-use std::process::Stdio;
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 6] = b"F2VRAW";
 const HEADER: usize = 24;
-/// Luma pixels along the side of a macroblock.
-const SIDE: usize = 16;
 /// Bytes that are scrambled at once.
 const PART: usize = 1 << 16;
 /// Reed-Solomon parity symbols. Nothing is lost in a healthy video, so these
@@ -109,155 +110,14 @@ fn scramble(data: &mut [u8], frame: u32, part: u32) {
     }
 }
 
-/// Writes numbers of a few bits, as H.264 headers have them.
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    used: usize,
-}
-
-impl Bits {
-    fn put(mut self, value: u32, count: u32) -> Self {
-        for shift in (0..count).rev() {
-            if self.used.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            *self.bytes.last_mut().expect("just added") |=
-                ((value >> shift & 1) as u8) << (7 - self.used % 8);
-            self.used += 1;
-        }
-        self
-    }
-
-    /// An Exp-Golomb code: small numbers take few bits.
-    fn golomb(self, value: u32) -> Self {
-        let length = (value + 1).ilog2();
-        self.put(0, length).put(value + 1, length + 1)
-    }
-
-    /// The end of a header.
-    fn finish(self) -> Vec<u8> {
-        self.put(1, 1).bytes
-    }
-}
-
-const START: [u8; 4] = [0, 0, 0, 1];
 /// "The pixels follow", up to the next whole byte.
 const RAW_BLOCK: [u8; 2] = [0x0d, 0x00];
+/// The bytes of a macroblock.
+const BLOCK: usize = SIDE * SIDE * 3 / 2;
 
-/// The lowest H.264 level that allows this video, times ten.
-fn level(width: usize, height: usize, fps: u8) -> u32 {
-    /// Level, macroblocks per second, macroblocks per frame, kbit/s.
-    const LEVELS: [(u32, usize, usize, usize); 14] = [
-        (21, 19_800, 792, 4_000),
-        (22, 20_250, 1_620, 4_000),
-        (30, 40_500, 1_620, 10_000),
-        (31, 108_000, 3_600, 14_000),
-        (32, 216_000, 5_120, 20_000),
-        (40, 245_760, 8_192, 20_000),
-        (41, 245_760, 8_192, 50_000),
-        (42, 522_240, 8_704, 50_000),
-        (50, 589_824, 22_080, 135_000),
-        (51, 983_040, 36_864, 240_000),
-        (52, 2_073_600, 36_864, 240_000),
-        (60, 4_177_920, 139_264, 240_000),
-        (61, 8_355_840, 139_264, 480_000),
-        (62, 16_711_680, 139_264, 800_000),
-    ];
-    let blocks = width * height / (SIDE * SIDE);
-    let rate = blocks * usize::from(fps);
-    let kilobits = rate * 386 * 8 / 1000;
-    LEVELS
-        .into_iter()
-        .find(|level| rate <= level.1 && blocks <= level.2 && kilobits <= level.3)
-        .map_or(62, |level| level.0)
-}
-
-/// What a player must know before the first frame.
-fn parameters(width: usize, height: usize, fps: u8) -> Vec<u8> {
-    let sequence = Bits::default()
-        // Constrained Baseline, which every player has.
-        .put(66, 8)
-        .put(0xc0, 8)
-        .put(level(width, height, fps), 8)
-        .golomb(0)
-        .golomb(0) // frame numbers have 4 bits
-        .golomb(2) // frames are shown in the order of the file
-        .golomb(1)
-        .put(0, 1)
-        .golomb((width / SIDE - 1) as u32)
-        .golomb((height / SIDE - 1) as u32)
-        .put(0b110, 3)
-        // The frame rate, which is counted in half frames.
-        .put(0b10_0001, 6)
-        .put(1, 32)
-        .put(2 * u32::from(fps), 32)
-        .put(0b1000, 4)
-        // Frames can be shown as soon as they are read.
-        .put(0b11, 2)
-        .golomb(0)
-        .golomb(0)
-        .golomb(0)
-        .golomb(0)
-        .golomb(0)
-        .golomb(1)
-        .finish();
-    let picture = Bits::default()
-        .golomb(0)
-        .golomb(0)
-        .put(0, 2)
-        .golomb(0)
-        .golomb(0)
-        .golomb(0)
-        .put(0, 3)
-        .golomb(0)
-        .golomb(0)
-        .golomb(0)
-        .put(0b100, 3) // frames say whether to smooth the edges of blocks
-        .finish();
-    let mut out = Vec::new();
-    for (kind, unit) in [(0x67, sequence), (0x68, picture)] {
-        out.extend_from_slice(&START);
-        out.push(kind);
-        escape(&unit, &mut 0, &mut out);
-    }
-    out
-}
-
-/// Copies `data`, and breaks up what looks like the start of a new unit.
-/// `zeros` counts the zeros at the end of what was written before.
-fn escape(data: &[u8], zeros: &mut usize, out: &mut Vec<u8>) {
-    let mut from = 0;
-    let mut at = 0;
-    while at < data.len() {
-        if *zeros == 0 {
-            // Zeros are rare, so look for the next one first.
-            match data[at..].iter().position(|&byte| byte == 0) {
-                Some(next) => at += next + 1,
-                None => break,
-            }
-            *zeros = 1;
-            continue;
-        }
-        if *zeros >= 2 && data[at] <= 3 {
-            out.extend_from_slice(&data[from..at]);
-            out.push(3);
-            from = at;
-            *zeros = 0;
-        }
-        *zeros = if data[at] == 0 { *zeros + 1 } else { 0 };
-        at += 1;
-    }
-    out.extend_from_slice(&data[from..]);
-}
-
-/// Turns the pixels of a frame into H.264.
-fn compose(image: &[u8], width: usize, height: usize, frame: u32, out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(image.len() + image.len() / 128 + 64);
-    out.extend_from_slice(&START);
-    out.push(0x65);
-    let start = Bits::default()
+/// The start of a frame, including the `RAW_BLOCK` of its first macroblock.
+fn opening(frame: u32) -> Vec<u8> {
+    Bits::default()
         .golomb(0)
         .golomb(7) // only blocks that stand on their own
         .golomb(0)
@@ -268,64 +128,109 @@ fn compose(image: &[u8], width: usize, height: usize, frame: u32, out: &mut Vec<
         .golomb(1) // no smoothing
         // This is `RAW_BLOCK` again, but not at the start of a byte.
         .golomb(25)
-        .bytes;
-    let (luma, chroma) = image.split_at(width * height);
-    let (blue, red) = chroma.split_at(chroma.len() / 2);
-    let mut zeros = 0;
-    escape(&start, &mut zeros, out);
-    let mut block = [0; SIDE * SIDE * 3 / 2];
+        .bytes
+}
+
+/// Calls `copy` for every line of every macroblock, with its place in the
+/// macroblocks behind each other and its place in the picture.
+fn each_line(width: usize, height: usize, mut copy: impl FnMut(Range<usize>, Range<usize>)) {
+    let luma = width * height;
     for row in 0..height / SIDE {
         for column in 0..width / SIDE {
-            if (row, column) != (0, 0) {
-                escape(&RAW_BLOCK, &mut zeros, out);
-            }
-            let (large, small) = block.split_at_mut(SIDE * SIDE);
-            for (y, line) in large.as_chunks_mut::<SIDE>().0.iter_mut().enumerate() {
+            let block = (row * (width / SIDE) + column) * (BLOCK + RAW_BLOCK.len());
+            for y in 0..SIDE {
                 let at = (row * SIDE + y) * width + column * SIDE;
-                line.copy_from_slice(&luma[at..at + SIDE]);
+                let from = block + y * SIDE;
+                copy(from..from + SIDE, at..at + SIDE);
             }
-            let (first, second) = small.split_at_mut(SIDE * SIDE / 4);
-            for (plane, block) in [(blue, first), (red, second)] {
-                for (y, line) in block
-                    .as_chunks_mut::<{ SIDE / 2 }>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let at = (row * SIDE / 2 + y) * width / 2 + column * SIDE / 2;
-                    line.copy_from_slice(&plane[at..at + SIDE / 2]);
-                }
+            let half = SIDE / 2;
+            for y in 0..2 * half {
+                // Blue, and then red.
+                let plane = luma + y / half * (luma / 4);
+                let at = plane + (row * half + y % half) * (width / 2) + column * half;
+                let from = block + SIDE * SIDE + y * half;
+                copy(from..from + half, at..at + half);
             }
-            escape(&block, &mut zeros, out);
         }
     }
-    out.push(0x80);
+}
+
+/// Turns the pixels of a frame into a frame of an MP4 file.
+fn compose(image: &[u8], width: usize, height: usize, frame: u32, out: &mut Vec<u8>) {
+    let opening = opening(frame);
+    let blocks = image.len() / BLOCK;
+    let mut plain =
+        vec![0; opening.len() + blocks * (BLOCK + RAW_BLOCK.len()) - RAW_BLOCK.len() + 1];
+    let (start, rest) = plain.split_at_mut(opening.len());
+    start.copy_from_slice(&opening);
+    each_line(width, height, |from, at| {
+        rest[from].copy_from_slice(&image[at])
+    });
+    for block in 1..blocks {
+        let at = block * (BLOCK + RAW_BLOCK.len());
+        rest[at - RAW_BLOCK.len()..at].copy_from_slice(&RAW_BLOCK);
+    }
+    plain[opening.len() + rest_length(blocks)] = 0x80;
+    out.clear();
+    out.reserve(plain.len() + plain.len() / 128 + 64);
+    out.extend_from_slice(&[0, 0, 0, 0, 0x65]);
+    escape(&plain, &mut 0, out);
+    let length = out.len() as u32 - 4;
+    out[..4].copy_from_slice(&length.to_be_bytes());
+}
+
+/// Undoes `compose`. Damage only changes the pixels where it is.
+fn take_apart(coded: &[u8], width: usize, height: usize, frame: u32, image: &mut [u8]) {
+    let mut plain = Vec::with_capacity(coded.len());
+    unescape(coded, &mut plain);
+    let start = opening(frame).len();
+    // Missing bytes become zeros.
+    plain.resize(start + rest_length(image.len() / BLOCK), 0);
+    let rest = &plain[start..];
+    each_line(width, height, |from, at| {
+        image[at].copy_from_slice(&rest[from])
+    });
+}
+
+/// The length of the macroblocks behind each other.
+fn rest_length(blocks: usize) -> usize {
+    blocks * (BLOCK + RAW_BLOCK.len()) - RAW_BLOCK.len()
+}
+
+/// A source of bytes that starts with a header, which is only known when all
+/// bytes were read. Until then it gives zeros.
+pub trait LateHeader: Read + Send {
+    fn finish(self) -> Result<[u8; CRYPTO_SIZE]>;
+}
+
+impl<R: Read + Send> LateHeader for Sealer<R> {
+    fn finish(self) -> Result<[u8; CRYPTO_SIZE]> {
+        Ok(Sealer::finish(self)?.bytes())
+    }
 }
 
 /// Writes the Reed-Solomon stream as a video.
-pub fn encode<R: Read + Send>(
-    tools: &Tools,
+pub fn encode(
     (width, height): (usize, usize),
     fps: u8,
     parity: usize,
     layout: Layout,
     dir: &Path,
-    stream: R,
+    mut stream: impl LateHeader,
 ) -> Result<NamedTempFile> {
     let tmp = tempfile::Builder::new()
         .prefix(".file2video-")
         .tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
-    let mut cmd = tools.command();
-    cmd.args(["-y", "-f", "h264", "-framerate", &fps.to_string()])
-        .args(["-i", "pipe:0", "-c", "copy", "-f", "mp4"])
-        .arg(local_path(tmp.path()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null());
-    let mut process = tools.spawn(cmd)?;
-    let mut pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
-    let started = pipe.write_all(&parameters(width, height, fps));
+    let file = tmp.as_file();
+    let video = mp4::Video { width, height, fps };
+    mp4::check(&video)?;
+    let kilobits = width * height / (SIDE * SIDE) * usize::from(fps) * 386 * 8 / 1000;
+    let headers = Headers::new(Kind::Raw, width, height, fps, kilobits);
     let total = frames(layout.words, width, height);
+    let mut end = mp4::first_offset(&video, &headers, usize::try_from(total)?, 0);
+    let mut samples = Vec::with_capacity(usize::try_from(total)?);
+
     let mut progress = Progress::new("Encode", total);
     let capacity = capacity(width, height);
     // As many frames at once as fit in the processor's caches.
@@ -333,73 +238,200 @@ pub fn encode<R: Read + Send>(
     let mut images = vec![vec![0; HEADER + capacity]; batch];
     let mut composed = vec![Vec::new(); batch];
     let (mut frame, mut filled, mut done) = (0u32, 0, 0);
+    let prepare = |image: &mut [u8], frame: u32, out: &mut Vec<u8>| {
+        let header = Header {
+            parity: parity as u8,
+            words: layout.words,
+            frame,
+        };
+        header.write(&mut image[..HEADER]);
+        for (data, part) in image[HEADER..].chunks_mut(PART).zip(0..) {
+            scramble(data, frame, part);
+        }
+        compose(image, width, height, frame, out);
+    };
+    // The first frame contains the header, so it is made again at the end.
+    let mut first = Vec::new();
     let mut write = |images: &mut [Vec<u8>]| -> Result<()> {
+        if frame == 0 {
+            first.clone_from(&images[0]);
+        }
         images
             .par_iter_mut()
             .zip(&mut composed)
             .enumerate()
-            .for_each(|(index, (image, out))| {
-                let frame = frame + index as u32;
-                let header = Header {
-                    parity: parity as u8,
-                    words: layout.words,
-                    frame,
-                };
-                header.write(&mut image[..HEADER]);
-                for (data, part) in image[HEADER..].chunks_mut(PART).zip(0..) {
-                    scramble(data, frame, part);
-                }
-                compose(image, width, height, frame, out);
-            });
-        for out in &composed[..images.len()] {
-            pipe.write_all(out)
-                .context("could not send a frame to FFmpeg")?;
-            done += capacity as u64;
-        }
+            .for_each(|(index, (image, out))| prepare(image, frame + index as u32, out));
+        let composed = &composed[..images.len()];
+        let places: Vec<u64> = composed
+            .iter()
+            .map(|out| {
+                let offset = end;
+                let size = out.len() as u32;
+                samples.push(mp4::Sample { offset, size });
+                end += u64::from(size);
+                offset
+            })
+            .collect();
+        composed
+            .par_iter()
+            .zip(places)
+            .try_for_each(|(out, offset)| mp4::write_at(file, out, offset))
+            .context("could not write the video (check free disk space)")?;
+        done += (capacity * images.len()) as u64;
         frame += images.len() as u32;
         progress.update(u64::from(frame), done)?;
         Ok(())
     };
-    let outcome = (|| -> Result<()> {
-        started.context("could not send the video header to FFmpeg")?;
-        let codec = ecc::Codec::new(parity);
-        let start = layout.ecc_header(parity);
-        let length = ECC_SIZE as u64 + layout.encrypted;
-        codec.encode(start.as_slice().chain(stream), length, |mut data| {
-            while !data.is_empty() {
-                let at = filled % capacity;
-                let count = data.len().min(capacity - at);
-                let image = &mut images[filled / capacity];
-                image[HEADER + at..][..count].copy_from_slice(&data[..count]);
-                data = &data[count..];
-                filled += count;
-                if filled == batch * capacity {
-                    write(&mut images)?;
-                    filled = 0;
-                }
+    let codec = ecc::Codec::new(parity);
+    let start = layout.ecc_header(parity);
+    let length = ECC_SIZE as u64 + layout.encrypted;
+    codec.encode(start.as_slice().chain(&mut stream), length, |mut data| {
+        while !data.is_empty() {
+            let at = filled % capacity;
+            let count = data.len().min(capacity - at);
+            let image = &mut images[filled / capacity];
+            image[HEADER + at..][..count].copy_from_slice(&data[..count]);
+            data = &data[count..];
+            filled += count;
+            if filled == batch * capacity {
+                write(&mut images)?;
+                filled = 0;
             }
-            Ok(())
-        })?;
-        if filled > 0 {
-            let used = filled.div_ceil(capacity);
-            if filled % capacity > 0 {
-                images[used - 1][HEADER + filled % capacity..].fill(0);
-            }
-            write(&mut images[..used])?;
         }
         Ok(())
-    })();
-    drop(pipe);
-    if let Err(error) = outcome {
-        return Err(process.explain(error));
+    })?;
+    if filled > 0 {
+        let used = filled.div_ceil(capacity);
+        if filled % capacity > 0 {
+            images[used - 1][HEADER + filled % capacity..].fill(0);
+        }
+        write(&mut images[..used])?;
     }
-    process.finish()?;
+
+    let header = stream.finish()?;
+    let mut rest = &header[..];
+    let mut skip = ECC_SIZE;
+    for word in first[HEADER..].as_chunks_mut::<{ ecc::WORD }>().0 {
+        let count = rest.len().min(ecc::WORD - parity - skip);
+        word[skip..][..count].copy_from_slice(&rest[..count]);
+        codec.protect(word);
+        rest = &rest[count..];
+        skip = 0;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    prepare(&mut first, 0, &mut out);
+    let sample = &mut samples[0];
+    if out.len() > sample.size as usize {
+        // It has more escape bytes now, so it goes to the end of the file.
+        sample.offset = end;
+        end += out.len() as u64;
+    }
+    sample.size = out.len() as u32;
+    mp4::write_at(file, &out, sample.offset)
+        .context("could not write the video (check free disk space)")?;
+    mp4::finish(file, &video, &headers, &samples, &[], end)?;
     Ok(tmp)
+}
+
+/// Where the pictures of a video come from.
+pub enum Pictures {
+    /// FFmpeg, which reads every kind of video.
+    Pipe(Prefetch),
+    /// The MP4 file itself.
+    File(Frames),
+}
+
+/// Reads the pictures from an MP4 file that `encode` or FFmpeg wrote.
+pub struct Frames {
+    file: File,
+    index: mp4::Index,
+    /// The number of the frame that must be read next.
+    at: usize,
+    ready: VecDeque<Vec<u8>>,
+    spare: Vec<Vec<u8>>,
+}
+
+impl Frames {
+    /// `None` for files that need FFmpeg.
+    pub fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let index = mp4::Index::read(&file)?;
+        let (width, height) = (index.width, index.height);
+        let possible = validate_resolution(width, height).is_ok()
+            && dimensions(width, height) == (width, height)
+            // Pixels that were stored as they are take a lot of space.
+            && index.samples.iter().take(3).all(|sample| {
+                (width * height * 3 / 2..width * height * 2).contains(&(sample.size as usize))
+            });
+        possible.then_some(Self {
+            file,
+            index,
+            at: 0,
+            ready: VecDeque::new(),
+            spare: Vec::new(),
+        })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.index.width, self.index.height)
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        let (width, height) = self.size();
+        let length = width * height * 3 / 2;
+        let count = ((16 << 20) / length).clamp(1, 64);
+        let samples = &self.index.samples[self.at..];
+        let samples = &samples[..samples.len().min(count)];
+        if samples.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.spare.resize_with(samples.len(), Vec::new);
+        self.spare
+            .par_iter_mut()
+            .zip(samples)
+            .enumerate()
+            .try_for_each(|(index, (image, sample))| -> io::Result<()> {
+                // Frames are a little larger than their pixels; anything else
+                // is damage.
+                let size = (sample.size as usize).min(2 * length);
+                let mut coded = vec![0; size];
+                mp4::read_at(&self.file, &mut coded, sample.offset)?;
+                image.resize(length, 0);
+                // Damage to the length or the type leaves the usual place.
+                let part = mp4::picture(&coded, 5).unwrap_or(4..size);
+                let data = coded.get(part.start + 1..part.end).unwrap_or_default();
+                take_apart(data, width, height, (self.at + index) as u32, image);
+                Ok(())
+            })?;
+        self.at += samples.len();
+        self.ready.extend(self.spare.drain(..));
+        Ok(())
+    }
+}
+
+impl Pictures {
+    fn read(&mut self, image: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => pipe.read_exact(image),
+            Self::File(frames) => {
+                if frames.ready.is_empty() {
+                    frames.fill()?;
+                }
+                if let Some(next) = frames.ready.pop_front() {
+                    frames.spare.push(std::mem::replace(image, next));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Gives the bytes of the Reed-Solomon stream back.
 pub struct Reader {
-    pipe: Prefetch,
+    pipe: Pictures,
     header: Header,
     image: Vec<u8>,
     pos: usize,
@@ -412,8 +444,17 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Reads the video without FFmpeg; `None` when that is not possible.
+    pub fn open_file(path: &Path) -> Result<Option<Self>> {
+        let Some(frames) = Frames::open(path) else {
+            return Ok(None);
+        };
+        let (width, height) = frames.size();
+        Self::open(Pictures::File(frames), width, height)
+    }
+
     /// `None` when the video has another format.
-    pub fn open(mut pipe: Prefetch, width: usize, height: usize) -> Result<Option<Self>> {
+    pub fn open(mut pipe: Pictures, width: usize, height: usize) -> Result<Option<Self>> {
         if validate_resolution(width, height).is_err()
             || dimensions(width, height) != (width, height)
         {
@@ -423,7 +464,7 @@ impl Reader {
         // The header of a few frames may be damaged.
         while waiting.len() < 3 {
             let mut image = vec![0; width * height * 3 / 2];
-            if pipe.read_exact(&mut image).is_err() {
+            if pipe.read(&mut image).is_err() {
                 break;
             }
             let header = Header::parse(&image);
@@ -456,7 +497,7 @@ impl Reader {
         loop {
             match self.waiting.pop_front() {
                 Some(image) => self.image = image,
-                None => self.pipe.read_exact(&mut self.image)?,
+                None => self.pipe.read(&mut self.image)?,
             }
             // A frame with a damaged header is probably the next one.
             let number = Header::parse(&self.image)
@@ -503,31 +544,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escaping_can_be_undone() {
-        let mut random = crate::ldpc::Random::new(3);
-        for length in 0..400 {
-            // Mostly small numbers, so that every rare case occurs.
-            let data: Vec<u8> = (0..length).map(|_| random.below(5) as u8).collect();
-            let (mut zeros, mut out) = (0, Vec::new());
-            for part in data.chunks(7) {
-                escape(part, &mut zeros, &mut out);
-            }
-            let mut plain = Vec::new();
-            let mut zeros = 0;
-            for &byte in &out {
-                if zeros == 2 && byte == 3 {
-                    zeros = 0;
-                    continue;
-                }
-                assert!(zeros < 2 || byte > 3);
-                zeros = if byte == 0 { zeros + 1 } else { 0 };
-                plain.push(byte);
-            }
-            assert_eq!(plain, data);
-        }
-    }
-
-    #[test]
     fn scrambling_is_undone_by_doing_it_again() {
         for length in [0, 1, 7, 8, 9, 1000] {
             let mut data = vec![7; length];
@@ -556,9 +572,23 @@ mod tests {
     }
 
     #[test]
-    fn levels_grow_with_the_video() {
-        assert_eq!(level(256, 256, 30), 41);
-        assert_eq!(level(256, 256, 5), 21);
-        assert_eq!(level(1920, 1088, 30), 62);
+    fn frames_are_taken_apart_again() {
+        let (width, height) = (64, 48);
+        let mut random = crate::ldpc::Random::new(9);
+        for limit in [2, 256] {
+            let image: Vec<u8> = (0..width * height * 3 / 2)
+                .map(|_| random.below(limit) as u8)
+                .collect();
+            for frame in 0..2 {
+                let mut out = Vec::new();
+                compose(&image, width, height, frame, &mut out);
+                let mut again = vec![1; image.len()];
+                take_apart(&out[5..], width, height, frame, &mut again);
+                assert!(again == image);
+                // The end of a frame that was cut off is black.
+                take_apart(&out[5..out.len() / 2], width, height, frame, &mut again);
+                assert!(again != image && again[..16] == image[..16]);
+            }
+        }
     }
 }

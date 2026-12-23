@@ -1,11 +1,13 @@
-//! Streaming AES-256-GCM adapter (one message per file, no AAD).
-//! Crypto primitives are RustCrypto. Only the final update may be unaligned.
+//! AES-256-GCM for a whole file at once (one message, no AAD), without having
+//! the file in memory. Crypto primitives are RustCrypto.
 use aes::Aes256;
 use aes::cipher::{BlockEncrypt, InnerIvInit, KeyInit, StreamCipher};
 use anyhow::{Result, bail, ensure};
 use ghash::GHash;
 use ghash::universal_hash::UniversalHash;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::io::{self, Read};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -128,140 +130,322 @@ pub fn password_bytes(password: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-pub struct Stream {
-    ctr: ctr::Ctr32BE<Aes256>,
+/// The public key that scrambles `--no-password` payloads. It hides nothing:
+/// video encoders damage flat areas between noise beyond repair, so runs of
+/// equal bytes (programs, disk images) must look like noise as well.
+const SCRAMBLE_KEY: &[u8; 32] = b"file2video: public scramble key.";
+/// Bytes that one thread encrypts at once.
+const PART: usize = 128 * 1024;
+/// Bytes that are processed at once. A multiple of the cipher's blocks.
+pub const CHUNK: usize = 4 << 20;
+
+/// AES in counter mode, which can start anywhere in the file.
+struct Cipher {
+    aes: Aes256,
+    start: [u8; BLOCK],
+}
+
+impl Cipher {
+    /// Encrypts or decrypts `data`, which starts at byte `offset`.
+    fn apply(&self, offset: u64, data: &mut [u8]) {
+        let first = u32::from_be_bytes(self.start[12..].try_into().expect("four bytes"));
+        data.par_chunks_mut(PART)
+            .enumerate()
+            .for_each(|(index, data)| {
+                let block = (offset + (index * PART) as u64) / BLOCK as u64;
+                let mut counter = self.start;
+                counter[12..].copy_from_slice(&first.wrapping_add(block as u32).to_be_bytes());
+                let core = ctr::CtrCore::inner_iv_init(self.aes.clone(), (&counter).into());
+                ctr::Ctr32BE::from_core(core).apply_keystream(data);
+            });
+    }
+}
+
+/// Calculates the GCM tag from the ciphertext.
+struct Tag {
     ghash: GHash,
     mask: [u8; BLOCK],
-    digest: Sha256,
-    left: u64,
     size: u64,
 }
 
-impl Stream {
-    pub fn new(header: &Header, password: &[u8]) -> Self {
-        let mut key = Zeroizing::new([0u8; 32]);
-        pbkdf2::pbkdf2_hmac::<Sha256>(password, &header.salt, header.iterations, &mut *key);
-        Self::with_key(header.nonce, header.size, &key)
-    }
-
-    fn with_key(nonce: [u8; 12], size: u64, key: &[u8; 32]) -> Self {
-        let aes = Aes256::new(key.into());
-        let mut h = [0u8; BLOCK];
-        aes.encrypt_block((&mut h).into());
-        let mut counter = [0u8; BLOCK];
-        counter[..12].copy_from_slice(&nonce);
-        counter[15] = 1; // J0 for the 96-bit nonce.
-        let mut mask = counter;
-        aes.encrypt_block((&mut mask).into());
-        counter[15] = 2; // First message block uses inc32(J0).
-        Self {
-            ctr: ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&counter).into())),
-            ghash: GHash::new((&h).into()),
-            mask,
-            digest: Sha256::new(),
-            left: size,
-            size,
-        }
-    }
-
-    pub fn update(&mut self, data: &mut [u8], encrypt: bool) -> Result<()> {
-        let n = data.len() as u64;
-        ensure!(
-            n <= self.left && (n == self.left || data.len().is_multiple_of(BLOCK)),
-            "internal crypto streaming length error"
-        );
-        if encrypt {
-            self.digest.update(&*data);
-            self.ctr.apply_keystream(data);
-            self.ghash.update_padded(data);
-        } else {
-            self.ghash.update_padded(data);
-            self.ctr.apply_keystream(data);
-            self.digest.update(&*data);
-        }
-        self.left -= n;
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> Result<([u8; BLOCK], [u8; 32])> {
-        ensure!(self.left == 0, "truncated ciphertext");
+impl Tag {
+    fn finish(mut self) -> [u8; BLOCK] {
         let mut lengths = [0u8; BLOCK];
         lengths[8..].copy_from_slice(&(self.size * 8).to_be_bytes());
         self.ghash.update_padded(&lengths);
         for (mask, g) in self.mask.iter_mut().zip(self.ghash.finalize()) {
             *mask ^= g;
         }
-        Ok((self.mask, self.digest.finalize().into()))
+        self.mask
+    }
+}
+
+/// Everything that happens to the bytes of a file, in parts that can work at
+/// the same time.
+struct Work {
+    /// Absent for the oldest videos without a password, which are stored as is.
+    cipher: Option<Cipher>,
+    /// Only with a password.
+    tag: Option<Tag>,
+    /// Of the original bytes.
+    digest: Sha256,
+}
+
+impl Work {
+    /// `password` is only used when the header says that there is one.
+    fn new(header: &Header, password: &[u8]) -> Self {
+        if header.sealed {
+            let mut key = Zeroizing::new([0u8; 32]);
+            pbkdf2::pbkdf2_hmac::<Sha256>(password, &header.salt, header.iterations, &mut *key);
+            return Self::with_key(header.nonce, header.size, &key);
+        }
+        Self {
+            cipher: header.scrambled.then(|| Cipher {
+                aes: Aes256::new(SCRAMBLE_KEY.into()),
+                start: [0; BLOCK],
+            }),
+            tag: None,
+            digest: Sha256::new(),
+        }
     }
 
-    pub fn verify(self, header: &Header) -> Result<()> {
-        let (tag, hash) = self.finish()?;
+    fn with_key(nonce: [u8; 12], size: u64, key: &[u8; 32]) -> Self {
+        let aes = Aes256::new(key.into());
+        let mut h = [0u8; BLOCK];
+        aes.encrypt_block((&mut h).into());
+        let mut start = [0u8; BLOCK];
+        start[..12].copy_from_slice(&nonce);
+        start[15] = 1; // J0 for the 96-bit nonce.
+        let mut mask = start;
+        aes.encrypt_block((&mut mask).into());
+        start[15] = 2; // First message block uses inc32(J0).
+        Self {
+            cipher: Some(Cipher { aes, start }),
+            tag: Some(Tag {
+                ghash: GHash::new((&h).into()),
+                mask,
+                size,
+            }),
+            digest: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> ([u8; BLOCK], [u8; 32]) {
+        (
+            self.tag.map_or([0; BLOCK], Tag::finish),
+            self.digest.finalize().into(),
+        )
+    }
+}
+
+/// Runs three things at the same time.
+fn together<A: Send, B: Send, C: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+    c: impl FnOnce() -> C + Send,
+) -> (A, B, C) {
+    let (a, (b, c)) = rayon::join(a, || rayon::join(b, c));
+    (a, b, c)
+}
+
+/// Reads a file as what is stored in the video: room for the header, and then
+/// the encrypted or scrambled bytes. The header is only known at the end.
+pub struct Sealer<R> {
+    source: R,
+    header: Header,
+    work: Work,
+    /// Bytes that must still be read.
+    left: u64,
+    /// The place in the file of `current`.
+    offset: u64,
+    next: Zeroizing<Vec<u8>>,
+    current: Zeroizing<Vec<u8>>,
+    sealed: Vec<u8>,
+    /// Sealed bytes that the tag does not contain yet.
+    previous: Vec<u8>,
+    pos: usize,
+    /// Bytes of the header that were given.
+    head: usize,
+}
+
+impl<R: Read + Send> Sealer<R> {
+    /// `password` comes with the number of PBKDF2 iterations.
+    pub fn new(source: R, size: u64, password: Option<(&[u8], u32)>) -> Result<Self> {
+        let (header, password) = match password {
+            Some((password, iterations)) => (Header::new(iterations, size)?, password),
+            None => (Header::plain(size)?, &[][..]),
+        };
+        let work = Work::new(&header, password);
+        let mut sealer = Self {
+            source,
+            header,
+            work,
+            left: size,
+            offset: 0,
+            next: Zeroizing::default(),
+            current: Zeroizing::default(),
+            sealed: Vec::new(),
+            previous: Vec::new(),
+            pos: 0,
+            head: 0,
+        };
+        fill(&mut sealer.source, &mut sealer.left, &mut sealer.next)?;
+        Ok(sealer)
+    }
+
+    fn advance(&mut self) -> io::Result<()> {
+        crate::worker::check()?;
+        self.offset += self.current.len() as u64;
+        std::mem::swap(&mut self.current, &mut self.next);
+        std::mem::swap(&mut self.sealed, &mut self.previous);
+        self.pos = 0;
+        let Self {
+            source,
+            left,
+            next,
+            current,
+            sealed,
+            previous,
+            work:
+                Work {
+                    cipher,
+                    tag,
+                    digest,
+                },
+            offset,
+            ..
+        } = self;
+        let (read, (), ()) = together(
+            || fill(source, left, next),
+            || {
+                rayon::join(
+                    || digest.update(current.as_slice()),
+                    || {
+                        sealed.clear();
+                        sealed.extend_from_slice(current);
+                        if let Some(cipher) = cipher {
+                            cipher.apply(*offset, sealed);
+                        }
+                    },
+                );
+            },
+            || {
+                if let Some(tag) = tag {
+                    tag.ghash.update_padded(previous);
+                }
+            },
+        );
+        read
+    }
+
+    /// The header, after everything was read.
+    pub fn finish(mut self) -> Result<Header> {
         ensure!(
-            bool::from(tag.ct_eq(&header.tag) & hash.ct_eq(&header.hash)),
+            self.left == 0 && self.next.is_empty() && self.pos == self.sealed.len(),
+            "internal error: the file was not read completely"
+        );
+        ensure!(
+            self.source.read(&mut [0])? == 0,
+            "input file grew while encoding"
+        );
+        if let Some(tag) = &mut self.work.tag {
+            tag.ghash.update_padded(&self.sealed);
+        }
+        (self.header.tag, self.header.hash) = self.work.finish();
+        Ok(self.header)
+    }
+}
+
+/// Reads the next chunk, which is empty at the end.
+fn fill(source: &mut impl Read, left: &mut u64, chunk: &mut Vec<u8>) -> io::Result<()> {
+    let count = (*left).min(CHUNK as u64);
+    chunk.resize(count as usize, 0);
+    source.read_exact(chunk).map_err(|error| {
+        let text = format!("could not read input file (it may have shrunk): {error}");
+        io::Error::new(error.kind(), text)
+    })?;
+    *left -= count;
+    Ok(())
+}
+
+impl<R: Read + Send> Read for Sealer<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.head < CRYPTO_SIZE {
+            let count = out.len().min(CRYPTO_SIZE - self.head);
+            out[..count].fill(0);
+            self.head += count;
+            return Ok(count);
+        }
+        if self.pos == self.sealed.len() {
+            if self.next.is_empty() || out.is_empty() {
+                return Ok(0);
+            }
+            self.advance()?;
+        }
+        let count = out.len().min(self.sealed.len() - self.pos);
+        out[..count].copy_from_slice(&self.sealed[self.pos..][..count]);
+        self.pos += count;
+        Ok(count)
+    }
+}
+
+/// Gives the original bytes of a video to `write` and checks them. Only when
+/// this succeeds, the bytes can be trusted.
+pub fn unseal(
+    header: &Header,
+    password: &[u8],
+    mut read: impl FnMut(&mut [u8]) -> Result<()> + Send,
+    mut write: impl FnMut(&[u8]) -> Result<()> + Send,
+) -> Result<()> {
+    let mut work = Work::new(header, password);
+    let mut left = header.size;
+    let mut offset = 0;
+    let mut chunks: [Zeroizing<Vec<u8>>; 3] = Default::default();
+    // The three newest chunks are read, decrypted and written together.
+    let mut busy = true;
+    while busy {
+        crate::worker::check()?;
+        let [next, current, last] = &mut chunks;
+        let Work {
+            cipher,
+            tag,
+            digest,
+        } = &mut work;
+        let count = left.min(CHUNK as u64) as usize;
+        let (got, (), (wrote, ())) = together(
+            || {
+                next.resize(count, 0);
+                read(next)
+            },
+            || {
+                if let Some(tag) = tag {
+                    tag.ghash.update_padded(current);
+                }
+                if let Some(cipher) = cipher {
+                    cipher.apply(offset, current);
+                }
+            },
+            || rayon::join(|| write(last), || digest.update(last.as_slice())),
+        );
+        got?;
+        wrote?;
+        left -= count as u64;
+        offset += chunks[1].len() as u64;
+        chunks.rotate_right(1);
+        busy = left > 0 || !chunks[1].is_empty() || !chunks[2].is_empty();
+    }
+    let (tag, hash) = work.finish();
+    let genuine = bool::from(tag.ct_eq(&header.tag) & hash.ct_eq(&header.hash));
+    if header.sealed {
+        ensure!(
+            genuine,
             "authentication failed: wrong password or damaged video"
         );
-        Ok(())
+    } else {
+        ensure!(header.tag == [0; 16], "invalid unencrypted header");
+        ensure!(genuine, "integrity check failed: damaged video");
     }
-}
-
-/// The public key that scrambles `--no-password` payloads. It hides nothing:
-/// video encoders damage flat areas between noise beyond repair, so runs of
-/// equal bytes (programs, disk images) must look like noise as well.
-const SCRAMBLE_KEY: &[u8; 32] = b"file2video: public scramble key.";
-
-fn scrambler() -> ctr::Ctr32BE<Aes256> {
-    let aes = Aes256::new(SCRAMBLE_KEY.into());
-    ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&[0u8; BLOCK]).into()))
-}
-
-/// Integrity-verification companion to [`Stream`] for `--no-password`
-/// videos: scrambles the plaintext and computes the same SHA-256 digest the
-/// encrypted stream keeps.
-pub struct Plain {
-    /// Absent for older videos, whose payload is stored as is.
-    scrambler: Option<ctr::Ctr32BE<Aes256>>,
-    digest: Sha256,
-    left: u64,
-}
-
-impl Plain {
-    pub fn new(header: &Header) -> Self {
-        Self {
-            scrambler: header.scrambled.then(scrambler),
-            digest: Sha256::new(),
-            left: header.size,
-        }
-    }
-
-    pub fn update(&mut self, data: &mut [u8], scramble: bool) -> Result<()> {
-        let n = data.len() as u64;
-        ensure!(n <= self.left, "internal plaintext streaming length error");
-        if scramble {
-            self.digest.update(&*data);
-        }
-        if let Some(scrambler) = &mut self.scrambler {
-            scrambler.apply_keystream(data);
-        }
-        if !scramble {
-            self.digest.update(&*data);
-        }
-        self.left -= n;
-        Ok(())
-    }
-
-    pub fn finish(self) -> [u8; 32] {
-        self.digest.finalize().into()
-    }
-
-    pub fn verify(self, header: &Header) -> Result<()> {
-        ensure!(header.tag[..] == [0u8; 16], "invalid unencrypted header");
-        ensure!(self.left == 0, "truncated plaintext");
-        ensure!(
-            self.digest.finalize()[..] == header.hash,
-            "integrity check failed: damaged video"
-        );
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,65 +478,89 @@ mod tests {
         Ok(())
     }
 
+    /// Seals and unseals, and gives the header with the stored bytes.
+    fn round_trip(plain: &[u8], password: Option<(&[u8], u32)>) -> Result<(Header, Vec<u8>)> {
+        let mut sealer = Sealer::new(plain, plain.len() as u64, password)?;
+        let mut stored = Vec::new();
+        sealer.read_to_end(&mut stored)?;
+        let header = sealer.finish()?;
+        let stored = stored.split_off(CRYPTO_SIZE);
+        let restored = restore(
+            &header,
+            &stored,
+            password.map_or(&[], |password| password.0),
+        )?;
+        assert!(restored == plain);
+        Ok((header, stored))
+    }
+
+    fn restore(header: &Header, mut stored: &[u8], password: &[u8]) -> Result<Vec<u8>> {
+        let mut restored = Vec::new();
+        let read = |out: &mut [u8]| Ok(stored.read_exact(out)?);
+        unseal(header, password, read, |data| {
+            restored.extend_from_slice(data);
+            Ok(())
+        })?;
+        Ok(restored)
+    }
+
     #[test]
-    fn plain_streams_restore_the_plaintext_with_and_without_scrambling() -> Result<()> {
-        for scrambled in [true, false] {
-            let original = vec![0u8; 640_000];
-            let mut header = Header::plain(original.len() as u64)?;
-            header.scrambled = scrambled;
-            let mut stored = original.clone();
-            let mut plain = Plain::new(&header);
-            for chunk in stored.chunks_mut(63) {
-                plain.update(chunk, true)?;
-            }
-            header.hash = plain.finish();
-            // Zeros must become noise: about 1 in 256 bytes stays zero.
-            let zeros = stored.iter().filter(|&&byte| byte == 0).count();
-            assert_eq!(zeros < 4000, scrambled);
-            let mut restored = stored.clone();
-            let mut verify = Plain::new(&header);
-            for chunk in restored.chunks_mut(97) {
-                verify.update(chunk, false)?;
-            }
-            verify.verify(&header)?;
-            assert!(restored == original);
-            // One flipped byte must fail the integrity check.
-            stored[123] ^= 1;
-            let mut verify = Plain::new(&header);
-            for chunk in stored.chunks_mut(97) {
-                verify.update(chunk, false)?;
-            }
-            assert!(verify.verify(&header).is_err());
+    fn files_without_a_password_are_scrambled_and_checked() -> Result<()> {
+        let (mut header, mut stored) = round_trip(&vec![0; 640_000], None)?;
+        // Zeros must become noise: about 1 in 256 bytes stays zero.
+        assert!(stored.iter().filter(|&&byte| byte == 0).count() < 4000);
+        // The same noise as one thread makes, which older videos contain.
+        let mut expected = vec![0; 640_000];
+        let aes = Aes256::new(SCRAMBLE_KEY.into());
+        ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&[0; BLOCK]).into()))
+            .apply_keystream(&mut expected);
+        assert!(stored == expected);
+        // One flipped byte must fail the integrity check.
+        stored[123] ^= 1;
+        assert!(restore(&header, &stored, b"").is_err());
+        // The oldest videos contain the bytes as they are.
+        header.scrambled = false;
+        assert!(restore(&header, &vec![0; 640_000], b"")? == vec![0; 640_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn matches_reference_for_every_kind_of_size() -> Result<()> {
+        let whole = CHUNK as i32;
+        for n in [
+            0,
+            1,
+            15,
+            16,
+            17,
+            1025,
+            65537,
+            whole - 1,
+            whole,
+            2 * whole + 7,
+        ] {
+            let plain: Vec<u8> = (0..n).map(|i| (i * 113) as u8).collect();
+            let (header, stored) = round_trip(&plain, Some((b"secret", 2)))?;
+            let mut key = [0; 32];
+            pbkdf2::pbkdf2_hmac::<Sha256>(b"secret", &header.salt, 2, &mut key);
+            let mut expected = plain.clone();
+            let tag = Aes256Gcm::new((&key).into())
+                .encrypt_in_place_detached((&header.nonce).into(), b"", &mut expected)
+                .unwrap();
+            assert!(stored == expected);
+            assert_eq!(header.tag.as_slice(), tag.as_slice());
+            assert_eq!(header.hash.as_slice(), Sha256::digest(&plain).as_slice());
+            assert!(restore(&header, &stored, b"Secret").is_err());
         }
         Ok(())
     }
 
     #[test]
-    fn matches_reference_across_chunk_boundaries() -> Result<()> {
-        let key = [0x27; 32];
-        let nonce = [0x13; 12];
-        let cipher = Aes256Gcm::new((&key).into());
-        for n in [0, 1, 15, 16, 17, 31, 64, 1023, 1024, 1025, 65537] {
-            let plain: Vec<u8> = (0..n).map(|i| (i * 113) as u8).collect();
-            let mut data = plain.clone();
-            let mut expected = plain.clone();
-            let expected_tag = cipher
-                .encrypt_in_place_detached((&nonce).into(), b"", &mut expected)
-                .unwrap();
-            let mut enc = Stream::with_key(nonce, n, &key);
-            for chunk in data.chunks_mut(64) {
-                enc.update(chunk, true)?;
-            }
-            let (tag, hash) = enc.finish()?;
-            assert_eq!(data, expected);
-            assert_eq!(tag.as_slice(), expected_tag.as_slice());
-            let mut dec = Stream::with_key(nonce, n, &key);
-            for chunk in data.chunks_mut(32) {
-                dec.update(chunk, false)?;
-            }
-            assert_eq!(data, plain);
-            assert_eq!(dec.finish()?, (tag, hash));
-        }
+    fn a_file_that_changes_while_it_is_read_is_noticed() -> Result<()> {
+        assert!(Sealer::new(&[0; 9][..], 10, None).is_err());
+        let mut sealer = Sealer::new(&[0; 11][..], 10, None)?;
+        sealer.read_to_end(&mut Vec::new())?;
+        assert!(sealer.finish().is_err());
         Ok(())
     }
 }

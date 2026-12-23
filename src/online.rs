@@ -17,17 +17,19 @@
 //! per second: a picture that stands still costs a website almost no bits, and
 //! that is what lets the pattern survive. Sites also make smaller versions; the reader scales those back.
 
+use crate::avc::{self, Headers, Kind, Repeater};
 use crate::format::{Layout, filler, validate_resolution};
 use crate::lattice::{BLOCK, Waves, measure_block, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Random};
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
-use crate::{ecc, format};
+use crate::{ecc, format, mp4};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use tempfile::NamedTempFile;
 
 /// Pictures that share their code blocks.
@@ -49,13 +51,16 @@ const STEP: f32 = 7.5;
 /// Reed-Solomon parity symbols, for the rare block that stays broken.
 pub const PARITY: u8 = 16;
 /// The quality of the video before the website compresses it.
-pub const CRF: u8 = 35;
-pub const FAST_CRF: u8 = 30;
+pub const CRF: u8 = 32;
+pub const FAST_CRF: u8 = 28;
+/// The H.264 quantiser for the usual intensity over grey.
+const QUALITY: f32 = 46.0;
 /// The heights (or widths, for upright video) that websites use. A video of
 /// another size would come back in one of these.
 pub const SIDES: [usize; 6] = [360, 480, 720, 1080, 1440, 2160];
 /// Frames that are searched for the start of the data.
 const SEARCH: usize = 48;
+const FIRST: usize = 4;
 
 /// What every picture says about the video.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,7 +442,7 @@ fn find(frames: &[u8], width: usize, height: usize) -> Option<Header> {
     let mut values = Vec::new();
     // The waves at the places of the header, frame by frame.
     let chips: Vec<Vec<f32>> = frames
-        .chunks_exact(width * height * 3 / 2)
+        .chunks_exact(width * height)
         .map(|frame| {
             measure(frame, width, height, HEADER_WAVES, &mut values);
             let at = |&(block, wave, _): &(u32, u8, bool)| {
@@ -476,10 +481,22 @@ fn find(frames: &[u8], width: usize, height: usize) -> Option<Header> {
 }
 
 /// Finds out whether a video of `width` x `height` has this layer, also when
-/// a website made it smaller or larger.
-pub fn detect(tools: &Tools, input: &Path, width: usize, height: usize) -> Result<Option<Header>> {
+/// a website made it smaller or larger. A `quick` look only finds it when the
+/// size is still the same and the first frames are clear.
+pub fn detect(
+    tools: &Tools,
+    input: &Path,
+    width: usize,
+    height: usize,
+    quick: bool,
+) -> Result<Option<Header>> {
     let mut sizes = vec![(width, height)];
-    for side in SIDES {
+    let (others, count) = if quick {
+        (&[][..], FIRST)
+    } else {
+        (&SIDES[..], SEARCH)
+    };
+    for &side in others {
         let size = scaled(width, height, side);
         if !sizes.contains(&size) {
             sizes.push(size);
@@ -487,88 +504,85 @@ pub fn detect(tools: &Tools, input: &Path, width: usize, height: usize) -> Resul
     }
     for (width, height) in sizes {
         crate::worker::check()?;
-        let mut process = tools.decode_scaled(input, Some((width, height)), Some(SEARCH))?;
+        let mut process = tools.decode_scaled(input, (width, height), Some(count))?;
         let mut pipe = process
             .child
             .stdout
             .take()
             .context("missing FFmpeg stdout")?;
         let mut frames = Vec::new();
-        pipe.read_to_end(&mut frames)?;
-        if let Some(header) = find(&frames, width, height) {
-            return Ok(Some(header));
+        // The first frames are nearly always enough.
+        for count in [FIRST, count - FIRST] {
+            let length = (count * width * height) as u64;
+            pipe.by_ref().take(length).read_to_end(&mut frames)?;
+            if let Some(header) = find(&frames, width, height) {
+                return Ok(Some(header));
+            }
         }
     }
     Ok(None)
 }
 
-pub struct Reader {
-    pipe: Prefetch,
-    header: Header,
-    map: Map,
-    code: Code,
-    image: Vec<u8>,
-    previous: Vec<u8>,
-    /// The certainties of the pictures of the current group, added up.
-    group: Vec<Vec<f32>>,
-    /// The weighted certainties of the last frame, the picture that it shows,
-    /// and whether that belongs to the next group.
-    values: Vec<f32>,
-    picture: u32,
-    ahead: bool,
-    first: u32,
-    buffer: Vec<u8>,
-    pos: usize,
-    frames: u64,
-    bytes: u64,
-    ended: bool,
-    /// Code blocks that could not be repaired.
-    broken: u64,
-    progress: Progress,
+/// What a frame shows.
+enum Frame {
+    /// The number of the picture, if there is one, and the weighted
+    /// certainties of its waves.
+    New(Option<u32>, Vec<f32>),
+    /// Exactly the same as the previous frame.
+    Same,
 }
 
-impl Reader {
-    pub fn new(pipe: Prefetch, header: Header) -> Self {
-        let places = header.blocks() * header.waves();
-        Self {
-            pipe,
-            map: Map::new(&header),
-            code: Code::new(),
-            image: vec![0; header.width * header.height * 3 / 2],
-            previous: vec![0; header.width * header.height * 3 / 2],
-            group: vec![vec![0.0; places]; GROUP],
-            values: Vec::new(),
-            picture: 0,
-            ahead: false,
-            first: 0,
-            buffer: Vec::new(),
-            pos: 0,
-            frames: 0,
-            bytes: 0,
-            ended: false,
-            broken: 0,
-            progress: Progress::new("Decode", header.frames()),
-            header,
-        }
-    }
+/// Measures frames while the reader is busy with the previous ones.
+struct Measurer {
+    header: Header,
+    /// The places of the header bits.
+    places: Vec<(u32, u8, bool)>,
+    /// The last picture that was found.
+    picture: u32,
+}
 
-    pub fn broken(&self) -> u64 {
-        self.broken
-    }
-
-    /// Reads one frame; false at the end of the video.
-    fn read_frame(&mut self) -> io::Result<bool> {
-        match self.pipe.read_exact(&mut self.image) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(error) => Err(error),
+impl Measurer {
+    fn run(
+        mut self,
+        mut pipe: Prefetch,
+        frames: &SyncSender<io::Result<Frame>>,
+        spare: &Receiver<Vec<f32>>,
+    ) -> io::Result<()> {
+        let Header { width, height, .. } = self.header;
+        let waves = self.header.waves();
+        let mut image = vec![0; width * height];
+        let mut previous = Vec::new();
+        loop {
+            match pipe.read_exact(&mut image) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            // In a video that was not compressed again, most frames are
+            // exact copies of the previous one.
+            let frame = if image == previous {
+                Frame::Same
+            } else {
+                let mut values = spare.try_recv().unwrap_or_default();
+                measure(&image, width, height, waves, &mut values);
+                let (step, plain) = (self.header.step(), self.header.plain);
+                weigh(&mut values, waves, step, plain);
+                let picture = self.identify(&values);
+                self.picture = picture.unwrap_or(self.picture);
+                previous.resize(image.len(), 0);
+                std::mem::swap(&mut image, &mut previous);
+                Frame::New(picture, values)
+            };
+            if frames.send(Ok(frame)).is_err() {
+                return Ok(());
+            }
         }
     }
 
     /// Finds out which picture a frame shows.
     fn identify(&self, values: &[f32]) -> Option<u32> {
         let waves = self.header.waves();
-        let bits = header_bits(self.map.header.iter().map(|&(block, wave, flip)| {
+        let bits = header_bits(self.places.iter().map(|&(block, wave, flip)| {
             let value = values[block as usize * waves + usize::from(wave)];
             if flip { -value } else { value }
         }));
@@ -594,6 +608,72 @@ impl Reader {
             .filter(|(score, _)| *score > 6.0)
             .map(|(_, picture)| picture)
     }
+}
+
+pub struct Reader {
+    incoming: Receiver<io::Result<Frame>>,
+    spare: Sender<Vec<f32>>,
+    header: Header,
+    map: Map,
+    code: Code,
+    /// The certainties of the pictures of the current group, added up.
+    group: Vec<Vec<f32>>,
+    /// The weighted certainties of the last frame, the picture that it shows,
+    /// and whether that belongs to the next group.
+    values: Vec<f32>,
+    picture: Option<u32>,
+    ahead: bool,
+    first: u32,
+    buffer: Vec<u8>,
+    pos: usize,
+    frames: u64,
+    bytes: u64,
+    ended: bool,
+    /// Code blocks that could not be repaired.
+    broken: u64,
+    progress: Progress,
+}
+
+impl Reader {
+    pub fn new(pipe: Prefetch, header: Header) -> Self {
+        let places = header.blocks() * header.waves();
+        let map = Map::new(&header);
+        let (outgoing, incoming) = mpsc::sync_channel(3);
+        let (spare, spares) = mpsc::channel();
+        let measurer = Measurer {
+            header,
+            places: map.header.clone(),
+            picture: 0,
+        };
+        std::thread::spawn(move || {
+            if let Err(error) = measurer.run(pipe, &outgoing, &spares) {
+                let _ = outgoing.send(Err(error));
+            }
+        });
+        Self {
+            incoming,
+            spare,
+            map,
+            code: Code::new(),
+            group: vec![vec![0.0; places]; GROUP],
+            values: Vec::new(),
+            picture: None,
+            ahead: false,
+            first: 0,
+            buffer: Vec::new(),
+            pos: 0,
+            frames: 0,
+            bytes: 0,
+            ended: false,
+            broken: 0,
+            progress: Progress::new("Decode", header.frames()),
+            header,
+        }
+    }
+
+    pub fn broken(&self) -> u64 {
+        self.broken
+    }
 
     fn next_group(&mut self) -> io::Result<()> {
         for picture in &mut self.group {
@@ -602,12 +682,12 @@ impl Reader {
         let end = self.first + GROUP as u32;
         let mut waiting = std::mem::take(&mut self.ahead);
         loop {
-            if waiting {
-                if self.picture >= end {
+            if let Some(picture) = self.picture.filter(|_| waiting) {
+                if picture >= end {
                     self.ahead = true;
                     break;
                 }
-                if let Some(at) = self.picture.checked_sub(self.first) {
+                if let Some(at) = picture.checked_sub(self.first) {
                     let sums = self.group[at as usize].par_chunks_mut(1 << 14);
                     sums.zip(self.values.par_chunks(1 << 14))
                         .for_each(|(sums, values)| {
@@ -617,29 +697,17 @@ impl Reader {
                         });
                 }
             }
-            if self.ended || !self.read_frame()? {
+            // The other side hangs up at the end of the video.
+            let Some(frame) = (!self.ended).then(|| self.incoming.recv().ok()).flatten() else {
                 self.ended = true;
                 break;
+            };
+            waiting = true;
+            if let Frame::New(picture, values) = frame? {
+                self.picture = picture;
+                let _ = self.spare.send(std::mem::replace(&mut self.values, values));
             }
             self.frames += 1;
-            let Header { width, height, .. } = self.header;
-            let luma = width * height;
-            // In a video that was not compressed again, most frames are
-            // exact copies of the previous one.
-            if self.frames == 1 || self.image[..luma] != self.previous[..luma] {
-                let waves = self.header.waves();
-                measure(&self.image, width, height, waves, &mut self.values);
-                weigh(
-                    &mut self.values,
-                    waves,
-                    self.header.step(),
-                    self.header.plain,
-                );
-                let picture = self.identify(&self.values);
-                waiting = picture.is_some();
-                self.picture = picture.unwrap_or(self.picture);
-                std::mem::swap(&mut self.image, &mut self.previous);
-            }
             // A website may have added frames.
             let frame = self.frames.min(self.progress.total());
             self.progress.update(frame, self.bytes)?;
@@ -712,20 +780,164 @@ pub struct Settings<'a> {
     pub audio: bool,
 }
 
+/// The H.264 quantiser whose smallest step is as strong as the waves of a
+/// picture over grey.
+fn quality(intensity: u8) -> u8 {
+    // The strength doubles every six steps.
+    (QUALITY + 6.0 * (f32::from(intensity) / 40.0).log2())
+        .round()
+        .clamp(1.0, 51.0) as u8
+}
+
+/// Writes a video over grey without a video encoder.
+pub fn encode_waves<R: Read + Send>(
+    header: Header,
+    fps: u8,
+    layout: Layout,
+    dir: &Path,
+    stream: R,
+) -> Result<(NamedTempFile, u64)> {
+    /// The order of the waves in H.264.
+    const ORDER: [usize; avc::WAVES] = [0, 1, 4, 2, 3];
+    let (width, height) = (header.width, header.height);
+    let video = mp4::Video { width, height, fps };
+    mp4::check(&video)?;
+    let hold = u32::from(header.hold);
+    // Pictures between the grey key frames, which are four seconds apart.
+    let distance = (u32::from(fps) * 4).div_ceil(hold);
+    // A key frame takes the place of a frame of a picture that has enough.
+    let shorter = u32::from(hold >= 4);
+    let pictures = header.pictures() as u32;
+    let keys = pictures.div_ceil(distance);
+    let frames = pictures * hold + keys * (1 - shorter);
+
+    let bits = header.blocks() * avc::WAVES * u32::from(fps) as usize;
+    // Every wave takes little more than its sign.
+    let kilobits = 2 * bits / hold as usize / 1000;
+    let headers = Headers::new(Kind::Waves, width, height, fps, kilobits);
+    let tmp = temporary(dir)?;
+    let mut end = mp4::first_offset(&video, &headers, frames as usize, keys as usize);
+    let mut samples = Vec::with_capacity(frames as usize);
+    let mut key_frames = Vec::with_capacity(keys as usize);
+    // Repeated pictures only differ in their number.
+    let longest = distance * hold;
+    let repeats: Vec<Vec<u8>> = (0..=longest)
+        .into_par_iter()
+        .map(|number| avc::repeat(width, height, number, avc::NUMBER_BITS))
+        .collect();
+    let greys = [0, 1].map(|id| avc::grey(width, height, id));
+    let quality = quality(header.intensity);
+
+    let mut progress = Progress::new("Encode", u64::from(frames));
+    let mut bytes = 0;
+    let mut picture = 0;
+    let mut number = 0;
+    each_group(&header, layout, stream, |group, data| {
+        bytes += data as u64;
+        let coded: Vec<Vec<u8>> = group
+            .par_iter()
+            .zip(picture..picture + group.len() as u32)
+            .map(|(bits, picture)| {
+                let place = picture % distance;
+                let number = 1 + place * hold - if place > 0 { shorter } else { 0 };
+                let signs: Vec<bool> = bits
+                    .as_chunks::<{ avc::WAVES }>()
+                    .0
+                    .iter()
+                    .flat_map(|bits| ORDER.map(|wave| bits[wave] == 1))
+                    .collect();
+                avc::waves(width, height, number, quality, &signs)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for coded in &coded {
+            let mut add = |data: &[u8]| {
+                samples.push(mp4::Sample {
+                    offset: end + out.len() as u64,
+                    size: data.len() as u32 + 4,
+                });
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(data);
+                samples.len() as u32
+            };
+            let mut left = hold;
+            if picture % distance == 0 {
+                key_frames.push(add(&greys[(picture / distance % 2) as usize]));
+                number = 1;
+                left -= shorter;
+            }
+            add(coded);
+            number += 1;
+            for _ in 1..left {
+                add(&repeats[number as usize]);
+                number += 1;
+            }
+            picture += 1;
+        }
+        mp4::write_at(tmp.as_file(), &out, end)
+            .context("could not write the video (check free disk space)")?;
+        end += out.len() as u64;
+        progress.update(samples.len() as u64, bytes)?;
+        Ok(())
+    })?;
+    mp4::finish(tmp.as_file(), &video, &headers, &samples, &key_frames, end)?;
+    Ok((tmp, u64::from(frames)))
+}
+
+fn temporary(dir: &Path) -> Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".file2video-")
+        .tempfile_in(dir)
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))
+}
+
+/// Turns the stream into pictures, one group at a time.
+fn each_group<R: Read + Send>(
+    header: &Header,
+    layout: Layout,
+    stream: R,
+    mut write: impl FnMut(Vec<Vec<u8>>, usize) -> Result<()>,
+) -> Result<()> {
+    let (map, code) = (Map::new(header), Code::new());
+    let size = header.group_bytes();
+    let mut waiting: Vec<u8> = Vec::with_capacity(2 * size);
+    let mut first = 0;
+    let mut write_group = |data: &[u8]| -> Result<()> {
+        write(draw_group(header, &map, &code, first, data), data.len())?;
+        first += GROUP as u32;
+        Ok(())
+    };
+    let codec = ecc::Codec::new(usize::from(header.parity));
+    let start = layout.ecc_header(usize::from(header.parity));
+    let length = start.len() as u64 + layout.encrypted;
+    codec.encode(start.as_slice().chain(stream), length, |data| {
+        waiting.extend_from_slice(data);
+        let whole = waiting.len() / size * size;
+        for data in waiting[..whole].chunks(size) {
+            write_group(data)?;
+        }
+        waiting.drain(..whole);
+        Ok(())
+    })?;
+    if !waiting.is_empty() {
+        let missing = size - waiting.len();
+        waiting.extend(filler().take(missing));
+        write_group(&waiting)?;
+    }
+    Ok(())
+}
+
 /// Writes the Reed-Solomon stream as a video.
 pub fn encode<R: Read + Send>(
     tools: &Tools,
     settings: &Settings,
     layout: Layout,
     dir: &Path,
-    mut stream: R,
+    stream: R,
 ) -> Result<NamedTempFile> {
     let header = settings.header;
     let (width, height) = (header.width, header.height);
-    let tmp = tempfile::Builder::new()
-        .prefix(".file2video-")
-        .tempfile_in(dir)
-        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    let tmp = temporary(dir)?;
     let mut background = settings
         .background
         .map(|path| {
@@ -734,44 +946,71 @@ pub fn encode<R: Read + Send>(
         })
         .transpose()?;
     let encoder = tools.select_encoder(settings.crf, &settings.preset)?;
-    let mut cmd = tools.command();
-    cmd.args(["-y", "-f", "rawvideo", "-pixel_format", "yuv420p"])
-        .args(["-video_size", &format!("{width}x{height}")])
-        .args(["-framerate", &settings.fps.to_string(), "-i", "pipe:0"]);
-    match settings.background {
-        Some(path) if settings.audio => {
+    // x264 only gets every picture once. `Repeater` adds the frames in which
+    // nothing changes, which would take x264 most of its time.
+    let repeats = match encoder {
+        Encoder::Cpu => 1,
+        Encoder::Gpu(_) => u32::from(header.hold),
+    };
+    let finish = |cmd: &mut Command| {
+        cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+            .arg(local_path(tmp.path()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+    };
+    let add_audio = |cmd: &mut Command| {
+        if let Some(path) = settings.background.filter(|_| settings.audio) {
             cmd.args(["-stream_loop", "-1", "-i"])
                 .arg(local_path(path))
                 .args(["-map", "0:v", "-map", "1:a:0?", "-shortest"])
                 .args(["-c:a", "aac", "-b:a", "192k"]);
         }
-        _ => {}
-    }
-    // Websites cut a video at its key frames.
-    let interval = (u32::from(settings.fps) * 4).to_string();
-    cmd.args(["-g", &interval]);
+    };
+    let fps = settings.fps.to_string();
+    let mut cmd = tools.command();
+    cmd.args(["-y", "-f", "rawvideo", "-pixel_format", "yuv420p"])
+        .args(["-video_size", &format!("{width}x{height}")])
+        .args(["-framerate", &fps, "-i", "pipe:0"]);
+    // Websites cut a video at its key frames, which are four seconds apart.
+    let interval = u32::from(settings.fps) * 4;
+    let mut muxer = None;
     match encoder {
         Encoder::Cpu => {
+            let interval = interval.div_ceil(u32::from(header.hold)).to_string();
             cmd.args(["-c:v", "libx264", "-preset", &settings.preset])
                 .args(["-crf", &settings.crf.to_string(), "-pix_fmt", "yuv420p"])
-                .args(["-threads:v", &tools.threads.to_string()]);
+                .args(["-threads:v", &tools.threads.to_string(), "-g", &interval])
+                .args([
+                    "-x264-params",
+                    "bframes=0:ref=1:weightp=0:sliced-threads=0:slices=1:no-deblock=1",
+                ])
+                .args(["-f", "h264", "pipe:1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut mux = tools.command();
+            mux.args(["-y", "-f", "h264", "-framerate", &fps, "-i", "pipe:0"]);
+            add_audio(&mut mux);
+            mux.args(["-c:v", "copy"]);
+            finish(&mut mux);
+            muxer = Some(tools.spawn(mux)?);
         }
         Encoder::Gpu(backend) => {
-            cmd.args(backend.device_args())
+            add_audio(&mut cmd);
+            cmd.args(["-g", &interval.to_string()])
+                .args(backend.device_args())
                 .args(["-vf", &backend.filter_chain("format=yuv420p")])
                 .args(["-c:v", backend.encoder_name()])
                 .args(backend.quality_args(settings.crf, &settings.preset));
             if backend.passes_pix_fmt() {
                 cmd.args(["-pix_fmt", "yuv420p"]);
             }
+            finish(&mut cmd);
         }
     }
-    cmd.args(["-movflags", "+faststart", "-f", "mp4"])
-        .arg(local_path(tmp.path()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null());
     let mut process = tools.spawn(cmd)?;
     let mut pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
+    let coded = process.child.stdout.take();
+    let muxed = muxer.as_mut().and_then(|muxer| muxer.child.stdin.take());
 
     // One thread draws the next picture while FFmpeg takes the previous one.
     let (ready, images) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
@@ -781,23 +1020,32 @@ pub fn encode<R: Read + Send>(
             let mut progress = Progress::new("Encode", header.frames());
             let mut frame = 0;
             for image in images {
-                for _ in 0..header.hold {
+                for _ in 0..repeats {
                     pipe.write_all(&image)
                         .context("could not send a frame to FFmpeg")?;
-                    frame += 1;
+                    frame += u64::from(header.hold) / u64::from(repeats);
                     progress.update(frame, 0)?;
                 }
                 let _ = spare.send(image);
             }
             Ok(())
         });
+        let repeater = coded.zip(muxed).map(|(mut coded, muxed)| {
+            scope.spawn(move || -> Result<()> {
+                let times = u32::from(header.hold);
+                let mut repeater = Repeater::new(BufWriter::new(muxed), width, height, times);
+                let mut buffer = vec![0; 1 << 16];
+                loop {
+                    match coded.read(&mut buffer)? {
+                        0 => return repeater.finish(),
+                        count => repeater.push(&buffer[..count])?,
+                    }
+                }
+            })
+        });
         let drawn = (|| -> Result<()> {
-            let (map, code) = (Map::new(&header), Code::new());
-            let size = header.group_bytes();
-            let mut waiting: Vec<u8> = Vec::with_capacity(2 * size);
-            let mut first = 0;
-            let mut write_group = |data: &[u8]| -> Result<()> {
-                for bits in draw_group(&header, &map, &code, first, data) {
+            each_group(&header, layout, stream, |group, _| {
+                for bits in group {
                     let mut image = spares.try_recv().unwrap_or_default();
                     if let Some(background) = &mut background {
                         background.next(&mut image)?;
@@ -808,37 +1056,29 @@ pub fn encode<R: Read + Send>(
                     draw(&header, &bits, &mut image);
                     ready.send(image).ok().context("the encoder stopped")?;
                 }
-                first += GROUP as u32;
-                Ok(())
-            };
-            let codec = ecc::Codec::new(usize::from(header.parity));
-            let start = layout.ecc_header(usize::from(header.parity));
-            let length = start.len() as u64 + layout.encrypted;
-            codec.encode(start.as_slice().chain(stream.by_ref()), length, |data| {
-                waiting.extend_from_slice(data);
-                while waiting.len() >= size {
-                    write_group(&waiting[..size])?;
-                    waiting.drain(..size);
-                }
                 Ok(())
             })?;
-            if !waiting.is_empty() {
-                let missing = size - waiting.len();
-                waiting.extend(filler().take(missing));
-                write_group(&waiting)?;
-            }
             Ok(())
         })();
         drop(ready);
         let written = writer.join().expect("the writer does not panic");
+        let repeated = repeater.map_or(Ok(()), |repeater| {
+            repeater.join().expect("the repeater does not panic")
+        });
         // When FFmpeg stops, the writer knows why.
-        written.and(drawn)
+        repeated.and(written).and(drawn)
     });
     drop(background);
     if let Err(error) = outcome {
-        return Err(process.explain(error));
+        return Err(match muxer {
+            Some(muxer) => muxer.explain(process.explain(error)),
+            None => process.explain(error),
+        });
     }
     process.finish()?;
+    if let Some(muxer) = muxer {
+        muxer.finish()?;
+    }
     Ok(tmp)
 }
 

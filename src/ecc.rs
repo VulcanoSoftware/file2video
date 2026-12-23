@@ -219,6 +219,12 @@ impl Codec {
         r
     }
 
+    /// Makes a word whole again after its data changed.
+    pub fn protect(&self, word: &mut [u8]) {
+        let (data, parity) = word.split_at_mut(self.k());
+        parity.copy_from_slice(&self.parity(data)[..self.parity]);
+    }
+
     fn encode_batch(&self, plain: &[u8], out: &mut [u8]) {
         out.par_chunks_mut(WORD)
             .zip(plain.par_chunks(self.k()))

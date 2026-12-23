@@ -2,7 +2,7 @@
 
 tool that turns any file into an H.264 MP4 video and restores it byte for byte. Double-click it for a simple window, or use it from the command line, where encryption is the default and can be turned off with `--no-password`.
 
-**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, and stored as the pixels of an H.264 video. The video is about 2% larger than the file, and needs no video encoder. The file can also be [hidden in another video](#stealth-mode), or made to [survive YouTube](#videos-for-youtube-and-other-sites). Decoding reverses the process and publishes the output only after the password and integrity checks pass.
+**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, and stored as the pixels of an H.264 video. The video is about 2% larger than the file, and needs no video encoder. Files that can be compressed are compressed first, so their videos are often smaller than the file. The file can also be [hidden in another video](#stealth-mode), or made to [survive YouTube](#videos-for-youtube-and-other-sites). Decoding reverses the process and publishes the output only after the password and integrity checks pass.
 
 ## Requirements
 
@@ -31,6 +31,7 @@ Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `P
 - On Linux the download needs glibc 2.28 or newer. Elsewhere, for example on Alpine, file2video offers to install FFmpeg with the system's package manager.
 - The hardware encoder support is compiled into the downloaded FFmpeg build. The GPU also needs a driver; see [GPU drivers](#gpu-drivers).
 - Set the `FILE2VIDEO_CACHE` environment variable to choose the cache location, pass `--no-download` to keep everything local, or `--ffmpeg <PATH>` to use a specific FFmpeg. When no download is possible, the tool continues with the FFmpeg on your system as before.
+- Regular videos and `--online` without a background need no FFmpeg to encode, and regular videos need none to decode, so nothing is downloaded for those.
 - The download happens once; later runs reuse the cached build. Delete the cache directory to force a fresh download of the current build.
 
 ## Install
@@ -206,10 +207,10 @@ Download the video at the highest quality you can get. **Always try a small file
 
 | At 1080p | Data per second | 1 MB takes | Video size |
 | --- | --- | --- | --- |
-| `--online` | 35 KB | 29 seconds | about 18x the file |
-| `--online --stealth` | 21 KB | 48 seconds | about 30 to 50x the file |
+| `--online` | 35 KB | 29 seconds | about 4.2x the file |
+| `--online --stealth` | 21 KB | 48 seconds | about 20 to 30x the file |
 
-This is slow and large, so it suits documents and small archives, not gigabytes. YouTube accepts 12 hours of video at most, which is about 1.5 GB or 0.9 GB.
+Documents and other files that can be compressed take less. The videos are long, so this suits documents and small archives, not gigabytes. YouTube accepts 12 hours of video at most, which is about 1.5 GB or 0.9 GB.
 
 **What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
 
@@ -229,7 +230,8 @@ At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested
 
 - `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
 - The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720; `--width` and `--height` choose another one. The smallest is 640×360.
-- `--optimise fastest` encodes about twice as fast and makes the video about 15% larger. The CPU does the work unless you choose a `--gpu`.
+- Without a background, file2video writes the H.264 stream itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs about four times as many bits and far more time.
+- With a background, x264 encodes every picture once, and file2video adds the frames in which nothing changes. `--optimise fastest` saves some more time and makes the video about a third larger.
 - `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 
 ## Stealth mode
@@ -439,19 +441,20 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 
 ## Size, duration and disk space
 
-- **How the bytes are stored:** H.264 has a kind of block that contains its pixels as they are (I_PCM). A regular video consists of only those, so every byte of the file is one byte of the picture. Nothing has to be compressed or guessed, and any program that plays H.264 can read it. FFmpeg is only used to put the stream in an MP4 file and to read it.
+- **How the bytes are stored:** H.264 has a kind of block that contains its pixels as they are (I_PCM). A regular video consists of only those, so every byte of the file is one byte of the picture. Nothing has to be compressed or guessed, and any program that plays H.264 can read it. file2video writes and reads that MP4 file itself, without FFmpeg.
 - **Size and speed**, measured with 300 MB on four CPU cores without a password (40 MB for the cells):
 
   | | Video size | Encoding | Decoding |
   | --- | --- | --- | --- |
-  | Regular video | 1.02x the file | 175 MB/s | 190 MB/s |
+  | Regular video | 1.02x the file | 400 MB/s | 460 MB/s |
   | `--cells` (earlier versions) | 1.65x the file | 10 MB/s | 14 MB/s |
 
+- **Compression:** when a sample shows that the file can become at least 3% smaller, it is compressed with Zstandard first. That takes a temporary file in the output directory. Archives, photos and videos are stored as they are. `--cells` never compresses, because older versions could not read that.
 - **Duration:** a frame is 256×256 pixels and carries about 96.7 KB of your file: 2.9 MB per second at 30 fps, so 1 GB takes 6 minutes. `estimate` tells the duration and the size.
 - **Cells:** with `--cells` each pixel stores 4 bits (one of 16 brightness levels), so a frame carries about 28,600 bytes of your file. With `--chroma` the color planes carry data too: +50% per frame.
 - **Older versions** of file2video cannot read a regular video of this version; use `--cells` for those. This version still reads all older videos.
 - **File size limit:** a single file must be just under 64 GiB (the AES-GCM limit).
-- **Disk space:** `encode` stages the ciphertext in a temporary file in the output directory, because the format stores the authentication tag before the ciphertext. Budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it.
+- **Disk space:** a regular video is written directly. The other kinds stage the ciphertext in a temporary file in the output directory first; budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it.
 - **Speed:** a regular video is mostly limited by the disk. With `--cells`, encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
 
 ## GPU acceleration
