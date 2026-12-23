@@ -113,6 +113,15 @@ impl Layer {
         }
     }
 
+    /// Raised when a layer changes so much that saved measurements of
+    /// `--optimise` no longer apply.
+    pub fn version(&self) -> u8 {
+        match self {
+            Self::Pairs(_) => 1,
+            Self::Lattice(_) => 2,
+        }
+    }
+
     /// What x264 calls the quality setting of this layer.
     pub fn quality_name(&self) -> &'static str {
         match self {
@@ -132,15 +141,7 @@ impl Layer {
     /// The number of frames that store `protected` bytes of codewords.
     pub fn frames(&self, protected: u64) -> u64 {
         let stream = HEADER_BYTES as u64 + protected - ECC_SIZE as u64;
-        let data = stream.div_ceil(self.frame_bytes() as u64);
-        match self {
-            Self::Pairs(_) => data,
-            Self::Lattice(_) => lattice::total_frames(data),
-        }
-    }
-
-    fn is_clean(&self, index: u64) -> bool {
-        matches!(self, Self::Lattice(_)) && lattice::is_clean(index)
+        stream.div_ceil(self.frame_bytes() as u64)
     }
 
     fn modulate(&self, image: &mut [u8], payload: &[u8]) {
@@ -1265,12 +1266,6 @@ fn write_frames(
         // the payload arrives in byte chunks.
         let whole = pending.len() / frame_bytes * frame_bytes;
         for payload in pending[..whole].chunks_exact(frame_bytes) {
-            while layer.is_clean(sent) {
-                if frames.send(render(&[], 0)?).is_err() {
-                    anyhow::bail!("the stealth writer stopped accepting frames");
-                }
-                sent += 1;
-            }
             let frame = render(payload, frame_bytes)?;
             if frames.send(frame).is_err() {
                 anyhow::bail!("the stealth writer stopped accepting frames");
@@ -1285,21 +1280,11 @@ fn write_frames(
     // clamped background, and rogue decoder output is caught by the strict
     // stream length plus Reed-Solomon parity.
     if !pending.is_empty() {
-        while layer.is_clean(sent) {
-            let _ = frames.send(render(&[], 0)?);
-            sent += 1;
-        }
         let used = pending.len();
         let frame = render(&pending, used)?;
         let _ = frames.send(frame);
         sent += 1;
         bytes += used as u64;
-        progress.update(sent, bytes)?;
-    }
-    if matches!(layer, Layer::Lattice(_)) {
-        // The encoder uses the last frame as a reference.
-        let _ = frames.send(render(&[], 0)?);
-        sent += 1;
         progress.update(sent, bytes)?;
     }
     Ok(())
@@ -1339,15 +1324,13 @@ pub(crate) enum AnyReader<R> {
 
 impl<R: Read> AnyReader<R> {
     pub(crate) fn open(mut pipe: R, width: usize, height: usize) -> Result<Self> {
-        // The lattice starts in the second frame; the other layers in the
-        // first, which may be the only one.
         let frame = frame_len((width, height));
-        let mut start = Vec::with_capacity(2 * frame);
+        let mut start = Vec::with_capacity(frame);
         Read::by_ref(&mut pipe)
-            .take(2 * frame as u64)
+            .take(frame as u64)
             .read_to_end(&mut start)?;
-        if start.len() == 2 * frame {
-            match lattice::Reader::open(pipe, &start[frame..], width, height) {
+        if start.len() == frame {
+            match lattice::Reader::open(pipe, &start, width, height) {
                 Ok(reader) => return Ok(Self::Lattice(Box::new(reader))),
                 Err(back) => pipe = back,
             }

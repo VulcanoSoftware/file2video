@@ -97,7 +97,7 @@
       - faint - parityCost - (intra ? 3 : 0) - (block < 4 ? 5 : 0)));
   }
 
-  // Keep in step with Grid::new() and total_frames() in src/lattice.rs: the
+  // Keep in step with Grid::new() in src/lattice.rs: the
   // dense layer, unless something on the page asks for block pairs.
   function denseGrid(width, height, intensity, size) {
     if (!bEl("b-stealth-dense").checked || bNum("b-stealth-block") !== null
@@ -108,11 +108,6 @@
     const blocks = Math.floor(width / 8) * Math.floor(height / 8);
     const frameBytes = blocks * coefficients / 2;
     return frameBytes >= 711 && size >= Math.floor(frameBytes / 8) ? { blocks, coefficients, frameBytes } : null;
-  }
-
-  function denseFrames(data) {
-    const rest = (data - 1) % 224;
-    return Math.floor((data - 1) / 224) * 257 + rest + Math.floor(rest / 7) + 3;
   }
 
   // ---- Advice from the priority sliders --------------------------------------
@@ -131,7 +126,7 @@
       if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); }
       if (pick.dense) {
         args.push("--stealth <background.mp4>", "--stealth-dense", "--stealth-intensity " + pick.intensity);
-        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when a site will compress the video again.");
+        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132.5\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when a site will compress the video again.");
         return { args, why, pick };
       }
       pick.ecc = robust >= 8 ? 96 : 64;
@@ -275,12 +270,12 @@
     let est = 0;
     let crosses = false;
     if (grid) {
-      frames = denseFrames(Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes));
+      frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       const intensity = bNum("b-stealth-intensity") ?? 25;
       // Measured 720p and 1080p round trips on calm and busy backgrounds.
-      est = size * (intensity >= 25 ? 1.65 : 2.4) * 239 / (255 - parity);
+      est = size * (intensity >= 25 ? 2 : 3.6) * 239 / (255 - parity);
       addRow("Data per frame", fmtBytes(grid.frameBytes) + " (" + grid.blocks.toLocaleString() + " blocks \u00d7 " + grid.coefficients + " coefficients)");
-      addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.85) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
+      addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.75) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
       addWarn(false, "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
     } else if (stealth) {
       const block = bNum("b-stealth-block") ?? 4;

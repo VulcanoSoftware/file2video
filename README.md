@@ -101,7 +101,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | `4` | Stealth mode only: modulation block size (even, 2–16). Smaller blocks carry more data per frame and encode proportionally faster; the default 4 brings a stealth encode close to a normal encode's wall time. Use 6 for maximum robustness against aggressive re-encoding. Block 2 is fragile: the H.264 deblocking filter smooths its 2 px pattern, so it defaults to a lower CRF and does not survive re-encoding. See [Stealth mode](#stealth-mode). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). The modulation levels sit at ±this value around the pair's mean. Higher values make the layer a little more visible but survive aggressive re-encoding (YouTube, streaming platforms) much better. See [Stealth mode](#stealth-mode). |
-| `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2 times the size of the file instead of 5 to 20 times, and encodes much faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
+| `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2.5 times the size of the file instead of 5 to 20 times, and encodes much faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
 `--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
@@ -137,14 +137,14 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 
 | Layer | Video size | Encoding speed |
 | --- | --- | --- |
-| Dense layer | 1.5x the file | 5.9 MB/s |
+| Dense layer | 2.0x the file | 4.5 MB/s |
 | The dense layer of earlier versions | 11x the file | 0.2 MB/s |
 
 - H.264 stores a picture as 8×8 blocks of 64 coefficients. This layer moves up to 28 of them per block to nearby values that spell the data, two coefficients per byte, so the encoder spends its bits on data instead of on a pattern it has to approximate.
-- Every eighth frame is the plain background. The other frames are predicted from those only, so the noise of one frame is never stored again in the next. The noise therefore pauses for one frame several times per second.
+- Every frame carries data, so the noise is equally strong all the time and does not blink.
 - The quality is fixed (`--crf` sets the QP), so an error stays smaller than the distance between two values, and 16 parity symbols are enough by default.
-- A lower intensity uses smaller steps and fewer coefficients. That hides the layer better and makes the video larger; below 15 the size grows quickly.
-- A busy or noisy background costs extra, a calm one hardly anything. The size does not depend on the kind of file.
+- A lower intensity uses smaller steps and fewer coefficients. That hides the layer better and makes the video larger; below 25 the size grows quickly.
+- A detailed or noisy background costs extra: a plain one gives about 1.5x the file, a very busy one 2.5x or more. The size does not depend on the kind of file.
 - It needs FFmpeg with `libx264`, and any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means block pairs with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
 - Older versions of file2video cannot read this layer. This version still reads all older videos.
 

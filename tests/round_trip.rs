@@ -842,11 +842,44 @@ fn the_dense_layer_is_small_over_many_frames() {
     let encoded = cli(dir, &args);
     success(encoded.clone());
     let stderr = String::from_utf8_lossy(&encoded.stderr);
-    assert!(stderr.contains("writing 326 frames"), "{stderr}");
+    let frames = 283;
+    assert!(
+        stderr.contains(&format!("writing {frames} frames")),
+        "{stderr}"
+    );
     let size = fs::metadata(dir.join("video.mp4")).unwrap().len();
     assert!(size < 5_000_000, "{size}");
     success(cli(dir, &["decode", "video.mp4", "restored.bin"]));
     assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
+
+    // The noise is about as strong in every frame, so it does not blink.
+    let brightness = |name: &str| {
+        let output = Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-hide_banner", "-loglevel", "error", "-i", name])
+            .args(["-map", "0:v", "-vf", "scale=240:144:flags=bicubic"])
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .output()
+            .unwrap();
+        success(output.clone());
+        output.stdout
+    };
+    let frame = 240 * 144 * 3 / 2;
+    let (video, background) = (brightness("video.mp4"), brightness("background.mp4"));
+    let noise: Vec<f64> = video
+        .chunks_exact(frame)
+        .zip(background.chunks_exact(frame).cycle())
+        .map(|(a, b)| {
+            let pixels = a.iter().zip(b).take(240 * 144);
+            pixels.map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>()
+        })
+        .collect();
+    assert_eq!(noise.len(), frames);
+    let average = noise.iter().sum::<f64>() / noise.len() as f64;
+    for (index, value) in noise.iter().enumerate() {
+        let ratio = value / average;
+        assert!((0.8..1.25).contains(&ratio), "frame {index}: {ratio}");
+    }
 }
 
 #[test]

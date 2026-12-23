@@ -965,9 +965,10 @@ fn stealth_profile(background: &Path, probe: &StealthProbe, threads: usize) -> R
         }
     };
     Ok(format!(
-        "{}x{} block={} bits={} intensity={} parity={} fps={} intra={} threads={threads} gpu={} preset={} crf={} background={background}",
+        "{}x{} layer={} block={} bits={} intensity={} parity={} fps={} intra={} threads={threads} gpu={} preset={} crf={} background={background}",
         width,
         height,
+        probe.layer.version(),
         probe.layer.block(),
         probe.layer.symbol_bits(),
         probe.layer.intensity(),
