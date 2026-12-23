@@ -362,7 +362,16 @@ fn optimise_uses_and_updates_the_calibration_file() {
     ));
     assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
 
-    let second = cli(dir, &["estimate", "payload.bin", "--optimise", "fastest"]);
+    let second = cli(
+        dir,
+        &[
+            "estimate",
+            "payload.bin",
+            "--cells",
+            "--optimise",
+            "fastest",
+        ],
+    );
     let text = String::from_utf8_lossy(&second.stdout).into_owned();
     success(second);
     assert!(
@@ -1084,6 +1093,67 @@ fn stealth_dense_with_configured_intensity_round_trips() {
     );
 }
 
+#[test]
+fn a_direct_video_is_small_and_survives_damage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(2_000_000);
+    fs::write(dir.join("in.bin"), &data).unwrap();
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "in.bin",
+            "out.mp4",
+            "--no-password",
+            "--fps",
+            "25",
+        ],
+    ));
+    let mut video = fs::read(dir.join("out.mp4")).unwrap();
+    assert!(video.len() < data.len() * 105 / 100, "{}", video.len());
+
+    let probe = Command::new("ffprobe")
+        .current_dir(dir)
+        .args(["-v", "error", "-count_frames", "-show_entries"])
+        .args([
+            "stream=avg_frame_rate,nb_read_frames",
+            "-of",
+            "csv=p=0",
+            "out.mp4",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "25/1,21");
+    assert!(probe.stderr.is_empty());
+
+    // Damaged pixels, and the header of the first frame.
+    let header = video
+        .windows(6)
+        .position(|bytes| bytes == b"F2VRAW")
+        .unwrap();
+    video[header] ^= 1;
+    for at in (100_000..1_900_000).step_by(20_011) {
+        // Not the two bytes in front of every block, nor their neighbours.
+        if !video[at - 3..at + 4].contains(&0x0d) {
+            video[at] ^= 0x40;
+        }
+    }
+    fs::write(dir.join("damaged.mp4"), &video).unwrap();
+    success(cli(dir, &["decode", "damaged.mp4", "back.bin"]));
+    assert!(fs::read(dir.join("back.bin")).unwrap() == data);
+
+    // Too much of it is an error, not a wrong file.
+    video[1_000_000..1_000_100].fill(7);
+    fs::write(dir.join("broken.mp4"), &video).unwrap();
+    assert!(
+        !cli(dir, &["decode", "broken.mp4", "no.bin"])
+            .status
+            .success()
+    );
+    assert!(!dir.join("no.bin").exists());
+}
+
 // What websites do: other codecs and containers, few bits, other sizes and
 // frame rates, and missing frames.
 #[test]
@@ -1346,6 +1416,7 @@ fn the_log_has_everything_except_the_password() {
             password,
             "--gpu",
             "off",
+            "--cells",
             "--log",
         ],
     ));
@@ -1390,7 +1461,7 @@ fn without_a_screen_the_help_is_shown() {
 }
 
 #[test]
-fn every_file_size_and_kind_restores_from_a_cell_video() {
+fn every_file_size_and_kind_restores() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     // The unprotected header, the padding behind the data and flat areas
@@ -1406,7 +1477,7 @@ fn every_file_size_and_kind_restores_from_a_cell_video() {
         .collect();
     let mut cases: Vec<(&str, &[u8], &[&str])> = [200_000, 300_000, 420_000, 1_500_000]
         .into_iter()
-        .map(|n| ("random", &random[..n], &[] as &[&str]))
+        .map(|n| ("random", &random[..n], &["--cells"] as &[&str]))
         .collect();
     cases.extend([
         (
@@ -1414,8 +1485,14 @@ fn every_file_size_and_kind_restores_from_a_cell_video() {
             &random[..420_000],
             ["--preset", "veryfast", "--intra"].as_slice(),
         ),
-        ("runs", &runs, &[]),
+        ("runs", &runs, &["--cells"]),
         ("runs", &runs, &["--chroma"]),
+        // Without a video encoder: one byte, a frame that is exactly full,
+        // and data full of zeros.
+        ("random", &random[..1], &[]),
+        ("random", &random[..], &[]),
+        ("random", &random[..500_000], &["--ecc-symbols", "20"]),
+        ("runs", &runs, &["--width", "2600", "--height", "2200"]),
         ("runs", &runs, &["--intra", "--preset", "veryfast"]),
     ]);
     for (index, (kind, data, options)) in cases.into_iter().enumerate() {

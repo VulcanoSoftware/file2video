@@ -72,7 +72,8 @@ pub struct Header {
     pub words: u32,
 }
 
-fn checksum(data: &[u8]) -> u32 {
+/// CRC-32.
+pub fn checksum(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |sum, &byte| {
         (0..8).fold(sum ^ u32::from(byte), |sum, _| {
             sum >> 1 ^ (0xedb8_8320 & (sum & 1).wrapping_neg())
@@ -676,7 +677,7 @@ impl Reader {
                 }
                 let mut data = [[0; DATA_BYTES]; LANES];
                 let right = code.decode(&mut bits, &mut data);
-                for (out, data) in out.chunks_exact_mut(DATA_BYTES).zip(&data) {
+                for (out, data) in out.as_chunks_mut::<DATA_BYTES>().0.iter_mut().zip(&data) {
                     out.copy_from_slice(data);
                 }
                 right[..count].iter().filter(|right| !**right).count() as u64

@@ -147,7 +147,7 @@ impl Code {
             }
         }
         for (lane, bytes) in out.iter_mut().enumerate() {
-            for (byte, bits) in bytes.iter_mut().zip(bits.chunks_exact(8)) {
+            for (byte, bits) in bytes.iter_mut().zip(bits.as_chunks::<8>().0) {
                 *byte = bits
                     .iter()
                     .fold(0, |byte, bit| byte << 1 | u8::from(bit[lane] < 0.0));

@@ -2,12 +2,12 @@
 
 tool that turns any file into an H.264 MP4 video and restores it byte for byte. Double-click it for a simple window, or use it from the command line, where encryption is the default and can be turned off with `--no-password`.
 
-**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, drawn as cells with 16 brightness levels on video frames (optionally also in the color planes), and encoded with x264 or a hardware GPU encoder. Decoding reverses the process and publishes the output only after the password and integrity checks pass.
+**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, and stored as the pixels of an H.264 video. The video is about 2% larger than the file, and needs no video encoder. The file can also be [hidden in another video](#stealth-mode), or made to [survive YouTube](#videos-for-youtube-and-other-sites). Decoding reverses the process and publishes the output only after the password and integrity checks pass.
 
 ## Requirements
 
 - A prebuilt binary from [GitHub Releases](https://github.com/VulcanoSoftware/file2video/releases) (no Rust or Python needed).
-- [FFmpeg](https://ffmpeg.org/download.html) with `libx264`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A GPU with a hardware H.264 encoder is used automatically when available (for example, an AMD GPU on Windows uses AMF).
+- [FFmpeg](https://ffmpeg.org/download.html) with `libx264`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
 
 | Platform | Manual install |
 | --- | --- |
@@ -50,7 +50,7 @@ The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such
 
 Double-click `file2video` (or start it without arguments) to use it without a terminal:
 
-- **Create a video:** drop a file on the window, choose *Compact* (smallest video, looks like noise) or *Stealth* (hidden in a video you choose) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
+- **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
@@ -90,15 +90,16 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--width`, `--height` | `1920`, `1080` | Storage grid that sets the per-frame capacity. Even numbers, at most 8192 per side and 35.4 megapixels, divisible by the block size. The MP4 itself is stored at cell resolution (256×256 or larger, one cell per pixel) and upscaled while viewing. |
 | `--block-size` | `8` | Pixels per bit. One of `8`, `10`, `12`, `16`, `20`. Larger blocks hold less data per frame, so the video gets longer. |
 | `--fps` | `30` | Frames per second (1–60). |
+| `--cells` | off | Draw the data as cells with 16 brightness levels and compress those with a video encoder, like older versions of file2video. Those can read it, but the video is about 1.65 times the size of the file and several times slower. `--crf`, `--preset`, `--compress`, `--chroma`, `--intra` and an explicit GPU `--gpu` imply this. See [Size, duration and disk space](#size-duration-and-disk-space). |
 | `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (4–5 with `--intra`, and slightly lower for the fastest presets) because every cell must survive H.264 quantization exactly. |
 | `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. Encrypted cells are noise, so from `faster` upwards the CPU encoder skips x264's motion search and lookahead (they cost time without saving bits). `ultrafast` is roughly 2.5x faster than the default for a ~20% larger MP4. |
 | `--chroma` | off | Also store data in the U and V color planes: +50% capacity per frame with about the same compression, so roughly a third fewer frames and a third faster to encode and decode. Verify with `benchmark` or a round trip, since hardware encoders handle color planes differently. |
 | `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
-| `--ecc-symbols` | `32` | Reed-Solomon parity bytes per 255-byte codeword (1–127). |
+| `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. The default is 32 with `--cells`. |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
-| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. |
+| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. A regular video needs no encoder, so there it only has an effect with `--cells`. |
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
@@ -136,12 +137,12 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 
 ### The dense layer
 
-`--stealth-dense` is the choice for a small video. Measured with a 720p background at intensity 40 (60 MB file, preset `medium`, four CPU cores):
+`--stealth-dense` is the choice for a small video. Measured with a 720p background at intensity 40 (40 MB file, preset `medium`, four CPU cores):
 
 | Layer | Video size | Encoding speed |
 | --- | --- | --- |
-| Dense layer | 2.0x the file | 4.5 MB/s |
-| Dense layer with `--stealth-gaps` | 1.5x the file | 5.9 MB/s |
+| Dense layer | 2.0x the file | 5.9 MB/s |
+| Dense layer with `--stealth-gaps` | 1.5x the file | 6.8 MB/s |
 | The dense layer of earlier versions | 11x the file | 0.2 MB/s |
 
 - H.264 stores a picture as 8×8 blocks of 64 coefficients. This layer moves up to 28 of them per block to nearby values that spell the data, two coefficients per byte, so the encoder spends its bits on data instead of on a pattern it has to approximate.
@@ -158,8 +159,8 @@ Without `--stealth-dense` the data can survive another video encoder. Measured w
 
 | Layer | Video size | Encoding | Decoding |
 | --- | --- | --- | --- |
-| Robust layer, preset `faster` (default) | 4.5x the file | 1.0 MB/s | 2.1 MB/s |
-| Robust layer, preset `medium` | 3.6x the file | 0.7 MB/s | 2.4 MB/s |
+| Robust layer, preset `faster` (default) | 4.5x the file | 1.3 MB/s | 3.0 MB/s |
+| Robust layer, preset `medium` | 3.6x the file | 0.7 MB/s | 3.1 MB/s |
 | Block pairs of 4 pixels (the previous default) | 22x the file | 0.2 MB/s | 0.7 MB/s |
 | Block pairs of 6 pixels (the previous advice for robustness) | 59x the file | 0.1 MB/s | 0.3 MB/s |
 
@@ -228,7 +229,7 @@ At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested
 
 - `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
 - The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720; `--width` and `--height` choose another one. The smallest is 640×360.
-- `--optimise fastest` encodes about 1.7 times as fast and makes the video about a quarter larger. The CPU does the work unless you choose a `--gpu`.
+- `--optimise fastest` encodes about twice as fast and makes the video about 15% larger. The CPU does the work unless you choose a `--gpu`.
 - `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 
 ## Stealth mode
@@ -270,7 +271,7 @@ Output size of block pairs: the encoder has to approximate a pattern of near-ran
 | CRF 18, 96 parity (the old default) | ~7x |
 | CRF 22 or higher at dense intensity 25–50 | restore **fails** — do not use |
 
-If you need ~1.1x size instead and do not need camouflage, the regular cell format stores the same file far smaller; if the MP4 must stay small, avoid raising `--stealth-intensity` (50 ≈ +15% over 25) and keep `--ecc-symbols` at 64.
+If you do not need camouflage, a regular video is only 1.02x the size of the file; if the MP4 must stay small, avoid raising `--stealth-intensity` (50 ≈ +15% over 25) and keep `--ecc-symbols` at 64.
 
 Other levers, measured on a 1278×720 CPU-only encode of 5 MiB (your numbers vary by machine — the GPU encoder is otherwise idle and leaves the CPU to the error correction):
 
@@ -305,7 +306,7 @@ Limitations:
 
 ### `decode <INPUT> <OUTPUT>`
 
-Recovers the original file from the video. The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. The [stealth format](#stealth-mode) is also detected automatically: when the regular decoder rejects the first frame, the blind stealth decoder tries next.
+Recovers the original file from the video. The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
 
 - If `OUTPUT` is an existing directory, the file is restored there under its original name.
 - If `OUTPUT` is a file path, the file is written to that name. With `--restore-name` the original name is used instead, in the directory that contains `OUTPUT`.
@@ -346,7 +347,7 @@ Most settings become defaults in an optional configuration file instead of long 
 
 Values in the file are defaults: every command-line flag you pass overrides it. Unknown values are rejected with the file name and line number, so mistakes are easy to find.
 
-Don't want to edit text files? The [config generator](https://vulcanosoftware.github.io/file2video/) builds this file in your browser — pick your values, copy the result, done. Its **command builder** tab goes one step further: priority sliders (size, speed, re-encode robustness), every CLI flag as a form control with automatic incompatibility handling, and a client-side estimator that computes exact frame counts, playback duration and a measured-size-based MP4 size estimate from a source file and background video you pick locally (no uploads).
+Don't want to edit text files? The [config generator](https://vulcanosoftware.github.io/file2video/) builds this file in your browser — pick your values, copy the result, done. Its **command builder** tab goes one step further: a robustness slider, every CLI flag as a form control with automatic incompatibility handling, and a client-side estimator that computes exact frame counts, playback duration and a measured-size-based MP4 size estimate from a source file and background video you pick locally (no uploads).
 
 Maintainers: the page deploys automatically on every push to `main` that touches `docs/` ([pages.yml](.github/workflows/pages.yml)). GitHub does not let the workflow's own token create a Pages site, so before the first deploy, enable Pages once: **Settings → Pages → Build and deployment → Source: GitHub Actions**, then re-run the workflow from the Actions tab.
 
@@ -360,7 +361,7 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `preset` | `ultrafast` … `veryslow` (`faster`) | Speed/size preset. |
 | `chroma` | `on`/`off` (off) | Also store data in the color planes. Accepts `on`/`yes`/`true`/`1` and `off`/`no`/`false`/`0`. |
 | `intra` | `on`/`off` (off) | All-intra frames. |
-| `ecc_symbols` | 1–127 (32, or set by `compress`) | Reed-Solomon parity per codeword. |
+| `ecc_symbols` | 1–127 (4; 32 with `cells`, or set by `compress`) | Reed-Solomon parity per codeword. |
 | `pbkdf2_iterations` | 1–10,000,000 (600000) | PBKDF2-HMAC-SHA256 work factor. |
 | `threads` | 0–256 (0) | Thread limit; 0 = automatic. |
 | `gpu` | `auto`, `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox` (auto) | Hardware encoder choice. |
@@ -368,6 +369,7 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `stealth_intensity` | 5–50 (25) | Stealth mode only: the data layer's outer luma level, see [Stealth mode](#stealth-mode). |
 | `stealth_block` | even 2–16 (4) | Stealth mode only: modulation block size in pixels. |
 | `stealth_dense` | `on`/`off` (off) | Stealth mode only: the [dense layer](#the-dense-layer). |
+| `cells` | `on`/`off` (off) | Store cells that a video encoder compresses, like `--cells`. |
 | `online` | `on`/`off` (off) | Make videos that survive YouTube and other sites, like `--online`. |
 | `stealth_gaps` | `on`/`off` (off) | With `stealth_dense`: leave every eighth frame without data, for a smaller video that flickers. |
 | `stealth_no_audio` | `on`/`off` (off) | Stealth mode only: leave the background's audio out of the output instead of muxing it as AAC. |
@@ -437,15 +439,24 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 
 ## Size, duration and disk space
 
-- **Capacity:** each pixel of the video stores one cell with 4 bits (one of 16 brightness levels), so one frame carries 32,768 bytes at the standard 256×256 cell grid, of which about 28,600 are file data after error correction. That is roughly 860 KB per second of video. 1 MiB takes 37 frames (1.2 s); 1 GiB takes about 37,500 frames (21 minutes). With `--chroma` the U and V planes carry data too: +50% per frame (1.29 MB per second), so about a third fewer frames and a third faster in both directions at roughly the same MP4 size.
-- **MP4 size:** the video is stored at cell resolution (256×256 or larger, one cell per pixel) and only upscaled during playback for viewing, so the MP4 tracks the payload size. Compact mode encodes at capped quality (`--crf` is capped at 8, or 6 with `--intra`) because every cell must survive H.264 quantization intact; for random or compressed data — which H.264 cannot compress — expect roughly 1.7× the input (about 1.6× with `--intra`). Use `estimate` for the duration, not the file size; use `benchmark` to measure speed and size on your machine.
+- **How the bytes are stored:** H.264 has a kind of block that contains its pixels as they are (I_PCM). A regular video consists of only those, so every byte of the file is one byte of the picture. Nothing has to be compressed or guessed, and any program that plays H.264 can read it. FFmpeg is only used to put the stream in an MP4 file and to read it.
+- **Size and speed**, measured with 300 MB on four CPU cores without a password (40 MB for the cells):
+
+  | | Video size | Encoding | Decoding |
+  | --- | --- | --- | --- |
+  | Regular video | 1.02x the file | 175 MB/s | 190 MB/s |
+  | `--cells` (earlier versions) | 1.65x the file | 10 MB/s | 14 MB/s |
+
+- **Duration:** a frame is 256×256 pixels and carries about 96.7 KB of your file: 2.9 MB per second at 30 fps, so 1 GB takes 6 minutes. `estimate` tells the duration and the size.
+- **Cells:** with `--cells` each pixel stores 4 bits (one of 16 brightness levels), so a frame carries about 28,600 bytes of your file. With `--chroma` the color planes carry data too: +50% per frame.
+- **Older versions** of file2video cannot read a regular video of this version; use `--cells` for those. This version still reads all older videos.
 - **File size limit:** a single file must be just under 64 GiB (the AES-GCM limit).
 - **Disk space:** `encode` stages the ciphertext in a temporary file in the output directory, because the format stores the authentication tag before the ciphertext. Budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it.
-- **Speed:** encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
+- **Speed:** a regular video is mostly limited by the disk. With `--cells`, encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
 
 ## GPU acceleration
 
-`encode` uses the hardware H.264 encoder on your GPU by default. A small trial encode checks each candidate in order and the first working one is used; if none works, a notice is printed and the video is encoded on the CPU with `libx264` as before.
+Regular videos, `--online`, and the dense and robust stealth layers need no GPU. For `--cells` and block pairs, `encode` uses the hardware H.264 encoder on your GPU by default. A small trial encode checks each candidate in order and the first working one is used; if none works, a notice is printed and the video is encoded on the CPU with `libx264` as before.
 
 | System | Backends tried in order | Values for `--gpu` |
 | --- | --- | --- |
@@ -481,11 +492,11 @@ On Linux it also notices when your account may not use the GPU, and offers to ad
 
 ## Reliability and security
 
-- **Error correction:** Reed-Solomon (255 bytes per codeword) repairs up to half the parity count in corrupted bytes per codeword, which is 32 bytes at the default of 64. It repairs damaged pixels, not missing frames.
-- **The video is not a backup:** cropping, scaling, trimming, dropped frames or heavy re-encoding (for example by a video platform) can make recovery impossible. Keep the original file.
+- **Error correction:** Reed-Solomon (255 bytes per codeword) repairs up to half the parity count in corrupted bytes per codeword, which is 2 bytes for a regular video, 16 with `--cells` and 24 for the robust stealth layer. It repairs damaged pixels, not missing frames.
+- **The video is not a backup:** cropping, scaling, trimming, dropped frames or another compression (for example by a video platform) make recovery impossible, except with [`--online`](#videos-for-youtube-and-other-sites). Keep the original file.
 - **Encryption (default, optional with `--no-password`):** AES-256-GCM with a key from PBKDF2-HMAC-SHA256 (600,000 iterations by default) and a random salt and nonce per file. The original filename is encrypted along with the data. A wrong password or a damaged video fails authentication, and no output is written.
-- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy. The data is scrambled with a public key, because x264 damages runs of equal bytes (programs, disk images) beyond repair otherwise. Older versions cannot read these videos; videos from older versions still decode.
-- **What is not hidden:** the video visibly shows cells with 16 grey brightness levels, and its length reveals the approximate file size.
+- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy. The data is scrambled with a public key, because x264 damages runs of equal bytes (programs, disk images) in cells beyond repair otherwise. Older versions cannot read these videos; videos from older versions still decode.
+- **What is not hidden:** a regular video visibly shows coloured noise, and its length reveals the approximate file size.
 
 ## Build from source
 

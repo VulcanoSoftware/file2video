@@ -749,9 +749,10 @@ impl App {
                 &[(Style::Compact, "Compact"), (Style::Stealth, "Stealth")],
             );
             match create.style {
+                Style::Compact if create.online => hint(ui, "Looks like grey noise."),
                 Style::Compact => hint(
                     ui,
-                    "The smallest video, a little larger than your file. It looks like noise.",
+                    "The smallest and fastest: the video is about 2% larger than your file. It looks like noise.",
                 ),
                 Style::Stealth => {
                     hint(
@@ -810,21 +811,28 @@ impl App {
                 );
             }
         });
-        card(ui, "Optimise for", |ui| {
-            choices(
-                ui,
-                &mut create.goal,
-                &[
-                    (Goal::Smallest, "Smallest video"),
-                    (Goal::Balanced, "Balanced"),
-                    (Goal::Fastest, "Fastest"),
-                ],
-            );
-            hint(
-                ui,
-                "file2video measures what works best on this computer and remembers the result.",
-            );
-        });
+        // A compact video is always both the smallest and the fastest.
+        if create.style == Style::Stealth || create.online {
+            card(ui, "Optimise for", |ui| {
+                choices(
+                    ui,
+                    &mut create.goal,
+                    &[
+                        (Goal::Smallest, "Smallest video"),
+                        (Goal::Balanced, "Balanced"),
+                        (Goal::Fastest, "Fastest"),
+                    ],
+                );
+                hint(
+                    ui,
+                    if create.online {
+                        "Fastest takes about half the time and gives a larger video."
+                    } else {
+                        "file2video measures what works best on this computer and remembers the result."
+                    },
+                );
+            });
+        }
         card(ui, "Password (optional)", |ui| {
             password_field(
                 ui,

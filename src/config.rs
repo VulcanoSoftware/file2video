@@ -49,6 +49,7 @@ pub struct Config {
     pub gpu: Option<Gpu>,
     pub optimise: Option<Target>,
     pub online: Option<bool>,
+    pub cells: Option<bool>,
     pub stealth_intensity: Option<usize>,
     pub stealth_block: Option<usize>,
     pub stealth_dense: Option<bool>,
@@ -150,6 +151,9 @@ impl Config {
                         which()
                     );
                     config.stealth_block = Some(parsed as usize);
+                }
+                "cells" => {
+                    config.cells = Some(parse_bool(value).with_context(|| which().clone())?);
                 }
                 "online" => {
                     config.online = Some(parse_bool(value).with_context(|| which().clone())?);

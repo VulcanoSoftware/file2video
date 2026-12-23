@@ -13,6 +13,7 @@ mod config;
 mod crypto;
 mod details;
 mod diag;
+mod direct;
 mod download;
 mod driver;
 mod ecc;
@@ -269,7 +270,7 @@ struct Encoding {
     /// x264 speed/size preset (default: faster, or set by --compress, for the CPU fallback and GPU speed tiers).
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(config::PRESETS))]
     preset: Option<String>,
-    /// Reed-Solomon parity bytes per 255-byte codeword (default: 32, or set by --compress).
+    /// Reed-Solomon parity bytes per 255-byte codeword (default: 4; 32 with --cells).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=127))]
     ecc_symbols: Option<u8>,
     /// Store payload cells in the U and V chroma planes too (+50% capacity per
@@ -281,6 +282,11 @@ struct Encoding {
     /// faster to decode, 10x more cells for error correction to watch.
     #[arg(long, num_args(0..=1), default_missing_value = "true")]
     intra: Option<bool>,
+    /// Store cells that a video encoder compresses, like older versions did.
+    /// Those can read it, but the video is 1.6 times as large and slower.
+    /// Options such as --crf, --preset, --chroma and --intra imply this.
+    #[arg(long, num_args(0..=1), default_missing_value = "true")]
+    cells: Option<bool>,
     /// Automatically pick the best measured backend and frame mode for this
     /// machine (default: off, or set by the config file).
     #[arg(long, value_enum, value_name = "TARGET")]
@@ -294,6 +300,20 @@ impl Encoding {
     /// What to optimise for: an explicit flag wins over the config file.
     fn optimise_target(&self, config: &Config) -> Target {
         self.optimise.or(config.optimise).unwrap_or(Target::Off)
+    }
+
+    /// Whether to use cells instead of storing the bytes directly.
+    fn cells(&self, config: &Config, gpu: video::Gpu) -> bool {
+        self.cells.or(config.cells).unwrap_or(
+            self.crf.or(config.crf).is_some()
+                || self.preset.is_some()
+                || config.preset.is_some()
+                || self.compress.is_some()
+                || config.compress.is_some()
+                || self.chroma.or(config.chroma) == Some(true)
+                || self.intra.or(config.intra) == Some(true)
+                || !matches!(gpu, video::Gpu::Auto | video::Gpu::Off),
+        )
     }
 
     fn resolve(&self, config: &Config) -> Result<(video::Settings, usize, u32)> {
@@ -509,7 +529,12 @@ fn encode(
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
-    let (settings, parity, iterations) = options.resolve(ctx.config)?;
+    let (settings, mut parity, iterations) = options.resolve(ctx.config)?;
+    let direct = !options.cells(ctx.config, tools.gpu);
+    if direct {
+        let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
+        parity = chosen.map_or(direct::PARITY, usize::from);
+    }
     check_output(output)?;
     regular_file_len(fs::metadata(input)?)?;
     let file = File::open(input)?;
@@ -529,6 +554,35 @@ fn encode(
     } else {
         Some(password.get(true)?)
     };
+
+    if direct {
+        let size = direct::dimensions(settings.grid.width, settings.grid.height);
+        let frames = direct::frames(layout.words, size.0, size.1);
+        if !ctx.quiet {
+            let what = if no_password {
+                format!("Storing {plain_size} bytes without a password (integrity hash only)")
+            } else {
+                format!("Encrypting {plain_size} bytes")
+            };
+            eprintln!("{what}; writing {frames} video frames (bytes as pixels).");
+        }
+        let dir = parent(output);
+        let (header, mut staged) = stage_stream(
+            metadata.as_slice().chain(file),
+            plain_size,
+            password.as_ref().map(|password| (password, iterations)),
+            dir,
+        )?;
+        drop(password);
+        staged.rewind()?;
+        details::begin(Some(plain_size - metadata.len() as u64));
+        details::show("Encoder", "none needed, the bytes are the pixels");
+        let start = header.bytes();
+        let stream = start.as_slice().chain(&mut staged);
+        let written = direct::encode(tools, size, settings.fps, parity, layout, dir, stream)?;
+        publish(written, output)?;
+        return Ok(frames);
+    }
 
     let mut tools = tools.clone();
     let original_gpu = tools.gpu;
@@ -1538,6 +1592,11 @@ fn decode(
         tools.dimensions(input)?
     };
     details::begin(None);
+    if let Some(done) = decode_direct(
+        tools, input, output, password, &options, width, height, dir, is_dir,
+    )? {
+        return Ok(done);
+    }
     match decode_regular(
         tools, input, output, password, &options, width, height, dir, is_dir,
     ) {
@@ -1559,6 +1618,43 @@ fn decode(
         }
         result => result,
     }
+}
+
+/// Restores a file whose bytes are the pixels; `None` for other formats.
+#[allow(clippy::too_many_arguments)]
+fn decode_direct(
+    tools: &video::Tools,
+    input: &Path,
+    output: &Path,
+    password: &Password,
+    options: &DecodeOptions,
+    width: usize,
+    height: usize,
+    dir: &Path,
+    is_dir: bool,
+) -> Result<Option<PathBuf>> {
+    let mut process = tools.decode(input)?;
+    let pipe = process
+        .child
+        .stdout
+        .take()
+        .context("missing FFmpeg stdout")?;
+    let Some(mut reader) = direct::Reader::open(video::Prefetch::new(pipe), width, height)? else {
+        return Ok(None);
+    };
+    let (parity, words) = (reader.parity(), reader.words());
+    let codec = ecc::Codec::new(parity);
+    let mut stream = codec.reader(&mut reader, words * (255 - parity) as u64);
+    let mut ecc_header = [0; ECC_SIZE];
+    stream.read_exact(&mut ecc_header)?;
+    let protected = ECC_SIZE as u64 + words * 255;
+    let layout = Layout::parse(&ecc_header, parity, protected, true)?;
+    let (tmp, name) = decrypt_staged(stream, layout, password, dir)?;
+    drop(reader);
+    drop(process);
+    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
+    publish(tmp, &destination)?;
+    Ok(Some(destination))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,6 +1883,9 @@ fn destination_for(
 }
 
 fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) -> Result<()> {
+    if !options.cells(ctx.config, tools.gpu) {
+        return estimate_direct(input, &options, ctx);
+    }
     let target = options.optimise_target(ctx.config);
     let mut optimise_note: Option<String> = None;
     if target != Target::Off {
@@ -1854,6 +1953,34 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
     if let Some(note) = optimise_note {
         println!("{note}");
     }
+    Ok(())
+}
+
+fn estimate_direct(input: &Path, options: &Encoding, ctx: &Ctx) -> Result<()> {
+    let (settings, _, _) = options.resolve(ctx.config)?;
+    let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
+    let parity = chosen.map_or(direct::PARITY, usize::from);
+    let size = regular_file_len(fs::metadata(input)?)?;
+    let metadata = format::metadata(input, size)?.len() as u64;
+    let encrypted = size
+        .checked_add(metadata + CRYPTO_SIZE as u64)
+        .context("input size overflow")?;
+    let layout = Layout::compact(encrypted, parity)?;
+    let (width, height) = direct::dimensions(settings.grid.width, settings.grid.height);
+    let frames = direct::frames(layout.words, width, height);
+    println!("Input:            {size} bytes");
+    println!("Encrypted:        {} bytes", layout.encrypted);
+    println!("Video:            {width}x{height} pixels, bytes as pixels");
+    println!("Frames:           {frames}");
+    println!(
+        "Duration:         {:.2} seconds at {} fps",
+        frames as f64 / f64::from(settings.fps),
+        settings.fps
+    );
+    println!(
+        "MP4 file size:    about {} bytes",
+        direct::video_bytes(frames, width, height)
+    );
     Ok(())
 }
 
@@ -1981,6 +2108,7 @@ fn run_matrix(
             measuring.step(rows.len() + 1, steps);
             let mut bench = base.clone();
             bench.optimise = Some(Target::Off);
+            bench.cells = Some(true);
             bench.intra = Some(intra);
             bench.chroma = Some(chroma);
             bench.crf = None;

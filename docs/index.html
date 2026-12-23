@@ -185,7 +185,7 @@ fps = 30
       </div>
       <div>
         <label for="ecc_symbols"><b>ecc_symbols</b> — Reed-Solomon parity per codeword (1–127)</label>
-        <input type="number" id="ecc_symbols" placeholder="32" min="1" max="127" step="1">
+        <input type="number" id="ecc_symbols" placeholder="4" min="1" max="127" step="1">
       </div>
     </div>
     <div class="row">
@@ -212,6 +212,10 @@ fps = 30
         <label for="stealth_block"><b>stealth_block</b> — modulation block size (even px, 2–16)</label>
         <input type="number" id="stealth_block" placeholder="4" min="2" max="16" step="2">
       </div>
+    </div>
+    <div class="check">
+      <input type="checkbox" id="cells">
+      <span><b>cells</b> — store cells that a video encoder compresses, which older versions can read; about 1.65 times the size of the file instead of 1.02, and slower. Setting crf, preset, compress, chroma, intra or a GPU implies this</span>
     </div>
     <div class="check">
       <input type="checkbox" id="online">
@@ -290,23 +294,13 @@ fps = 30
         in the advice panel and you can still tune every argument yourself below. None of the files you
         pick here leave your browser &#8212; all estimation is client-side JavaScript.</p>
       <div class="slider-row">
-        <label for="b-priority-size"><b>Small file size</b></label>
-        <input type="range" id="b-priority-size" min="0" max="10" step="1" value="5">
-        <output id="b-priority-size-out">5</output>
-      </div>
-      <div class="slider-row">
-        <label for="b-priority-speed"><b>Fast encode + decode</b></label>
-        <input type="range" id="b-priority-speed" min="0" max="10" step="1" value="5">
-        <output id="b-priority-speed-out">5</output>
-      </div>
-      <div class="slider-row">
         <label for="b-priority-robust"><b>Re-encode / error robustness</b></label>
         <input type="range" id="b-priority-robust" min="0" max="10" step="1" value="5">
         <output id="b-priority-robust-out">5</output>
       </div>
       <label for="b-stealth-toggle"><b>Stealth mode &#8212; hide the file in a background video?</b></label>
       <select id="b-stealth-toggle">
-        <option value="off">no &#8212; regular cell format (smallest)</option>
+        <option value="off">no &#8212; regular video (smallest and fastest)</option>
         <option value="on">yes &#8212; stealth layer over a background video</option>
       </select>
       <p class="hint">Stealth camouflages the data as faint luma noise over footage you provide, but the
@@ -373,6 +367,10 @@ fps = 30
             <input type="number" id="b-fps" placeholder="30" min="1" max="60" step="1">
           </div>
           <div class="check">
+            <input type="checkbox" id="b-cells">
+            <span><b>--cells</b> &#8212; compress cells with a video encoder, for older versions: 1.65&#215; the file instead of 1.02&#215; and slower. --crf, --preset, --compress, --chroma, --intra and a GPU imply this</span>
+          </div>
+          <div class="check">
             <input type="checkbox" id="b-chroma">
             <span><b>--chroma</b> &#8212; also use the U/V planes: +50&#37; capacity per frame, ~33&#37; fewer frames, same MP4 size</span>
           </div>
@@ -409,7 +407,7 @@ fps = 30
           </div>
           <div>
             <label for="b-ecc"><b>--ecc-symbols</b> &#8212; Reed-Solomon parity per 255-byte codeword (1&#8211127)</label>
-            <input type="number" id="b-ecc" placeholder="32" min="1" max="127" step="1">
+            <input type="number" id="b-ecc" placeholder="4" min="1" max="127" step="1">
           </div>
         </div>
       </fieldset>
@@ -526,7 +524,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "cells"];
 
   const el = (id) => document.getElementById(id);
 
@@ -591,7 +589,7 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "cells"];
   const SELECT_ALIASES = {
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },
