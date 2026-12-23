@@ -51,6 +51,7 @@ The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such
 Double-click `file2video` (or start it without arguments) to use it without a terminal:
 
 - **Create a video:** drop a file on the window, choose *Compact* (smallest video, looks like noise) or *Stealth* (hidden in a video you choose) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
+- **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder; FFmpeg is downloaded when it is missing.
@@ -98,6 +99,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
 | `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. |
+| `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
@@ -165,7 +167,7 @@ Without `--stealth-dense` the data can survive another video encoder. Measured w
 - Every frame is a key frame. Predicting one noisy frame from another made the video both larger and more fragile. The quality is fixed (`--crf` sets the QP), and 48 parity symbols are the default.
 - It needs FFmpeg with `libx264`. An explicit GPU encoder, `--stealth-block`, or a very small video (under 711 blocks of 8×8 pixels) gives [block pairs](#block-pairs) instead. Older versions of file2video cannot read this layer. This version still reads all older videos.
 
-**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 32 and at a fixed QP of 40, slightly beyond the old block pairs. It did **not** come back from CRF 34 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that. What helps most is a lower frame rate, because it leaves more bits for every frame:
+**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 32 and at a fixed QP of 40, slightly beyond the old block pairs. It did **not** come back from CRF 34 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that; [`--online`](#videos-for-youtube-and-other-sites) is made for those. With this layer, what helps most is a lower frame rate, because it leaves more bits for every frame:
 
 | Settings at 720p | H.264 at 8 Mbit/s | 5 Mbit/s | 2.5 Mbit/s | 1.5 Mbit/s | VP9 at 5 Mbit/s |
 | --- | --- | --- | --- | --- | --- |
@@ -188,6 +190,46 @@ This layer of earlier versions stores data in brightness differences between nei
 - Supported but overridden by explicit flags: `--chroma`/`--intra`, when passed, restrict the candidates to those that honour them.
 - `estimate` shows which configuration `--optimise` would pick on this machine; it only reads the calibration file and never benchmarks.
 - Encoding failures are retried once: when a configuration that `--optimise` selected turns out to fail (mid-encode FFmpeg errors do exist, see the AMF chroma note at [GPU acceleration](#gpu-acceleration)), the tool prints a warning and finishes the encode with your configured settings.
+
+## Videos for YouTube and other sites
+
+YouTube, social media and chat apps compress every video again, often to one or two megabits per second. That destroys the normal kinds of video. `--online` makes one that survives:
+
+```sh
+./file2video encode notes.zip upload.mp4 --online                             # grey noise, holds the most
+./file2video encode notes.zip upload.mp4 --online --stealth gameplay.mp4      # hidden in a video
+./file2video decode downloaded.webm notes.zip                                 # MP4, WebM or MKV, any size
+```
+
+Download the video at the highest quality you can get. **Always try a small file first:** upload it, download it and restore it before you rely on it.
+
+| At 1080p | Data per second | 1 MB takes | Video size |
+| --- | --- | --- | --- |
+| `--online` | 35 KB | 29 seconds | about 18x the file |
+| `--online --stealth` | 21 KB | 48 seconds | about 30 to 50x the file |
+
+This is slow and large, so it suits documents and small archives, not gigabytes. YouTube accepts 12 hours of video at most, which is about 1.5 GB or 0.9 GB.
+
+**What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
+
+| Compressed again as | |
+| --- | --- |
+| H.264 in one size | 1 Mbit/s and 0.7 Mbit/s |
+| VP9 (WebM) and AV1 | lowest useful quality (CRF 58 and 60) |
+| Scaled to 480p, then restored | 0.6 Mbit/s |
+| Scaled to 360p, then restored | 0.4 Mbit/s |
+| Scaled up to 1080p | 2 Mbit/s |
+| Other frame rates (15, 25 and 60 fps), missing frames | yes |
+| Other brightness and contrast | yes |
+
+At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
+
+**How it works.** The pattern consists of the longest waves in every 8×8 block (five, or three over a background), which are the last thing a video encoder throws away. It stands still for about a quarter of a second, and so does the background: a still picture costs a website almost no bits. The decoder adds up all frames of a picture and weighs every bit by how certain it is. An error-correcting code that doubles the data (LDPC, the kind that satellite TV uses) repairs about one wrong bit in ten, and Reed-Solomon guards the rest. Every picture has a number, so missing or repeated frames do no harm.
+
+- `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
+- The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720; `--width` and `--height` choose another one. The smallest is 640×360.
+- `--optimise fastest` encodes about 1.7 times as fast and makes the video about a quarter larger. The CPU does the work unless you choose a `--gpu`.
+- `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 
 ## Stealth mode
 
@@ -250,7 +292,8 @@ Example: a video that has the best chance on a site with a low bitrate:
 Rules of thumb:
 
 - The video stays as it is (a disk, a USB stick, a file transfer): use `--stealth-dense`.
-- The video is compressed again: leave `--stealth-dense` off, raise the intensity, and lower `--fps` when the bitrate is low. Try a small file first.
+- The video goes to YouTube, a chat app or another site: use [`--online`](#videos-for-youtube-and-other-sites). Try a small file first.
+- The video is compressed again at good quality: leave `--stealth-dense` off and raise the intensity.
 - The layer's visibility is proportional to the intensity; some visible fine noise over the footage is expected and harmless at higher settings.
 
 Limitations:
@@ -325,6 +368,7 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `stealth_intensity` | 5–50 (25) | Stealth mode only: the data layer's outer luma level, see [Stealth mode](#stealth-mode). |
 | `stealth_block` | even 2–16 (4) | Stealth mode only: modulation block size in pixels. |
 | `stealth_dense` | `on`/`off` (off) | Stealth mode only: the [dense layer](#the-dense-layer). |
+| `online` | `on`/`off` (off) | Make videos that survive YouTube and other sites, like `--online`. |
 | `stealth_gaps` | `on`/`off` (off) | With `stealth_dense`: leave every eighth frame without data, for a smaller video that flickers. |
 | `stealth_no_audio` | `on`/`off` (off) | Stealth mode only: leave the background's audio out of the output instead of muxing it as AAC. |
 
@@ -347,7 +391,7 @@ pbkdf2_iterations = 600000
 
 The calibration database has its own file, `file2video-calibration.conf`, also in the working directory by default; move it with `--calibration <PATH>`. Neither file contains secrets.
 
-*Note on encryption:* encoding is password-protected by default (AES-256-GCM + PBKDF2) because the videos are designed to travel through YouTube and similar platforms. Pass `--no-password` to store the file unencrypted (SHA-256 integrity check only); there is deliberately no `password =` value in the configuration file, so passwords never end up on disk by accident. `pbkdf2_iterations` remains the tuning knob for the work factor. Everything else in the configuration file is optional.
+*Note on encryption:* encoding is password-protected by default (AES-256-GCM + PBKDF2) because the videos may end up on platforms such as YouTube (made with [`--online`](#videos-for-youtube-and-other-sites)). Pass `--no-password` to store the file unencrypted (SHA-256 integrity check only); there is deliberately no `password =` value in the configuration file, so passwords never end up on disk by accident. `pbkdf2_iterations` remains the tuning knob for the work factor. Everything else in the configuration file is optional.
 
 ## Diagnostics
 

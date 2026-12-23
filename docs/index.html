@@ -214,6 +214,10 @@ fps = 30
       </div>
     </div>
     <div class="check">
+      <input type="checkbox" id="online">
+      <span><b>online</b> — videos that survive YouTube and other sites that compress them again; holds much less per second, with or without a background</span>
+    </div>
+    <div class="check">
       <input type="checkbox" id="stealth_dense">
       <span><b>stealth_dense</b> — a several times smaller and faster stealth video, for videos that are not compressed again (so not for YouTube or chat apps)</span>
     </div>
@@ -302,7 +306,7 @@ fps = 30
       </div>
       <label for="b-stealth-toggle"><b>Stealth mode &#8212; hide the file in a background video?</b></label>
       <select id="b-stealth-toggle">
-        <option value="off">no &#8212; regular cell format (smallest, most robust)</option>
+        <option value="off">no &#8212; regular cell format (smallest)</option>
         <option value="on">yes &#8212; stealth layer over a background video</option>
       </select>
       <p class="hint">Stealth camouflages the data as faint luma noise over footage you provide, but the
@@ -431,6 +435,13 @@ fps = 30
         </div>
       </fieldset>
       <fieldset>
+        <legend>Websites</legend>
+        <div class="check">
+          <input type="checkbox" id="b-online">
+          <span><b>--online</b> &#8212; survives YouTube and other sites that compress videos again; holds much less per second</span>
+        </div>
+      </fieldset>
+      <fieldset>
         <legend>Stealth (only with --stealth)</legend>
         <div class="flags">
           <div>
@@ -515,7 +526,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online"];
 
   const el = (id) => document.getElementById(id);
 
@@ -580,7 +591,7 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online"];
   const SELECT_ALIASES = {
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },

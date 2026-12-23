@@ -18,7 +18,7 @@ use crate::format::{
     validate_resolution,
 };
 use crate::lattice;
-use crate::video::{Encoder, Gpu, Progress, Tools, local_path};
+use crate::video::{Encoder, Gpu, Process, Progress, Tools, local_path};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -26,6 +26,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::NamedTempFile;
+
+pub const NOT_STEALTH: &str =
+    "not a stealth file2video video; the sync markers or transport header do not match";
 
 /// Pixels per modulation block; every data symbol occupies a pair of two
 /// horizontally adjacent blocks. This is the default; `--stealth-block`
@@ -287,9 +290,6 @@ impl Geometry {
 /// Fixed stealth encoding settings resolved from the CLI and config file.
 pub struct StealthSettings {
     pub layer: Layer,
-    /// The background is resampled to the layer's size; encoding skips the
-    /// (identity) scale filter when the background already matches.
-    pub rescale: bool,
     pub fps: u8,
     pub crf: u8,
     pub preset: String,
@@ -881,34 +881,7 @@ pub(crate) fn encode<R: Read + Send>(
     let fps = settings.fps.to_string();
     let size = format!("{width}x{height}");
 
-    let mut read_cmd = Command::new(&tools.ffmpeg);
-    read_cmd
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(["-stream_loop", "-1", "-i"])
-        .arg(local_path(background))
-        .args([
-            "-vf",
-            &if settings.rescale {
-                format!("scale={width}:{height}:flags=bicubic,setsar=1")
-            } else {
-                "setsar=1".to_owned()
-            },
-            "-r",
-            &fps,
-        ])
-        .args(tools.frame_sync_cfr_args()?)
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
-    let mut bg_process = tools.spawn(read_cmd)?;
-    let bg_frames = BgFrames::start(
-        bg_process
-            .child
-            .stdout
-            .take()
-            .context("missing FFmpeg stdout")?,
-        frame_len(layer.size()),
-    );
+    let background_frames = Background::start(tools, background, (width, height), &fps)?;
 
     let encoder = if matches!(layer, Layer::Lattice(_)) {
         // Only x264 has the settings this layer depends on.
@@ -994,7 +967,12 @@ pub(crate) fn encode<R: Read + Send>(
         .stdout(Stdio::null());
     let mut process = tools.spawn(cmd)?;
     let pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
-    let mut writer = Writer::start(pipe, bg_frames, layer, Progress::new("Encode", frames));
+    let mut writer = Writer::start(
+        pipe,
+        background_frames.frames,
+        layer,
+        Progress::new("Encode", frames),
+    );
     let outcome = (|| -> Result<u64> {
         let codec = ecc::Codec::new(settings.parity);
         writer.push(&MARKER)?;
@@ -1010,14 +988,58 @@ pub(crate) fn encode<R: Read + Send>(
     let sent = match outcome {
         Ok(sent) => sent,
         Err(error) => {
-            drop(bg_process);
+            drop(background_frames.process);
             return Err(process.explain(error));
         }
     };
-    drop(bg_process);
+    drop(background_frames.process);
     process.finish()?;
     ensure!(sent >= 1, "no stealth frames were written");
     Ok(tmp)
+}
+
+/// The frames of a video that starts again whenever it ends.
+pub(crate) struct Background {
+    frames: BgFrames,
+    process: Process,
+}
+
+impl Background {
+    pub(crate) fn start(
+        tools: &Tools,
+        path: &Path,
+        (width, height): (usize, usize),
+        fps: &str,
+    ) -> Result<Self> {
+        let mut command = tools.command();
+        command
+            .args(["-stream_loop", "-1", "-i"])
+            .arg(local_path(path))
+            .arg("-vf")
+            .arg(format!("scale={width}:{height}:flags=bicubic,setsar=1"))
+            .args(["-r", fps])
+            .args(tools.frame_sync_cfr_args()?)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut process = tools.spawn(command)?;
+        let pipe = process
+            .child
+            .stdout
+            .take()
+            .context("missing FFmpeg stdout")?;
+        Ok(Self {
+            frames: BgFrames::start(pipe, frame_len((width, height))),
+            process,
+        })
+    }
+
+    /// Puts the next frame in `frame`, whose memory is used again.
+    pub(crate) fn next(&mut self, frame: &mut Vec<u8>) -> Result<()> {
+        let next = self.frames.next()?;
+        self.frames.recycle(std::mem::replace(frame, next));
+        Ok(())
+    }
 }
 
 /// Prefetches background frames on a dedicated worker thread so the raw
@@ -1533,10 +1555,7 @@ impl<R: Read> Reader<R> {
             }
             // Complete openings that do not match eliminate their candidate.
             alive.retain(|(_, _, _, buffer)| buffer.len() < OPENING_BYTES);
-            ensure!(
-                !alive.is_empty(),
-                "not a stealth file2video video; the sync markers or transport header do not match"
-            );
+            ensure!(!alive.is_empty(), NOT_STEALTH);
             pipe.read_exact(&mut image)
                 .map_err(|error| anyhow::anyhow!("no complete frame from FFmpeg: {error}"))?;
             raster.scan(&image[..luma], width, height);

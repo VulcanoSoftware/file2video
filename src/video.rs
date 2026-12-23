@@ -332,8 +332,8 @@ impl Tools {
                 "error",
                 "-protocol_whitelist",
                 "file",
-                "-f",
-                "mov",
+                "-format_whitelist",
+                FORMATS,
                 "-select_streams",
                 "v:0",
                 "-show_entries",
@@ -638,6 +638,16 @@ impl Tools {
     }
 
     pub fn decode(&self, input: &Path) -> Result<Process> {
+        self.decode_scaled(input, None, None)
+    }
+
+    /// Decodes a video, or only its first `frames` frames, at another size.
+    pub fn decode_scaled(
+        &self,
+        input: &Path,
+        size: Option<(usize, usize)>,
+        frames: Option<usize>,
+    ) -> Result<Process> {
         let frame_sync = self.frame_sync_args()?;
         let mut cmd = self.command();
         cmd.args([
@@ -646,8 +656,8 @@ impl Tools {
             "-threads",
             &self.threads.to_string(),
             "-noautorotate",
-            "-f",
-            "mov",
+            "-format_whitelist",
+            FORMATS,
             "-i",
         ])
         .arg(local_path(input))
@@ -667,10 +677,16 @@ impl Tools {
             "rawvideo",
             "-pix_fmt",
             "yuv420p",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+        ]);
+        if let Some((width, height)) = size {
+            cmd.args(["-vf", &format!("scale={width}:{height}:flags=bicubic")]);
+        }
+        if let Some(frames) = frames {
+            cmd.args(["-frames:v", &frames.to_string()]);
+        }
+        cmd.arg("pipe:1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
         self.spawn(cmd)
     }
 
@@ -703,7 +719,7 @@ impl Tools {
         })
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .stderr(Stdio::inherit());
@@ -947,6 +963,9 @@ impl Stream {
     }
 }
 
+/// The containers that may hold a video: those of file2video and of websites.
+const FORMATS: &str = "mov,matroska,webm";
+
 pub struct Progress {
     label: &'static str,
     interval: Instant,
@@ -965,6 +984,10 @@ impl Progress {
             enabled: io::stderr().is_terminal(),
             total,
         }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
     }
 
     /// Reports a finished frame; fails when the window cancelled the job.
@@ -1000,7 +1023,7 @@ impl Progress {
     }
 }
 
-fn human_duration(seconds: u64) -> String {
+pub fn human_duration(seconds: u64) -> String {
     let (minutes, seconds) = (seconds / 60, seconds % 60);
     if minutes >= 60 {
         format!("{}h{:02}m{:02}s", minutes / 60, minutes % 60, seconds)

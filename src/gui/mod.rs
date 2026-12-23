@@ -438,6 +438,8 @@ struct Create {
     background: Option<PathBuf>,
     intensity: u8,
     robust: bool,
+    /// Survive websites such as YouTube.
+    online: bool,
     /// Leave some frames without data.
     gaps: bool,
     sound: bool,
@@ -478,13 +480,16 @@ impl Create {
         if self.password.is_empty() {
             arguments.push("--no-password".into());
         }
+        if self.online {
+            arguments.push("--online".into());
+        }
         if self.style == Style::Stealth {
             arguments.extend(["--stealth".into(), self.background.as_ref()?.into()]);
             arguments.extend([
                 "--stealth-intensity".into(),
                 self.intensity.to_string().into(),
             ]);
-            if !self.robust {
+            if !self.robust && !self.online {
                 arguments.push("--stealth-dense".into());
                 if self.gaps {
                     arguments.push("--stealth-gaps".into());
@@ -544,6 +549,7 @@ impl App {
                 background: None,
                 intensity: 40,
                 robust: false,
+                online: false,
                 gaps: false,
                 sound: true,
                 goal: Goal::Balanced,
@@ -771,17 +777,37 @@ impl App {
                     );
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
                     ui.add_enabled(
-                        !create.robust,
+                        !create.robust && !create.online,
                         egui::Checkbox::new(
                             &mut create.gaps,
                             "Smaller video, but the pattern flickers",
                         ),
                     );
-                    ui.checkbox(
-                        &mut create.robust,
-                        "Extra robust, for videos that are compressed again (about 4 times as large)",
+                    ui.add_enabled(
+                        !create.online,
+                        egui::Checkbox::new(
+                            &mut create.robust,
+                            "Extra robust, for light compression (about 4 times as large)",
+                        ),
                     );
                 }
+            }
+            ui.checkbox(
+                &mut create.online,
+                "Survives YouTube and other sites that compress videos",
+            );
+            if create.online {
+                hint(
+                    ui,
+                    match create.style {
+                        Style::Compact => {
+                            "For small files: every MB takes about half a minute of video and 18 MB."
+                        }
+                        Style::Stealth => {
+                            "For small files: every MB takes about 50 seconds of 1080p video and 40 MB. The background moves about 4 times per second."
+                        }
+                    },
+                );
             }
         });
         card(ui, "Optimise for", |ui| {
@@ -1244,7 +1270,8 @@ mod tests {
         app.create.background = Some(dir.join("game.mp4"));
         for style in [Style::Compact, Style::Stealth] {
             for goal in [Goal::Smallest, Goal::Balanced, Goal::Fastest] {
-                for flag in [false, true] {
+                for (flag, online) in [(false, false), (true, false), (false, true), (true, true)] {
+                    app.create.online = online;
                     app.create.style = style;
                     app.create.goal = goal;
                     app.create.robust = flag;
@@ -1254,6 +1281,7 @@ mod tests {
                     let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
                     assert!(!arguments.contains(&"secret".into()));
                     assert_eq!(arguments.contains(&"--no-password".into()), !flag);
+                    assert_eq!(arguments.contains(&"--online".into()), online);
                     let program = OsString::from("file2video");
                     crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
                 }

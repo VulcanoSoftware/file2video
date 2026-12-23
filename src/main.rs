@@ -19,9 +19,11 @@ mod ecc;
 mod format;
 mod gui;
 mod lattice;
+mod ldpc;
 #[cfg(target_os = "linux")]
 mod linux;
 mod log;
+mod online;
 mod stealth;
 mod video;
 mod worker;
@@ -114,6 +116,11 @@ enum Operation {
         password: Password,
         #[command(flatten)]
         settings: Encoding,
+        /// Make a video that survives websites which compress it again, such
+        /// as YouTube. It is long and holds much less per second. Works with
+        /// and without --stealth.
+        #[arg(long, conflicts_with_all = ["stealth_block", "stealth_dense", "stealth_gaps", "chroma", "intra"])]
+        online: bool,
         /// Hide the data as a faint differential-luma layer over this
         /// background video; decoding is blind and does not need it again
         /// (see the README, "Stealth mode").
@@ -658,6 +665,139 @@ fn write_video<R: Read + Send>(
         Ok(tmp)
     })()
 }
+/// Encodes a video for websites, over a background or over grey.
+#[allow(clippy::too_many_arguments)]
+fn encode_online(
+    tools: &video::Tools,
+    input: &Path,
+    output: &Path,
+    layer: Option<StealthLayer>,
+    password: Password,
+    no_password: bool,
+    options: Encoding,
+    ctx: &Ctx,
+) -> Result<u64> {
+    let config = ctx.config;
+    let background = layer.map(|layer| layer.background);
+    let plain = background.is_none();
+    let chosen = options
+        .width
+        .or(config.width)
+        .zip(options.height.or(config.height));
+    let (width, height) = match (chosen, background) {
+        (Some(size), _) => size,
+        (None, Some(background)) => {
+            let (width, height) = tools
+                .dimensions(background)
+                .context("could not probe the stealth background video")?;
+            online::standard_size(width, height)
+        }
+        (None, None) => (1920, 1080),
+    };
+    let intensity = layer
+        .and_then(|layer| layer.intensity.map(usize::from))
+        .or(config.stealth_intensity)
+        .filter(|_| !plain)
+        .map(u8::try_from)
+        .transpose()
+        .context("--stealth-intensity out of range")?
+        .unwrap_or(online::INTENSITY);
+    let fps = options.fps.or(config.fps).unwrap_or(30);
+    let parity = options
+        .ecc_symbols
+        .or(config.ecc_symbols)
+        .unwrap_or(online::PARITY);
+    // Faster presets need more bits for the same strength.
+    let (preset, crf) = match options.optimise_target(config) {
+        Target::Fastest => ("superfast", online::FAST_CRF),
+        _ => ("faster", online::CRF),
+    };
+    let crf = options.crf.or(config.crf).unwrap_or(crf);
+    let preset = options
+        .preset
+        .clone()
+        .or_else(|| config.preset.clone())
+        .unwrap_or_else(|| preset.to_owned());
+    let iterations = options
+        .pbkdf2_iterations
+        .or(config.pbkdf2_iterations)
+        .unwrap_or(600_000);
+    check_output(output)?;
+    regular_file_len(fs::metadata(input)?)?;
+    let file = File::open(input)?;
+    let size = regular_file_len(file.metadata()?)?;
+    let metadata = format::metadata(input, size)?;
+    let plain_size = size
+        .checked_add(metadata.len() as u64)
+        .context("input size overflow")?;
+    let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
+    let header = online::Header {
+        width,
+        height,
+        plain,
+        intensity,
+        hold: online::hold(fps),
+        parity,
+        words: layout.words,
+    };
+    header.check()?;
+    let password = if no_password {
+        None
+    } else {
+        Some(password.get(true)?)
+    };
+    let dir = parent(output);
+    let (crypto_header, mut staged) = stage_stream(
+        metadata.as_slice().chain(file),
+        plain_size,
+        password.as_ref().map(|password| (password, iterations)),
+        dir,
+    )?;
+    drop(password);
+    let frames = header.frames();
+    if !ctx.quiet {
+        eprintln!(
+            "Encoding {size} bytes for websites at {width}x{height}, {fps} fps, {}; writing {frames} frames ({}).",
+            match background {
+                Some(background) =>
+                    format!("over {} at intensity {intensity}", background.display()),
+                None => "without a background".to_owned(),
+            },
+            video::human_duration(frames.div_ceil(u64::from(fps)))
+        );
+    }
+    // The pattern hardly changes, so a processor is fast enough, and x264
+    // makes far smaller videos than a GPU at this quality.
+    let gpu = match tools.gpu {
+        video::Gpu::Auto if tools.has_encoder("libx264") => video::Gpu::Off,
+        gpu => gpu,
+    };
+    staged.rewind()?;
+    details::begin(Some(size));
+    let start = crypto_header.bytes();
+    let keep_audio =
+        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
+    let written = online::encode(
+        &video::Tools {
+            gpu,
+            ..tools.clone()
+        },
+        &online::Settings {
+            header,
+            background,
+            fps,
+            crf,
+            preset,
+            audio: keep_audio,
+        },
+        layout,
+        dir,
+        start.as_slice().chain(&mut staged),
+    )?;
+    publish(written, output)?;
+    Ok(frames)
+}
+
 /// The stealth options of `encode`, before the config defaults apply.
 #[derive(Clone, Copy)]
 struct StealthLayer<'a> {
@@ -892,7 +1032,6 @@ fn encode_stealth(
             background,
             &stealth::StealthSettings {
                 layer: data_layer,
-                rescale: width != bg_width || height != bg_height,
                 fps,
                 crf: encoder.crf,
                 preset: encoder.preset.clone(),
@@ -1404,9 +1543,19 @@ fn decode(
     ) {
         Err(error) if error.to_string().contains(NOT_A_FILE2VIDEO_VIDEO) => {
             eprintln!("Not a regular file2video video; trying the stealth decoder...");
-            decode_stealth(
+            match decode_stealth(
                 tools, input, output, password, &options, width, height, dir, is_dir,
-            )
+            ) {
+                Err(error) if error.to_string().contains(stealth::NOT_STEALTH) => {
+                    let Some(header) = online::detect(tools, input, width, height)? else {
+                        return Err(error);
+                    };
+                    decode_online(
+                        tools, input, output, password, &options, header, dir, is_dir,
+                    )
+                }
+                result => result,
+            }
         }
         result => result,
     }
@@ -1502,6 +1651,53 @@ fn decode_stealth(
 /// Validates and stages the plaintext from an ECC reader; the reader must
 /// already sit at the first codeword byte. The 128-byte video header says
 /// whether the bytes that follow are still to be decrypted.
+#[allow(clippy::too_many_arguments)]
+fn decode_online(
+    tools: &video::Tools,
+    input: &Path,
+    output: &Path,
+    password: &Password,
+    options: &DecodeOptions,
+    header: online::Header,
+    dir: &Path,
+    is_dir: bool,
+) -> Result<PathBuf> {
+    eprintln!(
+        "Found a video for websites, made at {}x{}.",
+        header.width, header.height
+    );
+    let size = Some((header.width, header.height));
+    let mut process = tools.decode_scaled(input, size, None)?;
+    let pipe = process
+        .child
+        .stdout
+        .take()
+        .context("missing FFmpeg stdout")?;
+    let mut reader = online::Reader::new(video::Prefetch::new(pipe), header);
+    let parity = usize::from(header.parity);
+    let codec = ecc::Codec::new(parity);
+    let restored = (|| {
+        let plain = u64::from(header.words) * (255 - parity) as u64;
+        let mut stream = codec.reader(&mut reader, plain);
+        let mut ecc_header = [0; ECC_SIZE];
+        stream.read_exact(&mut ecc_header)?;
+        let layout = Layout::parse(&ecc_header, parity, header.protected(), true)?;
+        decrypt_staged(stream, layout, password, dir)
+    })();
+    if reader.broken() > 0 {
+        eprintln!(
+            "Warning: {} parts of the video were too damaged for the first error correction.",
+            reader.broken()
+        );
+    }
+    let (tmp, name) = restored?;
+    drop(reader);
+    drop(process);
+    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
+    publish(tmp, &destination)?;
+    Ok(destination)
+}
+
 fn decrypt_staged<R: ecc::Reread>(
     mut reader: ecc::Reader<'_, R>,
     layout: Layout,
@@ -2066,6 +2262,7 @@ fn run() -> Result<()> {
             no_password,
             password,
             settings,
+            online,
             stealth,
             stealth_block,
             stealth_intensity,
@@ -2073,19 +2270,31 @@ fn run() -> Result<()> {
             stealth_gaps,
             stealth_no_audio,
         } => {
-            let frames = match stealth {
-                Some(background) => encode_stealth(
+            let layer = stealth.as_deref().map(|background| StealthLayer {
+                background,
+                block: stealth_block,
+                intensity: stealth_intensity,
+                dense: stealth_dense,
+                gaps: stealth_gaps,
+                no_audio: stealth_no_audio,
+            });
+            let online = online || config.online == Some(true);
+            let frames = match layer {
+                layer if online => encode_online(
                     &tools,
                     &input,
                     &output,
-                    StealthLayer {
-                        background: &background,
-                        block: stealth_block,
-                        intensity: stealth_intensity,
-                        dense: stealth_dense,
-                        gaps: stealth_gaps,
-                        no_audio: stealth_no_audio,
-                    },
+                    layer,
+                    password,
+                    no_password,
+                    settings,
+                    &ctx,
+                )?,
+                Some(layer) => encode_stealth(
+                    &tools,
+                    &input,
+                    &output,
+                    layer,
                     password,
                     no_password,
                     settings,

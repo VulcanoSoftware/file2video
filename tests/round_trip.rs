@@ -1084,6 +1084,86 @@ fn stealth_dense_with_configured_intensity_round_trips() {
     );
 }
 
+// What websites do: other codecs and containers, few bits, other sizes and
+// frame rates, and missing frames.
+#[test]
+fn online_videos_survive_websites() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(9_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    let ffmpeg = |args: &[&str]| {
+        let mut command = Command::new("ffmpeg");
+        command.current_dir(dir);
+        command.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        success(command.args(args).output().unwrap());
+    };
+    let picture = "testsrc2=size=640x360:rate=30:duration=1";
+    let sound = "sine=duration=1";
+    ffmpeg(&[
+        "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound, "-pix_fmt", "yuv420p", "bg.mp4",
+    ]);
+    let encode: [&[&str]; 2] = [
+        &["--width", "640", "--height", "360"],
+        &["--stealth", "bg.mp4", "--optimise", "fastest"],
+    ];
+    let limit = [
+        "-c:v", "libx264", "-b:v", "500k", "-maxrate", "750k", "-bufsize", "1000k",
+    ];
+    let vp9 = [
+        "-c:v",
+        "libvpx-vp9",
+        "-crf",
+        "50",
+        "-b:v",
+        "0",
+        "-deadline",
+        "realtime",
+    ];
+    let vp9 = [&vp9[..], &["-cpu-used", "8", "-c:a", "libopus"]].concat();
+    let smaller = ["-vf", "scale=426:240,fps=25", "-crf", "30"];
+    let dropped = ["-vf", "select=mod(n\\,5)*gt(mod(n\\,90)\\,9)", "-crf", "34"];
+    let websites: [(&str, &[&str]); 4] = [
+        ("limit.mp4", &limit),
+        ("vp9.webm", &vp9),
+        ("smaller.mp4", &smaller),
+        ("dropped.mkv", &dropped),
+    ];
+    for (index, options) in encode.into_iter().enumerate() {
+        let video = format!("{index}.mp4");
+        let mut args = vec!["encode", "payload.bin", &video, "--no-password", "--online"];
+        args.extend(options);
+        success(cli(dir, &args));
+        let restored = format!("{index}.bin");
+        success(cli(dir, &["decode", &video, &restored]));
+        assert_eq!(fs::read(dir.join(&restored)).unwrap(), data);
+        for (name, options) in websites {
+            let copy = format!("{index}-{name}");
+            let mut args = vec!["-i", &video];
+            args.extend(options);
+            args.push(&copy);
+            ffmpeg(&args);
+            let restored = format!("{copy}.bin");
+            success(cli(dir, &["decode", &copy, &restored]));
+            assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{copy}");
+        }
+    }
+    let small = [
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--no-password",
+        "--online",
+    ];
+    let output = cli(
+        dir,
+        &[&["encode", "payload.bin", "small.mp4"], &small[..]].concat(),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("too small for --online"));
+}
+
 fn noise(length: usize) -> Vec<u8> {
     let mut seed = 0x1357_9bdfu32;
     (0..length)

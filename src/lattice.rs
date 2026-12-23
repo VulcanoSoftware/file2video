@@ -35,6 +35,7 @@ const DENSE_BITS: usize = 8;
 const ROBUST_BITS: usize = 1;
 /// The side of the transform block.
 pub const BLOCK: usize = 8;
+const HALF: usize = BLOCK / 2;
 const AREA: usize = BLOCK * BLOCK;
 /// Points on the lattice with different meanings; the first 256 are bytes.
 const POINTS: i32 = 265;
@@ -113,23 +114,43 @@ fn basis() -> &'static [[f32; BLOCK]; BLOCK] {
 
 /// The coefficients at `frequencies`, which all lie in the first `reach` rows
 /// and columns of the transform.
+#[inline(always)]
 fn forward(block: &Block, frequencies: &[usize], reach: usize, out: &mut [f32]) {
     let basis = basis();
-    let mut rows = [[0.0; BLOCK]; BLOCK];
-    for (row, wave) in rows.iter_mut().zip(&basis[..reach]) {
-        for (line, weight) in block.as_chunks::<BLOCK>().0.iter().zip(wave) {
-            for (sum, value) in row.iter_mut().zip(line) {
-                *sum += weight * value;
-            }
+    // Every wave is symmetric (even ones) or the opposite in its other half
+    // (odd ones), so half of the multiplications are enough.
+    let lines = block.as_chunks::<BLOCK>().0;
+    let mut halves = [[[0.0; BLOCK]; HALF]; 2];
+    let [sums, differences] = &mut halves;
+    for y in 0..HALF {
+        for x in 0..BLOCK {
+            sums[y][x] = lines[y][x] + lines[BLOCK - 1 - y][x];
+            differences[y][x] = lines[y][x] - lines[BLOCK - 1 - y][x];
+        }
+    }
+    let mut rows = [[[0.0; HALF]; 2]; BLOCK];
+    for (index, (row, wave)) in rows.iter_mut().zip(&basis[..reach]).enumerate() {
+        let half = &halves[index % 2];
+        let mut line = [0.0; BLOCK];
+        for (x, value) in line.iter_mut().enumerate() {
+            *value = wave[0] * half[0][x]
+                + wave[1] * half[1][x]
+                + wave[2] * half[2][x]
+                + wave[3] * half[3][x];
+        }
+        for x in 0..HALF {
+            row[0][x] = line[x] + line[BLOCK - 1 - x];
+            row[1][x] = line[x] - line[BLOCK - 1 - x];
         }
     }
     for (value, at) in out.iter_mut().zip(frequencies) {
-        let (row, wave) = (&rows[at / BLOCK], &basis[at % BLOCK]);
-        *value = row.iter().zip(wave).map(|(a, b)| a * b).sum();
+        let (row, wave) = (&rows[at / BLOCK][at % BLOCK % 2], &basis[at % BLOCK]);
+        *value = (row[0] * wave[0] + row[1] * wave[1]) + (row[2] * wave[2] + row[3] * wave[3]);
     }
 }
 
 /// Adds the waves at `frequencies` with the given strengths to `block`.
+#[inline(always)]
 fn add_waves(block: &mut Block, frequencies: &[usize], reach: usize, strengths: &[f32]) {
     let basis = basis();
     let mut rows = [[0.0; BLOCK]; BLOCK];
@@ -147,6 +168,125 @@ fn add_waves(block: &mut Block, frequencies: &[usize], reach: usize, strengths: 
     }
 }
 
+/// Gives the block at column `left` other coefficients. `write` gets those of
+/// all waves, counted in steps, and moves them to values that mean something.
+/// Pixels may end up `slack` outside of the range.
+#[inline(always)]
+pub(crate) fn modulate_block(
+    strip: &mut [u8],
+    (width, left): (usize, usize),
+    Waves { frequencies, reach }: Waves,
+    (step, slack): (f32, f32),
+    write: impl Fn(&mut [f32]),
+) {
+    let mut block = [0.0; AREA];
+    load(strip, width, left, &mut block);
+    let count = frequencies.len().min(MAX_COEFFICIENTS);
+    let mut found = [0.0; MAX_COEFFICIENTS];
+    forward(&block, frequencies, reach, &mut found[..count]);
+    let average = average(&block);
+    // Clipped pixels damage the data. Very dark, bright or contrasty
+    // blocks move away from the limits until everything fits.
+    let (mut contrast, mut brightness) = (1.0f32, average);
+    let mut result = block;
+    let per_step = 1.0 / step;
+    for round in 0..8 {
+        let mut before = [0.0; MAX_COEFFICIENTS];
+        for index in 0..count {
+            before[index] = match frequencies[index] {
+                0 => brightness * BLOCK as f32,
+                _ => found[index] * contrast,
+            };
+        }
+        if round > 0 {
+            for (value, original) in result.iter_mut().zip(&block) {
+                *value = (original - average) * contrast + brightness;
+            }
+        }
+        let mut changes = [0.0; MAX_COEFFICIENTS];
+        for (change, before) in changes.iter_mut().zip(&before) {
+            *change = before * per_step;
+        }
+        write(&mut changes[..count]);
+        for (change, before) in changes.iter_mut().zip(&before) {
+            *change = *change * step - before;
+        }
+        add_waves(&mut result, frequencies, reach, &changes[..count]);
+        let (low, high) = extremes(&result);
+        if low >= -slack && high <= 255.0 + slack {
+            break;
+        }
+        let shift = (2.0 - low).max(0.0) - (high - 253.0).max(0.0);
+        brightness = (brightness + shift).clamp(0.0, 255.0);
+        contrast *= 0.8;
+    }
+    let lines = strip.chunks_exact_mut(width);
+    for (line, values) in lines.zip(result.as_chunks::<BLOCK>().0) {
+        for (pixel, value) in line[left..left + BLOCK].iter_mut().zip(values) {
+            // This offset moves the rounded value to the lowest bits, which
+            // is much faster than a conversion.
+            *pixel = (value.clamp(0.0, 255.0) + 12_582_912.0).to_bits() as u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn average(block: &Block) -> f32 {
+    let mut sums = [0.0; BLOCK];
+    for line in block.as_chunks::<BLOCK>().0 {
+        for (sum, value) in sums.iter_mut().zip(line) {
+            *sum += value;
+        }
+    }
+    sums.iter().sum::<f32>() / AREA as f32
+}
+
+/// Copies the block that starts at column `left` out of a row of blocks.
+#[inline(always)]
+fn load(strip: &[u8], width: usize, left: usize, block: &mut Block) {
+    let lines = strip.chunks_exact(width);
+    for (line, out) in lines.zip(block.as_chunks_mut::<BLOCK>().0) {
+        for (value, &pixel) in out.iter_mut().zip(&line[left..left + BLOCK]) {
+            *value = f32::from(pixel);
+        }
+    }
+}
+
+/// The coefficients of the block at column `left`.
+#[inline(always)]
+pub(crate) fn measure_block(
+    strip: &[u8],
+    (width, left): (usize, usize),
+    Waves { frequencies, reach }: Waves,
+    out: &mut [f32],
+) {
+    let mut block = [0.0; AREA];
+    load(strip, width, left, &mut block);
+    forward(&block, frequencies, reach, out);
+}
+
+/// Some of the waves of the transform.
+#[derive(Clone, Copy)]
+pub(crate) struct Waves {
+    frequencies: &'static [usize],
+    /// All of them lie in this many rows and columns.
+    reach: usize,
+}
+
+impl Waves {
+    /// `count` waves from number `first` on, the longest ones first. Number
+    /// zero is the average brightness.
+    pub(crate) fn new(first: usize, count: usize) -> Self {
+        let frequencies = &order()[first..first + count];
+        let furthest = |at: &usize| (at / BLOCK).max(at % BLOCK) + 1;
+        Self {
+            frequencies,
+            reach: frequencies.iter().map(furthest).max().unwrap_or(0),
+        }
+    }
+}
+
+#[inline(always)]
 fn extremes(block: &Block) -> (f32, f32) {
     let (mut low, mut high) = ([f32::INFINITY; BLOCK], [f32::NEG_INFINITY; BLOCK]);
     // Without `f32::min` the compiler handles a whole line at once.
@@ -169,7 +309,7 @@ fn floor(value: f32) -> i32 {
     (value + OFFSET) as i32 - OFFSET as i32
 }
 
-fn round(value: f32) -> i32 {
+pub(crate) fn round(value: f32) -> i32 {
     floor(value + 0.5)
 }
 
@@ -296,14 +436,9 @@ impl Grid {
     }
 
     /// The coefficients in use, in the order of the bits.
-    fn frequencies(&self) -> &'static [usize] {
+    fn waves(&self) -> Waves {
         let first = if self.robust { ROBUST_FIRST } else { 0 };
-        &order()[first..first + self.coefficients]
-    }
-
-    fn reach(&self) -> usize {
-        let furthest = |at: &usize| (at / BLOCK).max(at % BLOCK) + 1;
-        self.frequencies().iter().map(furthest).max().unwrap_or(0)
+        Waves::new(first, self.coefficients)
     }
 
     /// Whether `size` bytes are enough for this layer. Its frames are full
@@ -398,7 +533,7 @@ impl Grid {
                 "qp={qp}:ipratio=1:aq-mode=0:mbtree=0:scenecut=0:keyint=1:cabac=1:8x8dct=1:no-psy=1:no-deblock=1:partitions=i8x8:{effort}"
             );
         }
-        let used = self.frequencies();
+        let used = self.waves().frequencies;
         let list = |values: &mut dyn Iterator<Item = u8>| {
             values
                 .map(|value| value.to_string())
@@ -459,95 +594,35 @@ impl Grid {
             slots[self.slot(index)] = byte;
         }
         let per_block = self.block_bytes();
-        let reach = self.reach();
+        let waves = self.waves();
+        // A little clipping is nothing to the wide intervals of the robust
+        // layer.
+        let slack = if self.robust { self.step / 16.0 } else { 0.0 };
         image[..self.width * self.rows * BLOCK]
             .par_chunks_mut(self.width * BLOCK)
             .zip(slots.par_chunks(self.columns * per_block))
             .for_each(|(strip, slots)| {
                 for (column, bytes) in slots.chunks_exact(per_block).enumerate() {
-                    self.modulate_block(strip, column * BLOCK, reach, bytes);
+                    let place = (self.width, column * BLOCK);
+                    modulate_block(strip, place, waves, (self.step, slack), |values| {
+                        for (values, &byte) in values.chunks_exact_mut(self.per_byte()).zip(bytes) {
+                            self.write(values, byte);
+                        }
+                    });
                 }
             });
-    }
-
-    fn modulate_block(&self, strip: &mut [u8], left: usize, reach: usize, bytes: &[u8]) {
-        let mut block = [0.0; AREA];
-        self.load(strip, left, &mut block);
-        let frequencies = self.frequencies();
-        let mut found = [0.0; MAX_COEFFICIENTS];
-        let found = &mut found[..frequencies.len()];
-        forward(&block, frequencies, reach, found);
-        let average = block.iter().sum::<f32>() / AREA as f32;
-        // Clipped pixels damage the data. Very dark, bright or contrasty
-        // blocks move away from the limits until everything fits. A little
-        // clipping is nothing to the wide intervals of the robust layer.
-        let slack = if self.robust { self.step / 16.0 } else { 0.0 };
-        let (mut contrast, mut brightness) = (1.0f32, average);
-        let mut result = block;
-        for _ in 0..8 {
-            let mut changes = [0.0; MAX_COEFFICIENTS];
-            let changes = &mut changes[..frequencies.len()];
-            for ((change, value), at) in changes.iter_mut().zip(&*found).zip(frequencies) {
-                *change = match at {
-                    0 => brightness * BLOCK as f32,
-                    _ => value * contrast,
-                };
-            }
-            let faded = |value: f32| (value - average) * contrast + brightness;
-            result = block.map(faded);
-            let before: [f32; MAX_COEFFICIENTS] =
-                std::array::from_fn(|index| changes.get(index).copied().unwrap_or(0.0));
-            for (values, &byte) in changes.chunks_exact_mut(self.per_byte()).zip(bytes) {
-                for value in values.iter_mut() {
-                    *value /= self.step;
-                }
-                self.write(values, byte);
-                for value in values {
-                    *value *= self.step;
-                }
-            }
-            for (change, before) in changes.iter_mut().zip(before) {
-                *change -= before;
-            }
-            add_waves(&mut result, frequencies, reach, changes);
-            let (low, high) = extremes(&result);
-            if low >= -slack && high <= 255.0 + slack {
-                break;
-            }
-            let shift = (2.0 - low).max(0.0) - (high - 253.0).max(0.0);
-            brightness = (brightness + shift).clamp(0.0, 255.0);
-            contrast *= 0.8;
-        }
-        let lines = strip.chunks_exact_mut(self.width);
-        for (line, values) in lines.zip(result.as_chunks::<BLOCK>().0) {
-            for (pixel, value) in line[left..left + BLOCK].iter_mut().zip(values) {
-                *pixel = (value + 0.5) as u8;
-            }
-        }
-    }
-
-    /// Copies the block that starts at column `left` out of a row of blocks.
-    fn load(&self, strip: &[u8], left: usize, block: &mut Block) {
-        let lines = strip.chunks_exact(self.width);
-        for (line, out) in lines.zip(block.as_chunks_mut::<BLOCK>().0) {
-            for (value, &pixel) in out.iter_mut().zip(&line[left..left + BLOCK]) {
-                *value = f32::from(pixel);
-            }
-        }
     }
 
     /// The coefficients of a frame, counted in steps, slot by slot.
     fn measure(&self, image: &[u8], out: &mut Vec<f32>) {
         out.resize(self.frame_bytes() * self.per_byte(), 0.0);
-        let (frequencies, reach) = (self.frequencies(), self.reach());
+        let waves = self.waves();
         image[..self.width * self.rows * BLOCK]
             .par_chunks(self.width * BLOCK)
             .zip(out.par_chunks_mut(self.columns * self.coefficients))
             .for_each(|(strip, measured)| {
                 for (column, out) in measured.chunks_exact_mut(self.coefficients).enumerate() {
-                    let mut block = [0.0; AREA];
-                    self.load(strip, column * BLOCK, &mut block);
-                    forward(&block, frequencies, reach, out);
+                    measure_block(strip, (self.width, column * BLOCK), waves, out);
                     for value in out {
                         *value /= self.step;
                     }

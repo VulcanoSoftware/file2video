@@ -1,0 +1,927 @@
+//! The layer for videos that websites compress again, such as YouTube.
+//!
+//! A website gives every second of video a fixed number of bits. So this
+//! layer writes little per second, and in the form that costs a video encoder
+//! the fewest bits: the longest waves of every 8x8 block, one bit per wave, in
+//! a pattern that stays the same for several frames. The decoder adds up what
+//! it reads in all those frames, weighs every bit by how certain it is, and
+//! repairs the rest with the code in `ldpc.rs`.
+//!
+//! One pattern is a *picture*. Every picture contains a header that is
+//! repeated many times and has the number of the picture, so lost, repeated or
+//! extra frames do no harm. Eight pictures form a group, and every code block
+//! is spread over a whole group: losing one picture is harmless too.
+//!
+//! The data lies over a background video, or over plain grey, which holds much
+//! more. The background moves on together with the pattern, about four times
+//! per second: a picture that stands still costs a website almost no bits, and
+//! that is what lets the pattern survive. Sites also make smaller versions; the reader scales those back.
+
+use crate::format::{Layout, filler, validate_resolution};
+use crate::lattice::{BLOCK, Waves, measure_block, modulate_block, round};
+use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Random};
+use crate::stealth::Background;
+use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
+use crate::{ecc, format};
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::Stdio;
+use tempfile::NamedTempFile;
+
+/// Pictures that share their code blocks.
+const GROUP: usize = 8;
+const HEADER_BYTES: usize = 24;
+const HEADER_BITS: usize = HEADER_BYTES * 8;
+/// How often a picture repeats every bit of its header.
+const COPIES: usize = 14;
+const CHIPS: usize = HEADER_BITS * COPIES;
+/// The header only uses the waves that every video has.
+const HEADER_WAVES: usize = 3;
+const VERSION: u8 = 1;
+/// Waves per block over grey.
+const PLAIN_WAVES: usize = 5;
+/// The default strength of the pattern.
+pub const INTENSITY: u8 = 40;
+/// Interval width of a wave per unit of intensity.
+const STEP: f32 = 7.5;
+/// Reed-Solomon parity symbols, for the rare block that stays broken.
+pub const PARITY: u8 = 16;
+/// The quality of the video before the website compresses it.
+pub const CRF: u8 = 35;
+pub const FAST_CRF: u8 = 30;
+/// The heights (or widths, for upright video) that websites use. A video of
+/// another size would come back in one of these.
+pub const SIDES: [usize; 6] = [360, 480, 720, 1080, 1440, 2160];
+/// Frames that are searched for the start of the data.
+const SEARCH: usize = 48;
+
+/// What every picture says about the video.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Header {
+    pub width: usize,
+    pub height: usize,
+    /// Over grey instead of over a video.
+    pub plain: bool,
+    pub intensity: u8,
+    /// Frames per picture.
+    pub hold: u8,
+    pub parity: u8,
+    /// Reed-Solomon codewords in the video.
+    pub words: u32,
+}
+
+fn checksum(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |sum, &byte| {
+        (0..8).fold(sum ^ u32::from(byte), |sum, _| {
+            sum >> 1 ^ (0xedb8_8320 & (sum & 1).wrapping_neg())
+        })
+    })
+}
+
+impl Header {
+    fn write(&self, picture: u32) -> [u8; HEADER_BYTES] {
+        let mut out = [0; HEADER_BYTES];
+        out[..2].copy_from_slice(b"FO");
+        out[2] = VERSION;
+        out[3] = u8::from(self.plain);
+        out[4] = self.intensity;
+        out[5] = self.hold;
+        out[6..8].copy_from_slice(&(self.width as u16).to_be_bytes());
+        out[8..10].copy_from_slice(&(self.height as u16).to_be_bytes());
+        out[10] = self.parity;
+        out[12..16].copy_from_slice(&self.words.to_be_bytes());
+        out[16..20].copy_from_slice(&picture.to_be_bytes());
+        let sum = checksum(&out[..20]);
+        out[20..].copy_from_slice(&sum.to_be_bytes());
+        out
+    }
+
+    fn parse(data: &[u8; HEADER_BYTES]) -> Option<(Self, u32)> {
+        let number =
+            |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let side = |at: usize| usize::from(u16::from_be_bytes([data[at], data[at + 1]]));
+        let header = Self {
+            width: side(6),
+            height: side(8),
+            plain: data[3] == 1,
+            intensity: data[4],
+            hold: data[5],
+            parity: data[10],
+            words: number(12),
+        };
+        let valid = data[..3] == [b'F', b'O', VERSION]
+            && checksum(&data[..20]) == number(20)
+            && header.intensity > 0
+            && (1..=127).contains(&header.parity)
+            && header.words > 0
+            && validate_resolution(header.width, header.height).is_ok()
+            && header.fits();
+        valid.then_some((header, number(16)))
+    }
+
+    fn waves(&self) -> usize {
+        if self.plain {
+            PLAIN_WAVES
+        } else {
+            HEADER_WAVES
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        (self.width / BLOCK) * (self.height / BLOCK)
+    }
+
+    fn step(&self) -> f32 {
+        STEP * f32::from(self.intensity)
+    }
+
+    /// Bits of a picture next to the header.
+    fn picture_bits(&self) -> usize {
+        self.blocks() * self.waves() - CHIPS
+    }
+
+    /// Whether at least one code block fits in a group.
+    fn fits(&self) -> bool {
+        self.blocks() * HEADER_WAVES >= 2 * CHIPS
+    }
+
+    fn group_blocks(&self) -> usize {
+        self.picture_bits() * GROUP / BLOCK_BITS
+    }
+
+    fn group_bytes(&self) -> usize {
+        self.group_blocks() * DATA_BYTES
+    }
+
+    fn stream_bytes(&self) -> u64 {
+        u64::from(self.words) * ecc::WORD as u64
+    }
+
+    fn pictures(&self) -> u64 {
+        self.stream_bytes().div_ceil(self.group_bytes() as u64) * GROUP as u64
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.pictures() * u64::from(self.hold)
+    }
+
+    pub fn protected(&self) -> u64 {
+        format::ECC_SIZE as u64 + self.stream_bytes()
+    }
+
+    pub fn check(&self) -> Result<()> {
+        validate_resolution(self.width, self.height)?;
+        ensure!(
+            self.fits(),
+            "{}x{} is too small for --online; use 640x360 or larger",
+            self.width,
+            self.height
+        );
+        Ok(())
+    }
+}
+
+/// How many frames a picture lasts. Longer survives a lower bitrate.
+pub fn hold(fps: u8) -> u8 {
+    (f64::from(fps) * 0.267).round().max(1.0) as u8
+}
+
+/// The size for a video of `width` x `height`: one that websites keep.
+pub fn standard_size(width: usize, height: usize) -> (usize, usize) {
+    let short = width.min(height);
+    let side = SIDES
+        .into_iter()
+        .rev()
+        .find(|&side| side <= short)
+        .unwrap_or(SIDES[0]);
+    scaled(width, height, side)
+}
+
+/// The size with the same shape and a short side of `side`.
+fn scaled(width: usize, height: usize, side: usize) -> (usize, usize) {
+    let (long, short) = (width.max(height) as f64, width.min(height) as f64);
+    let ratio = [16.0 / 9.0, 4.0 / 3.0]
+        .into_iter()
+        .find(|ratio| (long / short / ratio - 1.0).abs() < 0.012)
+        .unwrap_or(long / short);
+    let long = (side as f64 * ratio / 2.0).round() as usize * 2;
+    if width >= height {
+        (long, side)
+    } else {
+        (side, long)
+    }
+}
+
+/// Where everything is in a picture.
+struct Map {
+    /// The places of the header bits, all copies one after the other, as
+    /// (block, wave), and whether the bit is flipped there.
+    header: Vec<(u32, u8, bool)>,
+    /// The other places, counted in waves.
+    data: Vec<u32>,
+    /// The place in the group of every bit of the code blocks.
+    order: Vec<u32>,
+}
+
+/// Patterns that hide the structure of the data from the eye and the encoder.
+fn flips(seed: u32) -> impl Iterator<Item = bool> {
+    let mut random = Random::new(seed);
+    std::iter::repeat_with(move || random.next() >> 31 == 1)
+}
+
+fn header_places(blocks: usize) -> Vec<(u32, u8, bool)> {
+    let mut places: Vec<u32> = (0..(blocks * HEADER_WAVES) as u32).collect();
+    Random::new(0x1d87_2b41).shuffle(&mut places);
+    let waves = HEADER_WAVES as u32;
+    places[..CHIPS]
+        .iter()
+        .zip(flips(0x6c07_8965))
+        .map(|(place, flip)| (place / waves, (place % waves) as u8, flip))
+        .collect()
+}
+
+impl Map {
+    fn new(header: &Header) -> Self {
+        let places = header_places(header.blocks());
+        let waves = header.waves();
+        let mut free = vec![true; header.blocks() * waves];
+        for &(block, wave, _) in &places {
+            free[block as usize * waves + usize::from(wave)] = false;
+        }
+        let data: Vec<u32> = (0..free.len() as u32)
+            .filter(|&place| free[place as usize])
+            .collect();
+        let mut order: Vec<u32> = (0..(data.len() * GROUP) as u32).collect();
+        Random::new(0x5bd1_e995).shuffle(&mut order);
+        order.truncate(header.group_blocks() * BLOCK_BITS);
+        Self {
+            header: places,
+            data,
+            order,
+        }
+    }
+
+    /// The picture in the group and the place in that picture.
+    fn place(&self, bit: usize) -> (usize, usize) {
+        let place = self.order[bit] as usize;
+        let picture = place / self.data.len();
+        (picture, self.data[place % self.data.len()] as usize)
+    }
+}
+
+/// Bits of all pictures of one group, ready to be drawn.
+fn draw_group(header: &Header, map: &Map, code: &Code, first: u32, data: &[u8]) -> Vec<Vec<u8>> {
+    let mut bits = vec![0; header.group_blocks() * BLOCK_BITS];
+    bits.par_chunks_mut(BLOCK_BITS)
+        .zip(data.par_chunks(DATA_BYTES))
+        .for_each(|(bits, data)| code.encode(data, bits));
+    // Unused places also get noise, so that every picture looks the same.
+    let mut pictures: Vec<Vec<u8>> = (0..GROUP)
+        .map(|index| {
+            let noise = flips(0x7f4a_7c15 ^ index as u32);
+            noise
+                .take(header.blocks() * header.waves())
+                .map(u8::from)
+                .collect()
+        })
+        .collect();
+    for (bit, flip) in (0..bits.len()).zip(flips(0x9e37_79b9)) {
+        let (picture, place) = map.place(bit);
+        pictures[picture][place] = bits[bit] ^ u8::from(flip);
+    }
+    for (index, picture) in (first..).zip(&mut pictures) {
+        let text = header.write(index);
+        for (chip, &(block, wave, flip)) in map.header.iter().enumerate() {
+            let bit = chip % HEADER_BITS;
+            let value = text[bit / 8] >> (7 - bit % 8) & 1;
+            picture[block as usize * header.waves() + usize::from(wave)] = value ^ u8::from(flip);
+        }
+    }
+    pictures
+}
+
+/// Draws a picture over a frame.
+fn draw(header: &Header, bits: &[u8], image: &mut [u8]) {
+    let (width, waves) = (header.width, header.waves());
+    let columns = width / BLOCK;
+    let (step, plain) = (header.step(), header.plain);
+    let shapes = Waves::new(1, waves);
+    image[..width * (header.height / BLOCK) * BLOCK]
+        .par_chunks_mut(width * BLOCK)
+        .zip(bits.par_chunks(columns * waves))
+        .for_each(|(strip, bits)| {
+            for (column, bits) in bits.chunks_exact(waves).enumerate() {
+                // Over a video the waves may overshoot a little: moving the
+                // brightness of the block would cost more than that.
+                let slack = if plain { f32::INFINITY } else { step / 16.0 };
+                let place = (width, column * BLOCK);
+                modulate_block(strip, place, shapes, (step, slack), |values| {
+                    for (value, &bit) in values.iter_mut().zip(bits) {
+                        let odd = f32::from(bit);
+                        *value = if plain {
+                            0.5 - odd
+                        } else {
+                            2.0 * round((*value - 0.5 - odd) / 2.0) as f32 + odd + 0.5
+                        };
+                    }
+                });
+            }
+        });
+}
+
+/// How certain a value is a zero (positive) or a one (negative).
+fn certainty(value: f32, plain: bool) -> f32 {
+    if plain {
+        (2.0 * value).clamp(-2.0, 2.0)
+    } else {
+        // The sine of half a turn per step, within 0.1%. The standard library
+        // calculates one at a time; this handles several at once.
+        let turn = value - 2.0 * round(value / 2.0) as f32;
+        let curve = 4.0 * turn * (1.0 - turn.abs());
+        curve * (0.775 + 0.225 * curve.abs())
+    }
+}
+
+/// How much to trust one kind of wave in one frame, from the average of `error`.
+fn weight(error: f32, plain: bool) -> f32 {
+    if plain {
+        // The average squared distance to the value that was written.
+        2.0 / error.max(0.02)
+    } else {
+        // The average squared certainty: 1 without noise, 1/2 for only noise.
+        -4.0 / (2.0 * error - 1.0).clamp(0.01, 0.97).ln()
+    }
+}
+
+/// The waves of a frame in pixels, block by block.
+fn measure(image: &[u8], width: usize, height: usize, waves: usize, out: &mut Vec<f32>) {
+    let columns = width / BLOCK;
+    let rows = height / BLOCK;
+    let shapes = Waves::new(1, waves);
+    out.resize(columns * rows * waves, 0.0);
+    image[..width * rows * BLOCK]
+        .par_chunks(width * BLOCK)
+        .zip(out.par_chunks_mut(columns * waves))
+        .for_each(|(strip, out)| {
+            for (column, out) in out.chunks_exact_mut(waves).enumerate() {
+                measure_block(strip, (width, column * BLOCK), shapes, out);
+            }
+        });
+}
+
+/// Turns the waves of a frame into weighted certainties.
+fn weigh(values: &mut [f32], waves: usize, step: f32, plain: bool) {
+    const PART: usize = 1 << 12;
+    let mut errors = values
+        .par_chunks_mut(PART * waves)
+        .map(|values| {
+            let mut errors = [0.0; PLAIN_WAVES];
+            for values in values.chunks_exact_mut(waves) {
+                for (value, error) in values.iter_mut().zip(&mut errors) {
+                    *value = certainty(*value / step, plain);
+                    *error += if plain {
+                        (value.abs() - 1.0) * (value.abs() - 1.0)
+                    } else {
+                        *value * *value
+                    };
+                }
+            }
+            errors
+        })
+        .reduce(
+            || [0.0; PLAIN_WAVES],
+            |a, b| std::array::from_fn(|wave| a[wave] + b[wave]),
+        );
+    let blocks = (values.len() / waves) as f32;
+    for error in &mut errors {
+        *error = weight(*error / blocks, plain);
+    }
+    values.par_chunks_mut(PART * waves).for_each(|values| {
+        for values in values.chunks_exact_mut(waves) {
+            for (value, weight) in values.iter_mut().zip(errors) {
+                *value *= weight;
+            }
+        }
+    });
+}
+
+/// Adds up the copies of the header.
+fn header_bits(chips: impl Iterator<Item = f32>) -> [f32; HEADER_BITS] {
+    let mut bits = [0.0; HEADER_BITS];
+    for (chip, value) in chips.enumerate() {
+        bits[chip % HEADER_BITS] += value;
+    }
+    bits
+}
+
+fn parse_bits(bits: &[f32; HEADER_BITS]) -> Option<(Header, u32)> {
+    let mut data = [0; HEADER_BYTES];
+    for (byte, bits) in data.iter_mut().zip(bits.as_chunks::<8>().0) {
+        *byte = bits
+            .iter()
+            .fold(0, |byte, &bit| byte << 1 | u8::from(bit < 0.0));
+    }
+    Header::parse(&data)
+}
+
+/// Looks for the layer in the first frames of a video, at the size these have.
+fn find(frames: &[u8], width: usize, height: usize) -> Option<Header> {
+    let blocks = (width / BLOCK) * (height / BLOCK);
+    if blocks * HEADER_WAVES < 2 * CHIPS {
+        return None;
+    }
+    let places = header_places(blocks);
+    let mut values = Vec::new();
+    // The waves at the places of the header, frame by frame.
+    let chips: Vec<Vec<f32>> = frames
+        .chunks_exact(width * height * 3 / 2)
+        .map(|frame| {
+            measure(frame, width, height, HEADER_WAVES, &mut values);
+            let at = |&(block, wave, _): &(u32, u8, bool)| {
+                values[block as usize * HEADER_WAVES + usize::from(wave)]
+            };
+            places.iter().map(at).collect()
+        })
+        .collect();
+    (1..=50u8)
+        .into_par_iter()
+        .flat_map(|intensity| [(intensity, false), (intensity, true)])
+        .find_map_any(|(intensity, plain)| {
+            let step = STEP * f32::from(intensity);
+            let frames: Vec<[f32; HEADER_BITS]> = chips
+                .iter()
+                .map(|chips| {
+                    header_bits(chips.iter().zip(&places).map(|(value, place)| {
+                        let value = certainty(value / step, plain);
+                        if place.2 { -value } else { value }
+                    }))
+                })
+                .collect();
+            // A picture lasts several frames; together they are clearer.
+            [1, 4, 8].into_iter().find_map(|together| {
+                frames
+                    .windows(together.min(frames.len().max(1)))
+                    .find_map(|frames| {
+                        let sum = std::array::from_fn(|bit| frames.iter().map(|f| f[bit]).sum());
+                        let (header, _) = parse_bits(&sum)?;
+                        let same = (header.width, header.height) == (width, height)
+                            && (header.intensity, header.plain) == (intensity, plain);
+                        same.then_some(header)
+                    })
+            })
+        })
+}
+
+/// Finds out whether a video of `width` x `height` has this layer, also when
+/// a website made it smaller or larger.
+pub fn detect(tools: &Tools, input: &Path, width: usize, height: usize) -> Result<Option<Header>> {
+    let mut sizes = vec![(width, height)];
+    for side in SIDES {
+        let size = scaled(width, height, side);
+        if !sizes.contains(&size) {
+            sizes.push(size);
+        }
+    }
+    for (width, height) in sizes {
+        crate::worker::check()?;
+        let mut process = tools.decode_scaled(input, Some((width, height)), Some(SEARCH))?;
+        let mut pipe = process
+            .child
+            .stdout
+            .take()
+            .context("missing FFmpeg stdout")?;
+        let mut frames = Vec::new();
+        pipe.read_to_end(&mut frames)?;
+        if let Some(header) = find(&frames, width, height) {
+            return Ok(Some(header));
+        }
+    }
+    Ok(None)
+}
+
+pub struct Reader {
+    pipe: Prefetch,
+    header: Header,
+    map: Map,
+    code: Code,
+    image: Vec<u8>,
+    previous: Vec<u8>,
+    /// The certainties of the pictures of the current group, added up.
+    group: Vec<Vec<f32>>,
+    /// The weighted certainties of the last frame, the picture that it shows,
+    /// and whether that belongs to the next group.
+    values: Vec<f32>,
+    picture: u32,
+    ahead: bool,
+    first: u32,
+    buffer: Vec<u8>,
+    pos: usize,
+    frames: u64,
+    bytes: u64,
+    ended: bool,
+    /// Code blocks that could not be repaired.
+    broken: u64,
+    progress: Progress,
+}
+
+impl Reader {
+    pub fn new(pipe: Prefetch, header: Header) -> Self {
+        let places = header.blocks() * header.waves();
+        Self {
+            pipe,
+            map: Map::new(&header),
+            code: Code::new(),
+            image: vec![0; header.width * header.height * 3 / 2],
+            previous: vec![0; header.width * header.height * 3 / 2],
+            group: vec![vec![0.0; places]; GROUP],
+            values: Vec::new(),
+            picture: 0,
+            ahead: false,
+            first: 0,
+            buffer: Vec::new(),
+            pos: 0,
+            frames: 0,
+            bytes: 0,
+            ended: false,
+            broken: 0,
+            progress: Progress::new("Decode", header.frames()),
+            header,
+        }
+    }
+
+    pub fn broken(&self) -> u64 {
+        self.broken
+    }
+
+    /// Reads one frame; false at the end of the video.
+    fn read_frame(&mut self) -> io::Result<bool> {
+        match self.pipe.read_exact(&mut self.image) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Finds out which picture a frame shows.
+    fn identify(&self, values: &[f32]) -> Option<u32> {
+        let waves = self.header.waves();
+        let bits = header_bits(self.map.header.iter().map(|&(block, wave, flip)| {
+            let value = values[block as usize * waves + usize::from(wave)];
+            if flip { -value } else { value }
+        }));
+        let last = self.header.pictures() as u32;
+        if let Some((header, picture)) = parse_bits(&bits) {
+            return (header == self.header && picture < last).then_some(picture);
+        }
+        // Damaged, but it is probably one of the next pictures.
+        let power: f32 = bits.iter().map(|bit| bit * bit).sum();
+        (self.picture..last.min(self.picture + 2 * GROUP as u32))
+            .map(|picture| {
+                let text = self.header.write(picture);
+                let sum: f32 = (0..HEADER_BITS)
+                    .map(|bit| {
+                        let one = text[bit / 8] >> (7 - bit % 8) & 1 == 1;
+                        if one { -bits[bit] } else { bits[bit] }
+                    })
+                    .sum();
+                (sum / power.sqrt().max(f32::MIN_POSITIVE), picture)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            // Six standard deviations of noise.
+            .filter(|(score, _)| *score > 6.0)
+            .map(|(_, picture)| picture)
+    }
+
+    fn next_group(&mut self) -> io::Result<()> {
+        for picture in &mut self.group {
+            picture.fill(0.0);
+        }
+        let end = self.first + GROUP as u32;
+        let mut waiting = std::mem::take(&mut self.ahead);
+        loop {
+            if waiting {
+                if self.picture >= end {
+                    self.ahead = true;
+                    break;
+                }
+                if let Some(at) = self.picture.checked_sub(self.first) {
+                    let sums = self.group[at as usize].par_chunks_mut(1 << 14);
+                    sums.zip(self.values.par_chunks(1 << 14))
+                        .for_each(|(sums, values)| {
+                            for (sum, value) in sums.iter_mut().zip(values) {
+                                *sum += value;
+                            }
+                        });
+                }
+            }
+            if self.ended || !self.read_frame()? {
+                self.ended = true;
+                break;
+            }
+            self.frames += 1;
+            let Header { width, height, .. } = self.header;
+            let luma = width * height;
+            // In a video that was not compressed again, most frames are
+            // exact copies of the previous one.
+            if self.frames == 1 || self.image[..luma] != self.previous[..luma] {
+                let waves = self.header.waves();
+                measure(&self.image, width, height, waves, &mut self.values);
+                weigh(
+                    &mut self.values,
+                    waves,
+                    self.header.step(),
+                    self.header.plain,
+                );
+                let picture = self.identify(&self.values);
+                waiting = picture.is_some();
+                self.picture = picture.unwrap_or(self.picture);
+                std::mem::swap(&mut self.image, &mut self.previous);
+            }
+            // A website may have added frames.
+            let frame = self.frames.min(self.progress.total());
+            self.progress.update(frame, self.bytes)?;
+        }
+        self.decode_group();
+        self.first = end;
+        self.bytes += self.buffer.len() as u64;
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn decode_group(&mut self) {
+        let flips: Vec<bool> = flips(0x9e37_79b9).take(self.map.order.len()).collect();
+        self.buffer.resize(self.header.group_bytes(), 0);
+        let (map, group, code) = (&self.map, &self.group, &self.code);
+        self.broken += self
+            .buffer
+            .par_chunks_mut(LANES * DATA_BYTES)
+            .enumerate()
+            .map(|(index, out)| {
+                let count = out.len() / DATA_BYTES;
+                // Lanes without a block decode an easy block of zeros.
+                let mut bits = vec![[1.0; LANES]; BLOCK_BITS];
+                for lane in 0..count {
+                    let start = (index * LANES + lane) * BLOCK_BITS;
+                    for (bit, value) in bits.iter_mut().enumerate() {
+                        let (picture, place) = map.place(start + bit);
+                        let certainty = group[picture][place];
+                        value[lane] = if flips[start + bit] {
+                            -certainty
+                        } else {
+                            certainty
+                        };
+                    }
+                }
+                let mut data = [[0; DATA_BYTES]; LANES];
+                let right = code.decode(&mut bits, &mut data);
+                for (out, data) in out.chunks_exact_mut(DATA_BYTES).zip(&data) {
+                    out.copy_from_slice(data);
+                }
+                right[..count].iter().filter(|right| !**right).count() as u64
+            })
+            .sum::<u64>();
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.buffer.len() {
+            if u64::from(self.first) >= self.header.pictures() {
+                return Ok(0);
+            }
+            self.next_group()?;
+        }
+        let n = out.len().min(self.buffer.len() - self.pos);
+        out[..n].copy_from_slice(&self.buffer[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl ecc::Reread for Reader {}
+
+pub struct Settings<'a> {
+    pub header: Header,
+    pub background: Option<&'a Path>,
+    pub fps: u8,
+    pub crf: u8,
+    pub preset: String,
+    pub audio: bool,
+}
+
+/// Writes the Reed-Solomon stream as a video.
+pub fn encode<R: Read + Send>(
+    tools: &Tools,
+    settings: &Settings,
+    layout: Layout,
+    dir: &Path,
+    mut stream: R,
+) -> Result<NamedTempFile> {
+    let header = settings.header;
+    let (width, height) = (header.width, header.height);
+    let tmp = tempfile::Builder::new()
+        .prefix(".file2video-")
+        .tempfile_in(dir)
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    let mut background = settings
+        .background
+        .map(|path| {
+            let rate = format!("{}/{}", settings.fps, header.hold);
+            Background::start(tools, path, (width, height), &rate)
+        })
+        .transpose()?;
+    let encoder = tools.select_encoder(settings.crf, &settings.preset)?;
+    let mut cmd = tools.command();
+    cmd.args(["-y", "-f", "rawvideo", "-pixel_format", "yuv420p"])
+        .args(["-video_size", &format!("{width}x{height}")])
+        .args(["-framerate", &settings.fps.to_string(), "-i", "pipe:0"]);
+    match settings.background {
+        Some(path) if settings.audio => {
+            cmd.args(["-stream_loop", "-1", "-i"])
+                .arg(local_path(path))
+                .args(["-map", "0:v", "-map", "1:a:0?", "-shortest"])
+                .args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        _ => {}
+    }
+    // Websites cut a video at its key frames.
+    let interval = (u32::from(settings.fps) * 4).to_string();
+    cmd.args(["-g", &interval]);
+    match encoder {
+        Encoder::Cpu => {
+            cmd.args(["-c:v", "libx264", "-preset", &settings.preset])
+                .args(["-crf", &settings.crf.to_string(), "-pix_fmt", "yuv420p"])
+                .args(["-threads:v", &tools.threads.to_string()]);
+        }
+        Encoder::Gpu(backend) => {
+            cmd.args(backend.device_args())
+                .args(["-vf", &backend.filter_chain("format=yuv420p")])
+                .args(["-c:v", backend.encoder_name()])
+                .args(backend.quality_args(settings.crf, &settings.preset));
+            if backend.passes_pix_fmt() {
+                cmd.args(["-pix_fmt", "yuv420p"]);
+            }
+        }
+    }
+    cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+        .arg(local_path(tmp.path()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut process = tools.spawn(cmd)?;
+    let mut pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
+
+    // One thread draws the next picture while FFmpeg takes the previous one.
+    let (ready, images) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let (spare, spares) = std::sync::mpsc::channel::<Vec<u8>>();
+    let outcome = std::thread::scope(|scope| -> Result<()> {
+        let writer = scope.spawn(move || -> Result<()> {
+            let mut progress = Progress::new("Encode", header.frames());
+            let mut frame = 0;
+            for image in images {
+                for _ in 0..header.hold {
+                    pipe.write_all(&image)
+                        .context("could not send a frame to FFmpeg")?;
+                    frame += 1;
+                    progress.update(frame, 0)?;
+                }
+                let _ = spare.send(image);
+            }
+            Ok(())
+        });
+        let drawn = (|| -> Result<()> {
+            let (map, code) = (Map::new(&header), Code::new());
+            let size = header.group_bytes();
+            let mut waiting: Vec<u8> = Vec::with_capacity(2 * size);
+            let mut first = 0;
+            let mut write_group = |data: &[u8]| -> Result<()> {
+                for bits in draw_group(&header, &map, &code, first, data) {
+                    let mut image = spares.try_recv().unwrap_or_default();
+                    if let Some(background) = &mut background {
+                        background.next(&mut image)?;
+                    } else {
+                        image.clear();
+                        image.resize(width * height * 3 / 2, 128);
+                    }
+                    draw(&header, &bits, &mut image);
+                    ready.send(image).ok().context("the encoder stopped")?;
+                }
+                first += GROUP as u32;
+                Ok(())
+            };
+            let codec = ecc::Codec::new(usize::from(header.parity));
+            let start = layout.ecc_header(usize::from(header.parity));
+            let length = start.len() as u64 + layout.encrypted;
+            codec.encode(start.as_slice().chain(stream.by_ref()), length, |data| {
+                waiting.extend_from_slice(data);
+                while waiting.len() >= size {
+                    write_group(&waiting[..size])?;
+                    waiting.drain(..size);
+                }
+                Ok(())
+            })?;
+            if !waiting.is_empty() {
+                let missing = size - waiting.len();
+                waiting.extend(filler().take(missing));
+                write_group(&waiting)?;
+            }
+            Ok(())
+        })();
+        drop(ready);
+        let written = writer.join().expect("the writer does not panic");
+        // When FFmpeg stops, the writer knows why.
+        written.and(drawn)
+    });
+    drop(background);
+    if let Err(error) = outcome {
+        return Err(process.explain(error));
+    }
+    process.finish()?;
+    Ok(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(plain: bool) -> Header {
+        Header {
+            width: 640,
+            height: 360,
+            plain,
+            intensity: 40,
+            hold: 8,
+            parity: 16,
+            words: 40,
+        }
+    }
+
+    #[test]
+    fn headers_are_read_back_and_damage_is_noticed() {
+        assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
+        let text = header(true).write(77);
+        assert_eq!(Header::parse(&text), Some((header(true), 77)));
+        for bit in 0..HEADER_BITS {
+            let mut damaged = text;
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(Header::parse(&damaged), None);
+        }
+    }
+
+    #[test]
+    fn sizes_are_those_of_websites() {
+        assert_eq!(standard_size(1920, 1080), (1920, 1080));
+        assert_eq!(standard_size(1366, 768), (1280, 720));
+        assert_eq!(standard_size(854, 480), (854, 480));
+        assert_eq!(standard_size(1080, 1920), (1080, 1920));
+        assert_eq!(standard_size(320, 240), (480, 360));
+        assert_eq!(standard_size(2560, 1080), (2560, 1080));
+        assert_eq!(scaled(640, 360, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn certainty_is_a_sine() {
+        for index in -4000..4000 {
+            let value = index as f32 / 100.0;
+            let exact = (value * std::f32::consts::PI).sin();
+            assert!((certainty(value, false) - exact).abs() < 0.002, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_found_and_read_through_noise() {
+        for plain in [false, true] {
+            let header = header(plain);
+            let (map, code) = (Map::new(&header), Code::new());
+            let data: Vec<u8> = filler().take(header.group_bytes()).collect();
+            let pictures = draw_group(&header, &map, &code, 0, &data);
+            let mut random = Random::new(5);
+            let mut image: Vec<u8> = (0..640 * 360 * 3 / 2)
+                .map(|at| {
+                    if plain {
+                        128
+                    } else {
+                        (60 + at % 640 / 5) as u8
+                    }
+                })
+                .collect();
+            assert_eq!(find(&image, 640, 360), None);
+            draw(&header, &pictures[3], &mut image);
+            for pixel in &mut image {
+                *pixel = pixel.saturating_add_signed(random.below(61) as i8 - 30);
+            }
+            assert_eq!(find(&image, 640, 360), Some(header));
+
+            let mut values = Vec::new();
+            measure(&image, 640, 360, header.waves(), &mut values);
+            weigh(&mut values, header.waves(), header.step(), plain);
+            let wrong = values
+                .iter()
+                .zip(&pictures[3])
+                .filter(|(value, bit)| (**value < 0.0) != (**bit == 1))
+                .count();
+            assert!(wrong < values.len() / 100, "{wrong} of {}", values.len());
+        }
+    }
+}
