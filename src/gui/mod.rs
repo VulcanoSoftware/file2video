@@ -4,15 +4,19 @@
 
 mod finish;
 mod forecast;
+mod graph;
 mod job;
 mod secret;
+mod theme;
+mod tour;
 
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::video::{human_duration, size_text};
 use crate::{details, download, journal, preview};
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use forecast::Facts;
+use graph::Graph;
 use job::{Detail, Job, Outcome, Stage};
 use secret::Strength;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,9 +26,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
+use theme::{Look, Settings};
+use tour::Tour;
 use zeroize::Zeroizing;
 
-const ACCENT: Color32 = Color32::from_rgb(79, 91, 213);
 const DANGER: Color32 = Color32::from_rgb(214, 69, 65);
 const SUCCESS: Color32 = Color32::from_rgb(46, 160, 97);
 const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts"];
@@ -59,8 +64,16 @@ pub fn run(file: Option<PathBuf>) -> eframe::Result {
         "file2video",
         options,
         Box::new(|creation| {
-            style(&creation.egui_ctx);
-            Ok(Box::new(App::new(std::env::current_exe()?, file)))
+            let folder = download::cache_dir();
+            let settings = Settings::load(&folder);
+            settings.look.apply(&creation.egui_ctx);
+            // Somebody who opens a file wants to do something with it first.
+            let tour = (!settings.toured && file.is_none()).then(Tour::default);
+            let mut app = App::new(std::env::current_exe()?, file);
+            app.settings = settings;
+            app.settings_folder = Some(folder);
+            app.tour = tour;
+            Ok(Box::new(app))
         }),
     )
 }
@@ -108,7 +121,7 @@ fn icon() -> egui::IconData {
             let color = match (inside, play) {
                 (false, _) => Color32::TRANSPARENT,
                 (true, true) => Color32::WHITE,
-                (true, false) => ACCENT,
+                (true, false) => theme::ACCENT,
             };
             rgba.extend_from_slice(&color.to_array());
         }
@@ -120,95 +133,34 @@ fn icon() -> egui::IconData {
     }
 }
 
-fn style(ctx: &egui::Context) {
-    ctx.all_styles_mut(|style| {
-        use egui::{FontFamily::Proportional, FontId, TextStyle};
-        style.text_styles = [
-            (TextStyle::Heading, FontId::new(24.0, Proportional)),
-            (TextStyle::Body, FontId::new(15.0, Proportional)),
-            (TextStyle::Button, FontId::new(15.0, Proportional)),
-            (TextStyle::Small, FontId::new(12.5, Proportional)),
-            (
-                TextStyle::Monospace,
-                FontId::new(12.5, egui::FontFamily::Monospace),
-            ),
-        ]
-        .into();
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 6.0);
-        style.spacing.interact_size.y = 30.0;
-        let dark = style.visuals.dark_mode;
-        let visuals = &mut style.visuals;
-        visuals.panel_fill = if dark {
-            Color32::from_rgb(24, 25, 31)
-        } else {
-            Color32::from_rgb(244, 245, 250)
-        };
-        visuals.selection.bg_fill = ACCENT;
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.hyperlink_color = if dark {
-            Color32::from_rgb(146, 157, 255)
-        } else {
-            ACCENT
-        };
-        let text = if dark {
-            Color32::from_rgb(226, 228, 238)
-        } else {
-            Color32::from_rgb(36, 38, 48)
-        };
-        for widget in [
-            &mut visuals.widgets.noninteractive,
-            &mut visuals.widgets.inactive,
-            &mut visuals.widgets.hovered,
-            &mut visuals.widgets.active,
-            &mut visuals.widgets.open,
-        ] {
-            widget.corner_radius = CornerRadius::same(8);
-            widget.fg_stroke.color = text;
-        }
-        if dark {
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(50, 53, 66);
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(62, 66, 82);
-            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(64, 68, 86);
-        } else {
-            // Text fields are white by default, like the cards they are on.
-            visuals.extreme_bg_color = Color32::from_rgb(240, 241, 248);
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(232, 234, 244);
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(212, 216, 232);
-        }
-        style.spacing.scroll = egui::style::ScrollStyle::solid();
-        style.spacing.scroll.bar_width = 8.0;
-    });
-}
-
-fn card_fill(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(34, 36, 45)
-    } else {
-        Color32::WHITE
-    }
+fn accent(ui: &egui::Ui) -> Color32 {
+    ui.visuals().selection.bg_fill
 }
 
 fn outline(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(58, 61, 74)
-    } else {
-        Color32::from_rgb(217, 220, 232)
-    }
+    ui.visuals().window_stroke.color
 }
 
 fn card<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(card_fill(ui))
-        .stroke(Stroke::new(1.0, outline(ui)))
+    let marked = tour::marks(ui, title).filter(|_| !title.is_empty());
+    let stroke = match marked {
+        Some(_) => Stroke::new(3.0, accent(ui)),
+        None => Stroke::new(1.0, outline(ui)),
+    };
+    let shown = egui::Frame::new()
+        .fill(ui.visuals().window_fill)
+        .stroke(stroke)
         .corner_radius(12)
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(title);
             contents(ui)
-        })
-        .inner
+        });
+    if marked == Some(true) {
+        shown.response.scroll_to_me(Some(Align::Min));
+    }
+    shown.inner
 }
 
 /// A button that fills the width, with its text in the middle.
@@ -229,15 +181,11 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().weak());
 }
 
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(
-        RichText::new(text)
-            .size(16.0)
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(ACCENT)
-    .corner_radius(10)
+fn primary<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
+    let color = ui.visuals().selection.stroke.color;
+    egui::Button::new(RichText::new(text).size(16.0).strong().color(color))
+        .fill(accent(ui))
+        .corner_radius(10)
 }
 
 /// Equally wide buttons of which one is chosen.
@@ -247,7 +195,7 @@ fn choices<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T,
             let selected = value == option;
             let mut text = RichText::new(*label);
             if selected {
-                text = text.color(Color32::WHITE);
+                text = text.color(ui.visuals().selection.stroke.color);
             }
             let button = egui::Button::selectable(selected, text).frame_when_inactive(true);
             if wide(ui, 34.0, true, button).clicked() {
@@ -279,11 +227,11 @@ fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
     let active = response.hovered()
         || response.has_focus()
         || ui.input(|input| !input.raw.hovered_files.is_empty());
-    let color = if active { ACCENT } else { outline(ui) };
+    let color = if active { accent(ui) } else { outline(ui) };
     let painter = ui.painter_at(rect);
     let inner = rect.shrink(1.0);
     if path.is_some() || active {
-        painter.rect_filled(inner, 10.0, ACCENT.gamma_multiply(0.10));
+        painter.rect_filled(inner, 10.0, accent(ui).gamma_multiply(0.10));
     }
     painter.rect_stroke(
         inner,
@@ -316,31 +264,151 @@ fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
         .clicked()
 }
 
-/// The files behind the first one, each with a button to leave it out.
-fn queue(ui: &mut egui::Ui, files: &mut Vec<PathBuf>, about: &str) {
-    if files.is_empty() {
-        return;
+/// Moves the file at `from` to the place of the one at `to`.
+fn reorder<T>(files: &mut Vec<T>, from: usize, to: usize) {
+    if from < files.len() && to < files.len() {
+        let file = files.remove(from);
+        files.insert(to, file);
     }
-    let mut remove = None;
-    egui::ScrollArea::vertical()
-        .id_salt("queue")
-        .max_height(140.0)
-        .show(ui, |ui| {
-            for (index, path) in files.iter().enumerate() {
-                line(ui, |ui| {
-                    if ui.button("Remove").clicked() {
-                        remove = Some(index);
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(name_of(path)).truncate());
-                    });
-                });
+}
+
+/// Six dots to drag a file by. The arrow keys move it too. Returns the new
+/// place.
+fn handle(ui: &mut egui::Ui, index: usize, path: &Path) -> Option<usize> {
+    let sense = egui::Sense::click_and_drag();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 26.0), egui::Sense::hover());
+    // The focus follows the file.
+    let response = ui.interact(rect, egui::Id::unique(("queue", path)), sense);
+    response.widget_info(|| {
+        let text = format!("Move {}", name_of(path));
+        egui::WidgetInfo::labeled(egui::Role::Button, true, text)
+    });
+    let color = if response.hovered() || response.has_focus() {
+        accent(ui)
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    for x in [-3.0, 3.0] {
+        for y in [-6.0, 0.0, 6.0] {
+            let at = rect.center() + Vec2::new(x, y);
+            ui.painter().circle_filled(at, 1.6, color);
+        }
+    }
+    if response.drag_started() {
+        response.request_focus();
+    }
+    response.dnd_set_drag_payload(index);
+    let mut to = None;
+    if response.has_focus() {
+        let arrows = egui::EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, arrows));
+        ui.input(|input| {
+            if input.key_pressed(egui::Key::ArrowUp) {
+                to = index.checked_sub(1);
+            } else if input.key_pressed(egui::Key::ArrowDown) {
+                to = Some(index + 1);
             }
         });
-    if let Some(index) = remove {
-        files.remove(index);
     }
+    response
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag this to change the order, or use the arrow keys.");
+    to
+}
+
+/// All files when there are several, each with a button to leave it out. They
+/// can be dragged, unless the order does not matter. Returns whether another
+/// file is the first one now.
+fn queue(
+    ui: &mut egui::Ui,
+    first: &mut Option<PathBuf>,
+    more: &mut Vec<PathBuf>,
+    ordered: bool,
+    about: &str,
+) -> bool {
+    if more.is_empty() {
+        return false;
+    }
+    let mut files: Vec<PathBuf> = first.iter().chain(more.iter()).cloned().collect();
+    let mut remove = None;
+    let mut change = None;
+    egui::ScrollArea::vertical()
+        .id_salt("queue")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for (index, path) in files.iter().enumerate() {
+                let row = ui.scope(|ui| {
+                    line(ui, |ui| {
+                        if ui.button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if ordered {
+                                let to = handle(ui, index, path);
+                                change = change.or(to.map(|to| (index, to)));
+                            }
+                            ui.weak(format!("{}.", index + 1));
+                            ui.add(egui::Label::new(name_of(path)).truncate());
+                        });
+                    });
+                });
+                // Not a widget of its own, or the button would not work.
+                let id = ui.scope_id().with(("row", index));
+                let row = ui.interact(row.response.rect, id, egui::Sense::hover());
+                if let Some(from) = row.dnd_hover_payload::<usize>() {
+                    let rect = row.rect;
+                    let y = if *from < index {
+                        rect.bottom()
+                    } else {
+                        rect.top()
+                    };
+                    let mark = Stroke::new(3.0, accent(ui));
+                    ui.painter().hline(rect.x_range(), y, mark);
+                }
+                if let Some(from) = row.dnd_release_payload::<usize>() {
+                    change = Some((*from, index));
+                }
+            }
+        });
     hint(ui, about);
+    match (remove, change) {
+        (Some(index), _) => {
+            files.remove(index);
+        }
+        (None, Some((from, to))) => reorder(&mut files, from, to),
+        (None, None) => return false,
+    }
+    let before = first.take();
+    *more = files.split_off(files.len().min(1));
+    *first = files.pop();
+    *first != before
+}
+
+fn own_color(ui: &mut egui::Ui, color: &mut Color32) {
+    let mut parts = [color.r(), color.g(), color.b()];
+    if ui.color_edit_button_srgb(&mut parts).changed() {
+        *color = Color32::from_rgb(parts[0], parts[1], parts[2]);
+    }
+}
+
+/// A round button for one colour.
+fn swatch(ui: &mut egui::Ui, chosen: &mut Color32, color: Color32, name: &str) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+    let selected = *chosen == color;
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, name));
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        let ring = Stroke::new(2.0, ui.visuals().text_color());
+        painter.circle_stroke(rect.center(), 12.0, ring);
+    }
+    painter.circle_filled(rect.center(), 9.0, color);
+    if response.on_hover_text(name).clicked() {
+        *chosen = color;
+    }
 }
 
 fn split_text(split: Option<Split>) -> String {
@@ -625,6 +693,15 @@ impl Create {
         self.input.iter().chain(more)
     }
 
+    /// Prepares for another first file.
+    fn start_with(&mut self) {
+        // The split of another file that was not finished.
+        if self.unfinished.take().is_some() {
+            self.split = None;
+        }
+        self.name_output();
+    }
+
     /// Chooses the usual name for the video.
     fn name_output(&mut self) {
         let Some(input) = &self.input else { return };
@@ -877,7 +954,7 @@ impl Contents {
                 1 => ("Restore this file".to_owned(), true),
                 count => (format!("Restore these {count} files"), !long),
             };
-            if wide(ui, 40.0, ready, primary(&text)).clicked() {
+            if wide(ui, 40.0, ready, primary(ui, &text)).clicked() {
                 chosen = Some(only);
             }
             hint(
@@ -1024,6 +1101,12 @@ impl Example {
 
 struct App {
     program: PathBuf,
+    settings: Settings,
+    /// Tests remember nothing.
+    settings_folder: Option<PathBuf>,
+    tour: Option<Tour>,
+    /// Choosing the colours.
+    painting: bool,
     tab: Tab,
     create: Create,
     restore: Restore,
@@ -1033,6 +1116,8 @@ struct App {
     job: Option<Job>,
     task: Task,
     outcome: Option<Outcome>,
+    /// The speed of the last job.
+    graph: Option<Graph>,
     /// The files from the queue that were handled.
     finished: Vec<Finished>,
     /// The size of what goes into the video that is being made.
@@ -1062,6 +1147,11 @@ impl App {
     fn new(program: PathBuf, file: Option<PathBuf>) -> App {
         let mut app = App {
             program,
+            settings: Settings::default(),
+            settings_folder: None,
+            tour: None,
+            painting: false,
+            graph: None,
             tab: Tab::Create,
             create: Create {
                 input: None,
@@ -1138,11 +1228,7 @@ impl App {
         match field {
             Field::Input => {
                 self.create.input = Some(path);
-                // The split of another file that was not finished.
-                if self.create.unfinished.take().is_some() {
-                    self.create.split = None;
-                }
-                self.create.name_output();
+                self.create.start_with();
             }
             Field::AddInput | Field::AddFolder if self.create.input.is_none() => {
                 self.choose(Field::Input, path)
@@ -1467,9 +1553,11 @@ impl App {
                 open = Some(Field::Input);
             }
             let before = create.is_package();
-            queue(
+            let another = queue(
                 ui,
+                &mut create.input,
                 &mut create.waiting,
+                !create.together,
                 if create.together {
                     "They come back together, in a folder with the name of the video."
                 } else {
@@ -1479,7 +1567,9 @@ impl App {
             if !create.waiting.is_empty() {
                 ui.checkbox(&mut create.together, "Put everything in one video");
             }
-            if create.is_package() != before {
+            if another {
+                create.start_with();
+            } else if create.is_package() != before {
                 create.name_output();
             }
             ui.horizontal(|ui| {
@@ -1767,7 +1857,9 @@ impl App {
             if restore.video.is_some() {
                 queue(
                     ui,
+                    &mut restore.video,
                     &mut restore.more,
+                    true,
                     "The parts of a file are put together, in any order.",
                 );
                 ui.horizontal(|ui| {
@@ -1871,7 +1963,7 @@ impl App {
                 Some(fraction) => {
                     ui.add(
                         egui::ProgressBar::new(fraction)
-                            .fill(ACCENT)
+                            .fill(accent(ui))
                             .desired_height(14.0),
                     );
                 }
@@ -1891,6 +1983,10 @@ impl App {
                 ui,
                 live.map(|(name, value)| (name.as_str(), value.as_str())),
             );
+            if job.graph().is_ready() {
+                ui.add_space(6.0);
+                job.graph().show(ui);
+            }
             ui.add_space(4.0);
             let busy = matches!(job.stage(), Stage::Cancelling | Stage::Installing);
             ui.horizontal(|ui| {
@@ -1965,7 +2061,7 @@ impl App {
                     let Some(path) = paths.first() else { return };
                     ui.add_space(6.0);
                     if ui
-                        .add(primary("Show in folder").min_size(Vec2::new(200.0, 40.0)))
+                        .add(primary(ui, "Show in folder").min_size(Vec2::new(200.0, 40.0)))
                         .clicked()
                     {
                         show_in_folder(path);
@@ -2005,7 +2101,7 @@ impl App {
                         });
                     }
                     ui.add_space(4.0);
-                    close = ui.add(primary("Back")).clicked();
+                    close = ui.add(primary(ui, "Back")).clicked();
                 });
             }
         }
@@ -2019,6 +2115,9 @@ impl App {
         if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome
             && !details.is_empty()
         {
+            if let Some(graph) = self.graph.as_ref().filter(|graph| graph.is_ready()) {
+                card(ui, "Speed", |ui| graph.show(ui));
+            }
             cards(ui, details);
             if ui.button("Copy all details").clicked() {
                 ui.ctx().copy_text(as_text(details));
@@ -2053,7 +2152,7 @@ impl App {
                 .max_height(260.0)
                 .show(ui, |ui| ui.label(&question.detail));
             ui.horizontal(|ui| {
-                if ui.add(primary("Install")).clicked() {
+                if ui.add(primary(ui, "Install")).clicked() {
                     job.answer(true);
                 }
                 if ui.button("Not now").clicked() {
@@ -2078,7 +2177,7 @@ impl App {
                 left.as_secs() + 1
             ));
             ui.horizontal(|ui| {
-                stop = ui.add(primary("Keep it on")).clicked();
+                stop = ui.add(primary(ui, "Keep it on")).clicked();
                 now |= ui.button("Shut down now").clicked();
             });
         });
@@ -2092,13 +2191,62 @@ impl App {
         }
     }
 
+    fn remember(&self) {
+        if let Some(folder) = &self.settings_folder {
+            self.settings.save(folder);
+        }
+    }
+
+    /// Lets somebody choose how the window looks.
+    fn colours(&mut self, ctx: &egui::Context) {
+        let look = &mut self.settings.look;
+        let before = *look;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("colours")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.strong("Theme");
+            let (first, second) = theme::Base::ALL.split_at(3);
+            choices(ui, &mut look.base, first);
+            choices(ui, &mut look.base, second);
+            if look.base == theme::Base::Own {
+                ui.horizontal(|ui| {
+                    own_color(ui, &mut look.background);
+                    ui.label("Background");
+                });
+            }
+            ui.add_space(6.0);
+            ui.strong("Colour of buttons");
+            ui.horizontal(|ui| {
+                for (color, name) in theme::ACCENTS {
+                    swatch(ui, &mut look.accent, color, name);
+                }
+                own_color(ui, &mut look.accent);
+                hint(ui, "or your own");
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                close = ui.add(primary(ui, "Ready")).clicked();
+                if ui.button("As it was").clicked() {
+                    *look = Look::default();
+                }
+            });
+        });
+        if *look != before {
+            look.apply(ctx);
+        }
+        if close || response.should_close() {
+            self.painting = false;
+            self.remember();
+        }
+    }
+
     fn close_question(&mut self, ctx: &egui::Context) {
         let response = egui::Modal::new(egui::Id::unique("close")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.strong("Stop and close?");
             ui.label("The current job is not finished yet and will be cancelled.");
             ui.horizontal(|ui| {
-                if ui.add(primary("Stop and close")).clicked() {
+                if ui.add(primary(ui, "Stop and close")).clicked() {
                     self.closing = true;
                     if let Some(job) = &mut self.job {
                         job.cancel();
@@ -2164,6 +2312,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(500));
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
+                self.graph = Some(job.take_graph());
                 self.job = None;
                 self.confirm_close = false;
                 self.ended(outcome, took, &ctx);
@@ -2185,6 +2334,9 @@ impl eframe::App for App {
             self.dropped_all(dropped);
         }
 
+        if let Some(tour) = &mut self.tour {
+            self.tab = tour.prepare(&ctx);
+        }
         let margin = Margin::symmetric(20, 14);
         let panel = egui::Frame::new()
             .fill(ui.visuals().panel_fill)
@@ -2195,7 +2347,16 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("file2video");
-                    hint(ui, "Turn any file into a video, and back.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.painting |= ui.button("Colours").clicked();
+                        if idle && self.tour.is_none() && ui.button("Tour").clicked() {
+                            self.tour = Some(Tour::default());
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let text = RichText::new("Turn any file into a video, and back.");
+                            ui.add(egui::Label::new(text.small().weak()).truncate());
+                        });
+                    });
                 });
                 let before = self.tab;
                 ui.add_enabled_ui(idle, |ui| {
@@ -2213,7 +2374,16 @@ impl eframe::App for App {
                 }
             });
         let mut task = None;
-        if idle {
+        if let Some(tour) = self.tour.as_mut().filter(|_| idle) {
+            let over = egui::Panel::bottom("tour")
+                .frame(panel)
+                .show(ui, |ui| tour.show(ui));
+            if over.inner {
+                self.tour = None;
+                self.settings.toured = true;
+                self.remember();
+            }
+        } else if idle {
             egui::Panel::bottom("action").frame(panel).show(ui, |ui| {
                 if let Some(notice) = &self.notice {
                     ui.label(RichText::new(notice).color(DANGER));
@@ -2250,7 +2420,7 @@ impl eframe::App for App {
                             .then_some("Choose a video first"),
                     ),
                 };
-                let button = primary(missing.unwrap_or(label));
+                let button = primary(ui, missing.unwrap_or(label));
                 if wide(ui, 46.0, missing.is_none(), button).clicked() {
                     task = Some(match self.tab {
                         Tab::Create => Task::Create,
@@ -2319,6 +2489,8 @@ impl eframe::App for App {
             self.shut_down_question(&ctx);
         } else if self.confirm_close {
             self.close_question(&ctx);
+        } else if self.painting {
+            self.colours(&ctx);
         } else {
             self.permission(&ctx);
         }
@@ -2443,6 +2615,128 @@ mod tests {
             let program = OsString::from("file2video");
             crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
         }
+    }
+
+    /// Shows one frame, and returns what it draws.
+    fn frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Default::default(),
+                egui::vec2(620.0, 760.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut window = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut window));
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    fn find(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(clipped.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("the text is visible")
+    }
+
+    #[test]
+    fn the_queue_can_be_dragged_into_another_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        let files = ["a.txt", "b.txt", "c.txt"].map(|name| dir.join(name));
+        for file in &files {
+            fs::write(file, "text").unwrap();
+        }
+        app.dropped_all(files.to_vec());
+        let ctx = egui::Context::default();
+        Look::default().apply(&ctx);
+        frame(&mut app, &ctx, vec![]);
+        let shapes = frame(&mut app, &ctx, vec![]);
+        // The dots are left of the number.
+        let row = |number: &str| find(&shapes, number) - egui::vec2(18.0, 0.0);
+        let (from, to) = (row("3."), row("1."));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for event in [
+            egui::Event::PointerMoved(from),
+            button(from, true),
+            egui::Event::PointerMoved(from - egui::vec2(0.0, 12.0)),
+            egui::Event::PointerMoved(to),
+            egui::Event::PointerMoved(to),
+            button(to, false),
+        ] {
+            frame(&mut app, &ctx, vec![event]);
+        }
+        assert_eq!(app.create.input.as_ref(), Some(&files[2]));
+        assert_eq!(app.create.waiting, files[..2]);
+        // The first one gives the video its name.
+        assert_eq!(app.create.output, Some(dir.join("c.mp4")));
+        // The dots have the focus now, and the keys work too.
+        frame(&mut app, &ctx, vec![]);
+        let key = egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, &ctx, vec![key]);
+        let order: Vec<_> = app.create.input.iter().chain(&app.create.waiting).collect();
+        assert_eq!(order, [&files[0], &files[2], &files[1]]);
+    }
+
+    #[test]
+    fn the_tour_shows_every_part_and_can_be_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        let folder = temp.path().join("settings");
+        app.settings_folder = Some(folder.clone());
+        app.tour = Some(Tour::default());
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            click(&mut app, &ctx, "Next");
+            assert!(!Settings::load(&folder).toured);
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.tab == Tab::Restore);
+        click(&mut app, &ctx, "Next");
+        click(&mut app, &ctx, "Start");
+        assert!(app.tour.is_none() && app.tab == Tab::Create);
+        assert!(Settings::load(&folder).toured);
+        click(&mut app, &ctx, "Tour");
+        assert!(app.tour.is_some());
+        click(&mut app, &ctx, "Skip the tour");
+        assert!(app.tour.is_none());
+    }
+
+    #[test]
+    fn the_chosen_colours_stay() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.settings_folder = Some(temp.path().to_owned());
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Colours");
+        click(&mut app, &ctx, "Black");
+        assert_eq!(ctx.global_style().visuals.panel_fill, Color32::BLACK);
+        click(&mut app, &ctx, "Ready");
+        assert!(!app.painting);
+        let saved = Settings::load(temp.path());
+        assert_eq!(saved.look.base, theme::Base::Black);
     }
 
     #[test]
@@ -2640,7 +2934,7 @@ printf '@done\t%s\n' "$3" >&2"#;
     /// Draws the window and clicks on a label, as soon as it is there.
     #[cfg(unix)]
     fn click(app: &mut App, ctx: &egui::Context, label: &str) {
-        style(ctx);
+        Look::default().apply(ctx);
         let mut window = eframe::Frame::_new_kittest();
         let mut frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput {

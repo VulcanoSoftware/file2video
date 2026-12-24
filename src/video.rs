@@ -1099,6 +1099,7 @@ impl Progress {
             && (n == self.total || self.reported.elapsed().as_millis() >= 200)
         {
             crate::worker::progress(n, self.total);
+            crate::worker::ready(bytes);
             crate::worker::live(&crate::details::live(n, self.total, &status));
             self.reported = Instant::now();
         }

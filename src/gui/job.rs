@@ -1,6 +1,7 @@
 //! Runs one encode or decode in a separate process and follows its progress.
 //! See `worker.rs` for the other side.
 
+use super::graph::Graph;
 use crate::worker;
 use crate::worker::unescape;
 use eframe::egui;
@@ -43,6 +44,8 @@ enum Event {
     Detail(Detail),
     /// The numbers of the running job.
     Live(Vec<(String, String)>),
+    /// How many bytes are ready.
+    Bytes(u64),
     Step(String),
     Measuring {
         step: u32,
@@ -82,6 +85,7 @@ fn parse(line: &str) -> Event {
                 }
                 Event::Live(rows)
             }
+            "bytes" => Event::Bytes(fields.next()?.parse().ok()?),
             "step" => Event::Step(unescape(fields.next()?)),
             "measure" => Event::Measuring {
                 step: fields.next()?.parse().ok()?,
@@ -174,6 +178,7 @@ pub struct Job {
     done: Vec<PathBuf>,
     details: Details,
     live: Vec<(String, String)>,
+    graph: Graph,
     files: Vec<(String, u64)>,
     started: Instant,
     paused: Option<Instant>,
@@ -247,6 +252,7 @@ impl Job {
             done: Vec::new(),
             details: Vec::new(),
             live: Vec::new(),
+            graph: Graph::default(),
             files: Vec::new(),
             started: Instant::now(),
             paused: None,
@@ -276,6 +282,14 @@ impl Job {
     /// Numbers that change all the time.
     pub fn live(&self) -> &[(String, String)] {
         &self.live
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn take_graph(&mut self) -> Graph {
+        std::mem::take(&mut self.graph)
     }
 
     /// Without the pauses.
@@ -386,6 +400,10 @@ impl Job {
                         None => self.details.push(detail),
                     }
                 }
+                Event::Bytes(bytes) => {
+                    let at = self.running().as_secs_f64();
+                    self.graph.add(at, bytes);
+                }
                 Event::Live(rows) => self.live = rows,
                 Event::Step(text) => {
                     self.first_frame = None;
@@ -477,6 +495,7 @@ mod tests {
 
     #[test]
     fn worker_lines_are_understood() {
+        assert_eq!(parse("@bytes\t12"), Event::Bytes(12));
         assert_eq!(
             parse("@progress\t12\t96"),
             Event::Frames(Frames {

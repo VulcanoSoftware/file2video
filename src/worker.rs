@@ -158,6 +158,13 @@ pub fn progress(frame: u64, frames: u64) {
     }
 }
 
+/// How many bytes of the job are ready.
+pub fn ready(bytes: u64) {
+    if !measuring() {
+        send("bytes", &[&bytes]);
+    }
+}
+
 /// The numbers of the running job; they replace the earlier ones.
 pub fn live(rows: &[(&'static str, String)]) {
     if !measuring() {
