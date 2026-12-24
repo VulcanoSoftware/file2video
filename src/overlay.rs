@@ -9,6 +9,7 @@
 //! VP9 defines the result down to the last bit. So the values of a block are
 //! tried here first, and changed until every wave means the right thing.
 
+use crate::details::Watch;
 use crate::lattice::{AREA, BLOCK, Block, EVERY, Waves, extremes, forward, modulate_block, round};
 use crate::video::{Prefetch, Process, Tools, local_path};
 use crate::vp9::{self, Ends, Quality, SCAN};
@@ -21,6 +22,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
 use tempfile::TempPath;
 
 /// Waves that carry data, and how precise they must be.
@@ -946,44 +948,67 @@ pub(crate) fn lay<T: Send + Sync>(
     feed: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
 ) -> Result<u64> {
     let batch = rayon::current_num_threads().max(2);
+    let started = Instant::now();
     std::thread::scope(|scope| -> Result<u64> {
         let (pictures, incoming) = mpsc::sync_channel::<T>(2 * batch);
         let (prepared, batches) = mpsc::sync_channel(1);
         let (finished, frames) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
         // Collects what belongs together.
-        let collector = scope.spawn(move || -> Result<()> {
+        let collector = scope.spawn(move || -> Result<[Watch; 2]> {
+            let [mut data, mut background] = <[Watch; 2]>::default();
             loop {
                 let mut group = Vec::with_capacity(batch);
-                for data in incoming.iter().take(batch) {
-                    group.push((data, clean.next()?));
+                while group.len() < batch {
+                    let Ok(data) = data.time(|| incoming.recv()) else {
+                        break;
+                    };
+                    group.push((data, background.time(|| clean.next())?));
                 }
                 if group.is_empty() || prepared.send(group).is_err() {
-                    return Ok(());
+                    return Ok([data, background]);
                 }
             }
         });
         let drawer = scope.spawn(move || {
+            let mut drawing = Watch::default();
+            let mut hidden = 0;
             for group in batches {
-                let frames = group
-                    .par_iter()
-                    .map(|(data, picture)| vp9::bundle(&[&picture.hidden, &draw(data, picture)]))
-                    .collect();
+                let frames = drawing.time(|| {
+                    group
+                        .par_iter()
+                        .map(|(data, picture)| {
+                            vp9::bundle(&[&picture.hidden, &draw(data, picture)])
+                        })
+                        .collect()
+                });
+                hidden += group
+                    .iter()
+                    .map(|(_, picture)| picture.hidden.len() as u64)
+                    .sum::<u64>();
                 if finished.send(frames).is_err() {
-                    return;
+                    break;
                 }
             }
+            (drawing, hidden)
         });
-        let writer = scope.spawn(move || -> Result<u64> {
+        let writer = scope.spawn(move || -> Result<(u64, Watch, u64)> {
+            let mut writing = Watch::default();
+            let mut bytes = 0;
             for group in frames {
-                for frame in &group {
-                    muxer.push(frame)?;
-                    for _ in 1..hold {
-                        muxer.push(&vp9::AGAIN)?;
+                writing.time(|| -> Result<()> {
+                    for frame in &group {
+                        bytes += frame.len() as u64;
+                        muxer.push(frame)?;
+                        for _ in 1..hold {
+                            muxer.push(&vp9::AGAIN)?;
+                        }
                     }
-                }
+                    Ok(())
+                })?;
                 show(muxer.frames)?;
             }
-            muxer.finish()
+            let written = writing.time(|| muxer.finish())?;
+            Ok((written, writing, bytes))
         });
         let fed = feed(&mut |data| {
             ensure!(
@@ -995,10 +1020,22 @@ pub(crate) fn lay<T: Send + Sync>(
         drop(pictures);
         // The first one that failed knows why.
         let collected = collector.join().expect("a thread stopped");
-        drawer.join().expect("a thread stopped");
-        let written = writer.join().expect("a thread stopped")?;
-        collected?;
+        let (drawing, hidden) = drawer.join().expect("a thread stopped");
+        let (written, writing, bytes) = writer.join().expect("a thread stopped")?;
+        let [data, background] = collected?;
         fed?;
+        crate::log::note(format_args!(
+            "Time: {:.2} s in all; waiting for the background {:.2} s, waiting for data {:.2} s, drawing {:.2} s, writing {:.2} s (these overlap)",
+            started.elapsed().as_secs_f64(),
+            background.seconds(),
+            data.seconds(),
+            drawing.seconds(),
+            writing.seconds(),
+        ));
+        crate::log::note(format_args!(
+            "Pictures: {} bytes for the data, {hidden} bytes for the background; the rest of the file is sound and the index",
+            bytes.saturating_sub(hidden)
+        ));
         Ok(written)
     })
 }

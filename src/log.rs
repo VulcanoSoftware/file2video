@@ -118,6 +118,11 @@ fn write(text: &str) {
     let _ = file.write_all(lines.as_bytes());
 }
 
+/// Whether there is a log, for details that take time to find out.
+pub fn active() -> bool {
+    LOG.get().is_some()
+}
+
 /// Writes a detail to the log only.
 pub fn note(text: Arguments) {
     if LOG.get().is_some() {

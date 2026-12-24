@@ -66,6 +66,23 @@ pub fn advance(frame: u64, frames: u64, coded: u64) -> Status {
     }
 }
 
+/// Adds up the time that one step of a job takes.
+#[derive(Default)]
+pub struct Watch(Duration);
+
+impl Watch {
+    pub fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = work();
+        self.0 += started.elapsed();
+        result
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.0.as_secs_f64()
+    }
+}
+
 /// Shows one property of the job, but not of trial encodes.
 pub fn show(name: &str, value: &str) {
     if crate::worker::measuring() {

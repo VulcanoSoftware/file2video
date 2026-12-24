@@ -21,7 +21,7 @@ const ITERATIONS: usize = 40;
 /// Makes up for min-sum being too sure of itself.
 const DAMPING: f32 = 0.8;
 
-type Lanes = [f32; LANES];
+pub type Lanes = [f32; LANES];
 
 /// The xorshift generator behind every pseudo-random choice in the format.
 pub struct Random(u32);

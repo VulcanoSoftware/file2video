@@ -358,7 +358,7 @@ Checks whether every GPU can encode and offers to install the driver it needs. S
 | --- | --- |
 | `--ffmpeg <PATH>` | FFmpeg executable (default: from `PATH`, auto-downloaded when missing). |
 | `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. |
-| `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
+| `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. For `--online` videos and stealth videos in VP9 it also has the time that each step took, and restoring an `--online` video adds how many bits a website damaged. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
 | `--gpu <MODE>` | Hardware encoder for `encode`: `auto` (default), `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox`. See [GPU acceleration](#gpu-acceleration). |
 | `--threads <N>` | Thread limit for the Rust error-correction pool and for FFmpeg (default: `0` = automatic). |

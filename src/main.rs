@@ -1808,6 +1808,7 @@ fn decode_online(
         let layout = Layout::parse(&ecc_header, parity, header.protected(), true)?;
         decrypt_staged(stream, layout, password, dir)
     })();
+    reader.report();
     if reader.broken() > 0 {
         eprintln!(
             "Warning: {} parts of the video were too damaged for the first error correction.",

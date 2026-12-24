@@ -19,9 +19,10 @@
 //! the reader scales those back.
 
 use crate::avc::{self, Headers, Kind, Repeater};
+use crate::details::Watch;
 use crate::format::{Layout, filler, validate_resolution};
 use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
-use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Random};
+use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
@@ -713,7 +714,75 @@ pub struct Reader {
     ended: bool,
     /// Code blocks that could not be repaired.
     broken: u64,
+    damage: Damage,
+    waiting: Watch,
+    repairing: Watch,
     progress: Progress,
+}
+
+/// How many bits of the code blocks were wrong or lost.
+#[derive(Default)]
+struct Damage {
+    /// Blocks by the share of wrong bits; see `LIMITS`.
+    blocks: [u64; Damage::LIMITS.len() + 1],
+    wrong: u64,
+    worst: usize,
+    /// Blocks that could not be repaired, so nobody knows how wrong they are.
+    broken: u64,
+}
+
+impl Damage {
+    /// Percentages of the bits in a block.
+    const LIMITS: [usize; 5] = [0, 1, 2, 4, 6];
+
+    /// Adds a block with this many wrong bits, or one that is lost.
+    fn add(&mut self, wrong: Option<usize>) {
+        let Some(wrong) = wrong else {
+            self.broken += 1;
+            return;
+        };
+        let at = Self::LIMITS
+            .iter()
+            .position(|limit| wrong * 100 <= limit * BLOCK_BITS)
+            .unwrap_or(Self::LIMITS.len());
+        self.blocks[at] += 1;
+        self.wrong += wrong as u64;
+        self.worst = self.worst.max(wrong);
+    }
+
+    fn plus(mut self, other: Self) -> Self {
+        for (sum, blocks) in self.blocks.iter_mut().zip(other.blocks) {
+            *sum += blocks;
+        }
+        self.wrong += other.wrong;
+        self.worst = self.worst.max(other.worst);
+        self.broken += other.broken;
+        self
+    }
+}
+
+impl std::fmt::Display for Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let right: u64 = self.blocks.iter().sum();
+        if right == 0 {
+            return write!(f, "all {} blocks lost", self.broken);
+        }
+        let share = |wrong: f64, bits: f64| 100.0 * wrong / bits.max(1.0);
+        let bits = BLOCK_BITS as f64;
+        write!(
+            f,
+            "{} of {} blocks lost; in the others {:.2}% of the bits were wrong, {:.2}% in the worst one (about 8% can be repaired). Blocks without errors: {}",
+            self.broken,
+            right + self.broken,
+            share(self.wrong as f64, right as f64 * bits),
+            share(self.worst as f64, bits),
+            self.blocks[0],
+        )?;
+        for (limit, blocks) in Self::LIMITS[1..].iter().zip(&self.blocks[1..]) {
+            write!(f, ", up to {limit}%: {blocks}")?;
+        }
+        write!(f, ", more: {}", self.blocks[Self::LIMITS.len()])
+    }
 }
 
 impl Reader {
@@ -752,6 +821,9 @@ impl Reader {
             bytes: 0,
             ended: false,
             broken: 0,
+            damage: Damage::default(),
+            waiting: Watch::default(),
+            repairing: Watch::default(),
             progress: Progress::new("Decode", header.frames()),
             header,
         }
@@ -786,7 +858,9 @@ impl Reader {
                 }
             }
             // The other side hangs up at the end of the video.
-            let Some(frame) = (!self.ended).then(|| self.incoming.recv().ok()).flatten() else {
+            let incoming = &self.incoming;
+            let frame = (!self.ended).then(|| self.waiting.time(|| incoming.recv()).ok());
+            let Some(frame) = frame.flatten() else {
                 self.ended = true;
                 break;
             };
@@ -800,7 +874,9 @@ impl Reader {
             let frame = self.frames.min(self.progress.total());
             self.progress.update(frame, self.bytes)?;
         }
-        self.decode_group();
+        let mut repairing = std::mem::take(&mut self.repairing);
+        repairing.time(|| self.decode_group());
+        self.repairing = repairing;
         self.first = end;
         self.bytes += self.buffer.len() as u64;
         self.pos = 0;
@@ -811,7 +887,9 @@ impl Reader {
         self.buffer.resize(self.header.group_bytes(), 0);
         let (order, flips) = (&self.map.order, &self.flips);
         let (group, code) = (&self.group, &self.code);
-        self.broken += self
+        // How much was wrong is only of interest for the log.
+        let logged = crate::log::active();
+        let damage = self
             .buffer
             .par_chunks_mut(LANES * DATA_BYTES)
             .enumerate()
@@ -829,13 +907,48 @@ impl Reader {
                     }
                 }
                 let mut data = [[0; DATA_BYTES]; LANES];
+                let before: Vec<Lanes> = if logged { bits.clone() } else { Vec::new() };
                 let right = code.decode(&mut bits, &mut data);
                 for (out, data) in out.as_chunks_mut::<DATA_BYTES>().0.iter_mut().zip(&data) {
                     out.copy_from_slice(data);
                 }
-                right[..count].iter().filter(|right| !**right).count() as u64
+                let mut damage = Damage::default();
+                for (lane, &right) in right[..count].iter().enumerate() {
+                    let wrong = before.iter().zip(&bits).filter(|(before, after)| {
+                        before[lane] == 0.0 || (before[lane] < 0.0) != (after[lane] < 0.0)
+                    });
+                    damage.add(right.then(|| wrong.count()));
+                }
+                damage
             })
-            .sum::<u64>();
+            .reduce(Damage::default, Damage::plus);
+        self.broken += damage.broken;
+        self.damage = std::mem::take(&mut self.damage).plus(damage);
+    }
+
+    /// Writes to the log how well the video survived.
+    pub fn report(&self) {
+        let header = &self.header;
+        crate::log::note(format_args!(
+            "Pattern: {} waves per block at intensity {}, {} frames per picture, {} pictures, {} parity symbols, {}",
+            header.waves,
+            header.intensity,
+            header.hold,
+            header.pictures(),
+            header.parity,
+            if header.plain {
+                "over grey"
+            } else {
+                "over a video"
+            },
+        ));
+        crate::log::note(format_args!("Damage: {}", self.damage));
+        crate::log::note(format_args!(
+            "Time: waiting for frames {:.2} s, repairing {:.2} s; {} frames read",
+            self.waiting.seconds(),
+            self.repairing.seconds(),
+            self.frames,
+        ));
     }
 }
 
@@ -1365,6 +1478,25 @@ mod tests {
             parity: 16,
             words: 40,
         }
+    }
+
+    #[test]
+    fn the_log_tells_how_much_was_wrong() {
+        let mut damage = Damage::default();
+        damage.add(None);
+        assert_eq!(damage.to_string(), "all 1 blocks lost");
+        let mut damage = Damage::default();
+        damage.add(Some(0));
+        damage.add(Some(BLOCK_BITS / 20));
+        let mut other = Damage::default();
+        other.add(None);
+        let text = damage.plus(other).to_string();
+        assert!(text.starts_with("1 of 3 blocks lost"), "{text}");
+        assert!(text.contains("Blocks without errors: 1"), "{text}");
+        assert!(
+            text.ends_with("up to 4%: 0, up to 6%: 1, more: 0"),
+            "{text}"
+        );
     }
 
     #[test]
