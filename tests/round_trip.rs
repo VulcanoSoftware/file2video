@@ -2680,3 +2680,30 @@ fn every_kind_of_video_stays_the_same_kind_after_adding() {
     let hidden = left.iter().filter(|name| name.starts_with('.')).count();
     assert_eq!(hidden, 0, "{left:?}");
 }
+
+#[test]
+fn a_video_can_hide_in_a_background_that_comes_with_the_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(100_000);
+    fs::write(dir.join("a.bin"), &data).unwrap();
+    let encode = |name: &str| {
+        Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .current_dir(dir)
+            .env("FILE2VIDEO_CACHE", dir.join("cache"))
+            .args(["encode", "a.bin", name, "--no-password", "--no-download"])
+            .args(["--stealth", "rain"])
+            .output()
+            .unwrap()
+    };
+    success(encode("a.mp4"));
+    let made: Vec<_> = names(&dir.join("cache/backgrounds"));
+    assert_eq!(made.len(), 1, "{made:?}");
+    let about = fs::metadata(dir.join("cache/backgrounds").join(&made[0])).unwrap();
+    // The second time it is there already.
+    success(encode("b.mp4"));
+    let again = fs::metadata(dir.join("cache/backgrounds").join(&made[0])).unwrap();
+    assert_eq!(about.modified().unwrap(), again.modified().unwrap());
+    success(cli(dir, &["decode", "b.mp4", "back.bin"]));
+    assert!(fs::read(dir.join("back.bin")).unwrap() == data);
+}

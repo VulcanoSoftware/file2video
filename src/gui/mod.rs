@@ -13,6 +13,7 @@ mod viewer;
 
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
+use crate::scenery::SCENES;
 use crate::video::{human_duration, size_text};
 use crate::{details, download, journal, preview};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
@@ -213,7 +214,12 @@ fn choices<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T,
 
 /// A large area to drop a file on or click; returns whether it was clicked.
 fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
+    let scene = path.and_then(crate::scenery::named);
     let (title, detail) = match path {
+        Some(path) if scene.is_some() => (
+            scene_title(path).to_owned(),
+            "made by file2video  -  click to choose your own".to_owned(),
+        ),
         Some(path) => (
             name_of(path),
             match std::fs::metadata(path) {
@@ -268,6 +274,26 @@ fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+/// The name of a background that comes with the program.
+fn scene_title(path: &Path) -> &'static str {
+    let mut all = SCENES.iter();
+    let found = all.find(|(_, name, _)| path == Path::new(name));
+    found.map_or("", |(_, _, title)| title)
+}
+
+/// Buttons for the backgrounds that come with the program.
+fn scenes(ui: &mut egui::Ui, background: &mut Option<PathBuf>) {
+    ui.horizontal(|ui| {
+        ui.label("Or use:");
+        for (_, name, title) in SCENES {
+            let chosen = background.as_deref() == Some(Path::new(name));
+            if ui.add(egui::Button::new(title).selected(chosen)).clicked() {
+                *background = Some(name.into());
+            }
+        }
+    });
 }
 
 /// Moves the file at `from` to the place of the one at `to`.
@@ -920,11 +946,14 @@ struct Contents {
 }
 
 /// Buttons to put more files in the video.
-fn more_files(ui: &mut egui::Ui, background: Option<&Path>, hidden: bool) -> Option<Field> {
+fn more_files(ui: &mut egui::Ui, background: &mut Option<PathBuf>, hidden: bool) -> Option<Field> {
     let mut open = None;
     card(ui, "Put more files in this video", |ui| {
-        if hidden && location(ui, background, "Choose the background video again") {
-            open = Some(Field::PackBackground);
+        if hidden {
+            if location(ui, background.as_deref(), "Choose a background video") {
+                open = Some(Field::PackBackground);
+            }
+            scenes(ui, background);
         }
         ui.horizontal(|ui| {
             let ready = !hidden || background.is_some();
@@ -1474,6 +1503,7 @@ impl App {
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
         if let Some(folder) = near
             .and_then(Path::parent)
+            .filter(|folder| !folder.as_os_str().is_empty())
             .or(self.restore.folder.as_deref())
         {
             dialog = dialog.set_directory(folder);
@@ -1748,6 +1778,7 @@ impl App {
                     ) {
                         open = Some(Field::Background);
                     }
+                    scenes(ui, &mut create.background);
                     ui.label("Hidden pattern");
                     choices(
                         ui,
@@ -2270,7 +2301,7 @@ impl App {
                 let hidden = details
                     .iter()
                     .any(|detail| detail.name == "Kind" && detail.value.starts_with("stealth"));
-                self.pack = more_files(ui, self.restore.background.as_deref(), hidden);
+                self.pack = more_files(ui, &mut self.restore.background, hidden);
             }
         }
         if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome

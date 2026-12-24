@@ -39,6 +39,7 @@ mod photos;
 mod play;
 mod preview;
 mod report;
+mod scenery;
 mod space;
 mod stealth;
 mod video;
@@ -156,7 +157,8 @@ enum Operation {
         online: bool,
         /// Hide the data as a faint differential-luma layer over this
         /// background video; decoding is blind and does not need it again
-        /// (see the README, "Stealth mode").
+        /// (see the README, "Stealth mode"). "fire", "rain", "snow" and
+        /// "aurora" are backgrounds that file2video makes itself.
         #[arg(long, value_name = "VIDEO_PATH")]
         stealth: Option<PathBuf>,
         /// Use the older stealth layer of block pairs, with this block size
@@ -3474,6 +3476,9 @@ fn run(cli: Cli) -> Result<()> {
             add,
             preview,
         } => {
+            let stealth = stealth
+                .map(|path| scenery::background(&tools, path))
+                .transpose()?;
             let job = Making {
                 tools: &tools,
                 layer: stealth.as_deref().map(|background| StealthLayer {

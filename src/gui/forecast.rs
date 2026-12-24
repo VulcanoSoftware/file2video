@@ -10,7 +10,7 @@ use crate::format::{CRYPTO_SIZE, Layout, META_SIZE, video_dimension};
 use crate::parts::Split;
 use crate::payload::Source;
 use crate::video::{human_duration, size_text};
-use crate::{direct, download, lattice, online, package, payload, stealth, video};
+use crate::{direct, download, lattice, online, package, payload, scenery, stealth, video};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
@@ -71,6 +71,10 @@ fn read_file(path: &Path) -> Result<Fact> {
 }
 
 fn read_background(path: &Path) -> Result<Fact> {
+    if scenery::named(path).is_some() {
+        let (width, height) = scenery::SIZE;
+        return Ok(Fact::Background { width, height });
+    }
     let ffmpeg = download::cached().unwrap_or_else(|| video::default_ffmpeg().into());
     let tools = video::Tools {
         ffmpeg,

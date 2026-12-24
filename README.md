@@ -51,7 +51,7 @@ The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such
 
 Double-click `file2video` (or start it without arguments) to use it without a terminal:
 
-- **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
+- **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
@@ -127,7 +127,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
 | `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode with `--h264` it measures the encoders on your own background; the VP9 video of the default is always written in the same way. A regular video needs no encoder, so there it only has an effect with `--cells`. |
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
-| `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
+| `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
 | `--stealth-dense` | off | Stealth mode only: store as much data as possible. The video is usually 10 to 20% larger than the file instead of about twice as large, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
@@ -378,6 +378,16 @@ Other levers, measured on a 1278×720 CPU-only encode of 5 MiB (your numbers var
 - `--optimise fastest` measures which preset or GPU encoder is quickest for your background on this machine; `--optimise smallest` finds the one with the smallest MP4.
 
 About the look of block pairs: a frame shows faint vertical striping at the block-pair pitch. That striping **is** the data layer — every block pair forms one slab of the pattern, brighter/darker according to its symbol; the slabs that look untouched sit on the middle modulation levels, which legitimately preserve the background. 
+
+### Backgrounds that come with the program
+
+Nobody needs a video of their own: `--stealth fire`, `rain`, `snow` and `aurora` (northern lights) are 12 seconds of 1080p that repeat without a visible seam. In the window they are buttons below the background.
+
+```sh
+./file2video encode photos evening.mp4 --stealth fire
+```
+
+file2video draws them itself, so they are not from somebody else, and the program stays small. That happens the first time only and takes 4 to 15 seconds; the result (3 to 8 MB) stays in the cache folder. Fire and rain also have sound. When there is a file called `fire`, that file is used.
 
 ### Choosing the settings
 
