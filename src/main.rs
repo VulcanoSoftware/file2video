@@ -27,9 +27,11 @@ mod linux;
 mod log;
 mod mp4;
 mod online;
+mod overlay;
 mod payload;
 mod stealth;
 mod video;
+mod vp9;
 mod worker;
 
 use calibrate::{Calibration, Target};
@@ -141,15 +143,15 @@ enum Operation {
         /// stronger second compression.
         #[arg(long, value_name = "LUMA", value_parser = clap::value_parser!(u16).range(5..=50))]
         stealth_intensity: Option<u16>,
-        /// Store the data in the coefficients of the video encoder itself: a
-        /// several times smaller and faster video, but only for videos that
-        /// are not compressed again. Together with --stealth-block, --intra
-        /// or a GPU encoder it means sixteen levels per block pair instead.
+        /// Store as much data as possible: a smaller and faster video, usually
+        /// 10 to 20% larger than the file, but only for videos that are not
+        /// compressed again. Together with --stealth-block, --intra or a GPU
+        /// encoder it means sixteen levels per block pair instead.
         #[arg(long)]
         stealth_dense: bool,
-        /// With --stealth-dense: leave every eighth frame without data. That
-        /// makes the video smaller over most calm backgrounds, but the noise
-        /// visibly flickers.
+        /// With --stealth-dense --h264: leave every eighth frame without data.
+        /// That makes the video smaller over most calm backgrounds, but the
+        /// noise visibly flickers.
         #[arg(long)]
         stealth_gaps: bool,
         /// Leave the looping background's audio out of the output instead of
@@ -303,6 +305,11 @@ struct Encoding {
     /// Options such as --crf, --preset, --chroma and --intra imply this.
     #[arg(long, num_args(0..=1), default_missing_value = "true")]
     cells: Option<bool>,
+    /// With --online or --stealth: make an H.264 video, which also plays on
+    /// iPhones and in QuickTime. The VP9 video of the default is about half
+    /// as large. Options such as --crf, --preset and --gpu imply this.
+    #[arg(long, num_args(0..=1), default_missing_value = "true")]
+    h264: Option<bool>,
     /// Automatically pick the best measured backend and frame mode for this
     /// machine (default: off, or set by the config file).
     #[arg(long, value_enum, value_name = "TARGET")]
@@ -330,6 +337,13 @@ impl Encoding {
                 || self.intra.or(config.intra) == Some(true)
                 || !matches!(gpu, video::Gpu::Auto | video::Gpu::Off),
         )
+    }
+
+    /// Whether to lay the data over a video in VP9.
+    fn vp9(&self, config: &Config, tools: &video::Tools) -> bool {
+        self.h264.or(config.h264) != Some(true)
+            && self.online_without_encoder(config, tools.gpu)
+            && tools.has_encoder("libvpx-vp9")
     }
 
     /// Whether an online video over grey can be written directly. Choices for a
@@ -753,7 +767,14 @@ fn encode_online(
     if plain && options.online_without_encoder(config, tools.gpu) {
         details::show("Encoder", "built in, made for this pattern");
         let stream = start.as_slice().chain(&mut staged);
-        let (written, frames) = online::encode_waves(header, fps, layout, dir, stream)?;
+        let (written, frames) = online::encode_waves(
+            header,
+            fps,
+            options.h264.or(config.h264) == Some(true),
+            layout,
+            dir,
+            stream,
+        )?;
         publish(written, output)?;
         return Ok(frames);
     }
@@ -765,7 +786,12 @@ fn encode_online(
         video::Gpu::Auto if tools.has_encoder("libx264") => video::Gpu::Off,
         gpu => gpu,
     };
-    let written = online::encode(
+    let write = if options.vp9(config, tools) {
+        online::overlay
+    } else {
+        online::encode
+    };
+    let written = write(
         &video::Tools {
             gpu,
             ..tools.clone()
@@ -864,28 +890,32 @@ fn encode_stealth(
     let dir = parent(output);
     let payload = Payload::open(input, Effort::Thorough, dir)?;
     let size = payload.original;
-    // These layers need x264. Whoever picks a block size, a GPU or (for the
+    // VP9 is smaller, but only `overlay` can write it.
+    let vp9 = options.vp9(ctx.config, tools);
+    // These layers need VP9 or x264. Whoever picks a block size, a GPU or (for the
     // dense layer) all-intra video gets block pairs instead.
     let grid = (chosen_block.is_none()
         && !(dense && intra)
         && matches!(tools.gpu, video::Gpu::Auto | video::Gpu::Off)
-        && tools.has_encoder("libx264"))
+        && (vp9 || tools.has_encoder("libx264")))
     .then(|| {
-        if dense {
-            lattice::Grid::new(width, height, intensity).ok()
-        } else {
-            lattice::Grid::robust(width, height, intensity).ok()
-        }
+        let build = match (dense, vp9) {
+            (true, true) => lattice::Grid::thirds,
+            (true, false) => lattice::Grid::new,
+            (false, true) => lattice::Grid::strong,
+            (false, false) => lattice::Grid::robust,
+        };
+        build(width, height, intensity).ok()
     })
     .flatten()
     .map(|mut grid| {
-        grid.gaps = gaps && dense;
+        grid.gaps = gaps && dense && !vp9;
         grid
     })
     .filter(|grid| grid.suits(payload.size));
     if layer.gaps && !grid.is_some_and(|grid| grid.gaps) && !ctx.quiet {
         eprintln!(
-            "Warning: --stealth-gaps has no effect here; it belongs to the dense layer of --stealth-dense."
+            "Warning: --stealth-gaps has no effect here; it belongs to --stealth-dense with --h264. Without --h264 the video is smaller than that, and every frame has data."
         );
     }
     let on_cpu;
@@ -938,39 +968,49 @@ fn encode_stealth(
         preset,
         crf,
     };
+    let vp9 = vp9 && grid.is_some();
     let fixed_preset = options.preset.is_some() || ctx.config.preset.is_some();
-    let measured = optimise_for_stealth(
-        tools,
-        layer,
-        &options,
-        &StealthProbe {
-            layer: &data_layer,
-            fps,
-            parity,
-            intra,
-            configured: &configured,
-            fixed_preset,
-            fixed_crf: fixed_crf.is_some(),
-        },
-        ctx,
-    )?;
+    // There is one way to write VP9, so there is nothing to measure.
+    let measured = if vp9 {
+        None
+    } else {
+        optimise_for_stealth(
+            tools,
+            layer,
+            &options,
+            &StealthProbe {
+                layer: &data_layer,
+                fps,
+                parity,
+                intra,
+                configured: &configured,
+                fixed_preset,
+                fixed_crf: fixed_crf.is_some(),
+            },
+            ctx,
+        )?
+    };
     let crf = measured.as_ref().unwrap_or(&configured).crf;
     let frames = data_layer.frames(layout.protected);
     if !ctx.quiet {
         let style = match (grid, dense) {
             (Some(_), false) => "robust".to_owned(),
-            (Some(_), true) if gaps => "dense with gaps".to_owned(),
+            (Some(grid), true) if grid.gaps => "dense with gaps".to_owned(),
             (Some(_), true) => "dense".to_owned(),
             (None, true) => format!("block {block}, dense"),
             (None, false) => format!("block {block}"),
         };
+        let quality = if vp9 {
+            "VP9".to_owned()
+        } else {
+            format!("{} {crf}", data_layer.quality_name())
+        };
         eprintln!(
-            "Encoding {size} bytes as a stealth layer over {} at {}x{}, {style} at intensity {intensity}, {} fps, {} {crf}, {parity} parity symbols{}; writing {frames} frames.",
+            "Encoding {size} bytes as a stealth layer over {} at {}x{}, {style} at intensity {intensity}, {} fps, {quality}, {parity} parity symbols{}; writing {frames} frames.",
             background.display(),
             width,
             height,
             fps,
-            data_layer.quality_name(),
             if keep_audio {
                 ", keeping the background audio"
             } else {
@@ -979,7 +1019,7 @@ fn encode_stealth(
         );
         // The spacing of the levels decides how much compression noise the
         // layer survives (see `stealth::Layer::safe_quality`).
-        if crf > safe_crf {
+        if crf > safe_crf && !vp9 {
             eprintln!(
                 "Warning: {crf} is usually too lossy to restore this stealth layer reliably. Use --crf {safe_crf} or lower, a higher --stealth-intensity{}.",
                 if dense {
@@ -999,7 +1039,12 @@ fn encode_stealth(
         staged.rewind()?;
         details::begin(Some(size));
         let mut stream = crypto_header.as_slice().chain(&mut staged);
-        stealth::encode(
+        let write = if vp9 {
+            stealth::overlay
+        } else {
+            stealth::encode
+        };
+        write(
             &video::Tools {
                 gpu: encoder.gpu,
                 ..tools.clone()
@@ -2235,7 +2280,7 @@ fn describe(tools: &video::Tools, path: &Path) -> Result<video::Stream> {
         .and_then(|file| mp4::Index::read(&file));
     match index {
         Some(index) => Ok(video::Stream {
-            codec: "h264".to_owned(),
+            codec: if index.vp9 { "vp9" } else { "h264" }.to_owned(),
             width: index.width,
             height: index.height,
             fps: index.fps,

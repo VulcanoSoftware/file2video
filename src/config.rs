@@ -50,6 +50,7 @@ pub struct Config {
     pub optimise: Option<Target>,
     pub online: Option<bool>,
     pub cells: Option<bool>,
+    pub h264: Option<bool>,
     pub stealth_intensity: Option<usize>,
     pub stealth_block: Option<usize>,
     pub stealth_dense: Option<bool>,
@@ -155,6 +156,9 @@ impl Config {
                 "cells" => {
                     config.cells = Some(parse_bool(value).with_context(|| which().clone())?);
                 }
+                "h264" => {
+                    config.h264 = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
                 "online" => {
                     config.online = Some(parse_bool(value).with_context(|| which().clone())?);
                 }
@@ -252,6 +256,7 @@ mod tests {
             stealth_intensity = 40
             stealth_dense = on
             stealth_gaps = on
+            h264 = on
             online = on
             stealth_block = 6
         ";
@@ -273,6 +278,7 @@ mod tests {
         assert_eq!(config.stealth_intensity, Some(40));
         assert_eq!(config.stealth_dense, Some(true));
         assert_eq!(config.stealth_gaps, Some(true));
+        assert_eq!(config.h264, Some(true));
         assert_eq!(config.online, Some(true));
         assert_eq!(config.stealth_block, Some(6));
     }

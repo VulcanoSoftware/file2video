@@ -222,12 +222,16 @@ fps = 30
       <span><b>online</b> — videos that survive YouTube and other sites that compress them again; holds much less per second, with or without a background</span>
     </div>
     <div class="check">
+      <input type="checkbox" id="h264">
+      <span><b>h264</b> — make H.264 instead of VP9 with online or stealth: also plays on iPhones and in QuickTime, but about twice as large. Setting crf, preset or a GPU implies this</span>
+    </div>
+    <div class="check">
       <input type="checkbox" id="stealth_dense">
-      <span><b>stealth_dense</b> — a several times smaller and faster stealth video, for videos that are not compressed again (so not for YouTube or chat apps)</span>
+      <span><b>stealth_dense</b> — a smaller and faster stealth video, 10 to 20% larger than the file, for videos that are not compressed again (so not for YouTube or chat apps)</span>
     </div>
     <div class="check">
       <input type="checkbox" id="stealth_gaps">
-      <span><b>stealth_gaps</b> — with stealth_dense: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
+      <span><b>stealth_gaps</b> — with stealth_dense and h264: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
     </div>
     <div class="check">
       <input type="checkbox" id="stealth_no_audio">
@@ -438,6 +442,10 @@ fps = 30
           <input type="checkbox" id="b-online">
           <span><b>--online</b> &#8212; survives YouTube and other sites that compress videos again; holds much less per second</span>
         </div>
+        <div class="check">
+          <input type="checkbox" id="b-h264">
+          <span><b>--h264</b> &#8212; with --online or --stealth: also plays on iPhones and in QuickTime, but about twice as large as the VP9 of the default. --crf, --preset and a GPU imply this</span>
+        </div>
       </fieldset>
       <fieldset>
         <legend>Stealth (only with --stealth)</legend>
@@ -460,11 +468,11 @@ fps = 30
           </div>
           <div class="check">
             <input type="checkbox" id="b-stealth-dense" disabled>
-            <span><b>--stealth-dense</b> &#8212; several times smaller and faster, but does not survive another compression; leave --stealth-block empty</span>
+            <span><b>--stealth-dense</b> &#8212; smaller and faster, 10 to 20% larger than the file, but does not survive another compression; leave --stealth-block empty</span>
           </div>
           <div class="check">
             <input type="checkbox" id="b-stealth-gaps" disabled>
-            <span><b>--stealth-gaps</b> &#8212; with --stealth-dense: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
+            <span><b>--stealth-gaps</b> &#8212; with --stealth-dense and --h264: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
           </div>
           <div class="check">
             <input type="checkbox" id="b-stealth-no-audio" disabled>
@@ -524,7 +532,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "cells"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells"];
 
   const el = (id) => document.getElementById(id);
 
@@ -589,7 +597,7 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "cells"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells"];
   const SELECT_ALIASES = {
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },

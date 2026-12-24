@@ -228,7 +228,12 @@ pub fn encode(
     let kilobits = width * height / (SIDE * SIDE) * usize::from(fps) * 386 * 8 / 1000;
     let headers = Headers::new(Kind::Raw, width, height, fps, kilobits);
     let total = frames(layout.words, width, height);
-    let mut end = mp4::first_offset(&video, &headers, usize::try_from(total)?, 0);
+    let mut end = mp4::first_offset(
+        &video,
+        mp4::Codec::H264(&headers),
+        usize::try_from(total)?,
+        0,
+    );
     let mut samples = Vec::with_capacity(usize::try_from(total)?);
 
     let mut progress = Progress::new("Encode", total);
@@ -332,7 +337,7 @@ pub fn encode(
     sample.size = out.len() as u32;
     mp4::write_at(file, &out, sample.offset)
         .context("could not write the video (check free disk space)")?;
-    mp4::finish(file, &video, &headers, &samples, &[], end)?;
+    mp4::finish(file, &video, mp4::Codec::H264(&headers), &samples, &[], end)?;
     Ok(tmp)
 }
 
@@ -360,7 +365,8 @@ impl Frames {
         let file = File::open(path).ok()?;
         let index = mp4::Index::read(&file)?;
         let (width, height) = (index.width, index.height);
-        let possible = validate_resolution(width, height).is_ok()
+        let possible = !index.vp9
+            && validate_resolution(width, height).is_ok()
             && dimensions(width, height) == (width, height)
             // Pixels that were stored as they are take a lot of space.
             && index.samples.iter().take(3).all(|sample| {

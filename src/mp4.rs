@@ -4,6 +4,7 @@
 //! be written in any order and place, also by several threads.
 
 use crate::avc::{Headers, SIDE};
+use crate::vp9;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io;
@@ -20,6 +21,13 @@ pub struct Video {
     pub width: usize,
     pub height: usize,
     pub fps: u8,
+}
+
+/// The kind of video in the file.
+#[derive(Clone, Copy)]
+pub enum Codec<'a> {
+    H264(&'a Headers),
+    Vp9,
 }
 
 /// Writes at a place in the file, whatever other threads do.
@@ -84,10 +92,24 @@ const MATRIX: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
 /// Units per second.
 const CLOCK: u32 = 90_000;
 
+fn h264_settings(headers: &Headers) -> Vec<u8> {
+    let sequence = &headers.sequence;
+    let mut settings = vec![1, sequence[1], sequence[2], sequence[3], 0xff, 0xe1];
+    settings.extend_from_slice(&(sequence.len() as u16).to_be_bytes());
+    settings.extend_from_slice(sequence);
+    settings.push(1);
+    settings.extend_from_slice(&(headers.picture.len() as u16).to_be_bytes());
+    settings.extend_from_slice(&headers.picture);
+    if sequence[1] == 100 {
+        settings.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0]);
+    }
+    settings
+}
+
 /// The start of the file up to the first frame. Its length only depends on the
 /// number of frames and key frames. `keys` counts from one; empty means that
 /// every frame is a key frame.
-fn start(video: &Video, headers: &Headers, samples: &[Sample], keys: &[u32], end: u64) -> Vec<u8> {
+fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64) -> Vec<u8> {
     let frames = samples.len() as u32;
     let step = CLOCK / u32::from(video.fps);
     // Rates like 7 per second do not divide the clock.
@@ -99,16 +121,6 @@ fn start(video: &Video, headers: &Headers, samples: &[Sample], keys: &[u32], end
     let long = (u64::from(frames) * u64::from(step)).to_be_bytes();
     let size = [(video.width as u32) << 16, (video.height as u32) << 16];
 
-    let sequence = &headers.sequence;
-    let mut settings = vec![1, sequence[1], sequence[2], sequence[3], 0xff, 0xe1];
-    settings.extend_from_slice(&(sequence.len() as u16).to_be_bytes());
-    settings.extend_from_slice(sequence);
-    settings.push(1);
-    settings.extend_from_slice(&(headers.picture.len() as u16).to_be_bytes());
-    settings.extend_from_slice(&headers.picture);
-    if sequence[1] == 100 {
-        settings.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0]);
-    }
     let mut entry = vec![0; 78];
     entry[7] = 1;
     entry[24..26].copy_from_slice(&(video.width as u16).to_be_bytes());
@@ -117,7 +129,18 @@ fn start(video: &Video, headers: &Headers, samples: &[Sample], keys: &[u32], end
     entry[41] = 1;
     entry[75] = 24;
     entry[76..].fill(0xff);
-    let entry = wrap(b"avc1", &[&entry, &wrap(b"avcC", &[&settings])]);
+    let entry = match codec {
+        Codec::H264(headers) => {
+            let settings = wrap(b"avcC", &[&h264_settings(headers)]);
+            wrap(b"avc1", &[&entry, &settings])
+        }
+        Codec::Vp9 => {
+            let level = vp9::level(video.width, video.height, video.fps);
+            // Eight bits, colours at a quarter of the size, of an unknown kind.
+            let settings = [1, 0, 0, 0, 0, level, 0x82, 2, 2, 2, 0, 0];
+            wrap(b"vp09", &[&entry, &wrap(b"vpcC", &[&settings])])
+        }
+    };
 
     let sizes: Vec<u8> = samples
         .iter()
@@ -202,7 +225,11 @@ fn start(video: &Video, headers: &Headers, samples: &[Sample], keys: &[u32], end
             &track,
         ],
     );
-    let mut out = wrap(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2avc1mp41"]);
+    let brands: &[u8] = match codec {
+        Codec::H264(_) => b"isomiso2avc1mp41",
+        Codec::Vp9 => b"isomiso2mp41",
+    };
+    let mut out = wrap(b"ftyp", &[b"isom", &words(&[0x200]), brands]);
     out.extend(index);
     let length = end.saturating_sub(out.len() as u64);
     out.extend_from_slice(&words(&[1]));
@@ -212,21 +239,21 @@ fn start(video: &Video, headers: &Headers, samples: &[Sample], keys: &[u32], end
 }
 
 /// Where the first frame of a new file can go.
-pub fn first_offset(video: &Video, headers: &Headers, frames: usize, keys: usize) -> u64 {
+pub fn first_offset(video: &Video, codec: Codec, frames: usize, keys: usize) -> u64 {
     let nothing = vec![Sample::default(); frames];
-    start(video, headers, &nothing, &vec![0; keys], 0).len() as u64
+    start(video, codec, &nothing, &vec![0; keys], 0).len() as u64
 }
 
 /// Writes everything around the frames; `end` is the end of the last one.
 pub fn finish(
     file: &File,
     video: &Video,
-    headers: &Headers,
+    codec: Codec,
     samples: &[Sample],
     keys: &[u32],
     end: u64,
 ) -> Result<()> {
-    write_at(file, &start(video, headers, samples, keys, end), 0)
+    write_at(file, &start(video, codec, samples, keys, end), 0)
         .context("could not write the index of the video")
 }
 
@@ -252,8 +279,9 @@ fn find<'a>(mut data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     }
 }
 
-/// The H.264 video in an MP4 file.
+/// The H.264 or VP9 video in an MP4 file.
 pub struct Index {
+    pub vp9: bool,
     pub width: usize,
     pub height: usize,
     pub fps: f64,
@@ -292,7 +320,10 @@ impl Index {
         // The first track is the video in all files that matter here.
         let media = find(find(data, b"trak")?, b"mdia")?;
         let table = find(find(media, b"minf")?, b"stbl")?;
-        let entry = find(find(table, b"stsd")?.get(8..)?, b"avc1")?;
+        let kinds = find(table, b"stsd")?.get(8..)?;
+        let h264 = find(kinds, b"avc1");
+        let vp9 = h264.is_none();
+        let entry = h264.or_else(|| find(kinds, b"vp09"))?;
         let side = |at: usize| {
             Some(usize::from(u16::from_be_bytes([
                 *entry.get(at)?,
@@ -300,8 +331,7 @@ impl Index {
             ])))
         };
         // Frames that have their length in four bytes in front.
-        let settings = find(entry.get(78..)?, b"avcC")?;
-        if settings.get(4)? & 3 != 3 {
+        if !vp9 && find(entry.get(78..)?, b"avcC")?.get(4)? & 3 != 3 {
             return None;
         }
         let header = find(media, b"mdhd")?;
@@ -348,6 +378,7 @@ impl Index {
             }
         }
         (samples.len() == count && count > 0 && step > 0).then_some(Self {
+            vp9,
             width: side(24)?,
             height: side(26)?,
             fps: f64::from(clock) / f64::from(step),
@@ -396,7 +427,7 @@ mod tests {
                 fps,
             };
             let headers = Headers::new(Kind::Waves, 640, 360, fps, 1000);
-            let from = first_offset(&video, &headers, frames, 1);
+            let from = first_offset(&video, Codec::H264(&headers), frames, 1);
             let samples: Vec<Sample> = (0..frames as u64)
                 .map(|index| Sample {
                     offset: from + (frames as u64 - 1 - index) * 10,
@@ -406,7 +437,7 @@ mod tests {
             let file = tempfile::tempfile()?;
             let end = from + frames as u64 * 10;
             file.set_len(end)?;
-            finish(&file, &video, &headers, &samples, &[1], end)?;
+            finish(&file, &video, Codec::H264(&headers), &samples, &[1], end)?;
             let index = Index::read(&file).context("not readable")?;
             assert_eq!((index.width, index.height), (640, 360));
             assert!((index.fps - f64::from(fps)).abs() < 1e-9);
@@ -427,7 +458,7 @@ mod tests {
         };
         let headers = Headers::new(Kind::Raw, 640, 368, 30, 1000);
         let samples = vec![Sample { offset: 9, size: 9 }; 9];
-        let data = start(&video, &headers, &samples, &[], 5000);
+        let data = start(&video, Codec::H264(&headers), &samples, &[], 5000);
         let index = &data[32 + 8..];
         assert!(Index::parse(index, 5000).is_some());
         for at in 0..index.len() {

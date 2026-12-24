@@ -97,19 +97,30 @@
       - faint - parityCost - (intra ? 3 : 0) - (block < 4 ? 5 : 0)));
   }
 
-  // Keep in step with Grid::new() and Grid::robust() in src/lattice.rs: these
+  // Keep in step with the constructors of Grid in src/lattice.rs: these
   // layers are used unless something on the page asks for block pairs.
   function latticeGrid(width, height, intensity, size) {
     const robust = !bEl("b-stealth-dense").checked;
     if (bNum("b-stealth-block") !== null || (!robust && bEl("b-intra").checked)
       || !["", "auto", "off"].includes(bVal("b-gpu"))) return null;
+    const vp9 = usesVp9();
     const step = Math.max(4, Math.round(intensity / 5));
     const share = Math.pow((0.6 * intensity) / (4.6 * step), 2);
-    const coefficients = robust ? 8 : Math.min(28, Math.max(6, Math.round(share * 32) * 2));
+    let coefficients = robust ? 8 : Math.min(28, Math.max(6, Math.round(share * 32) * 2));
     const blocks = Math.floor(width / 8) * Math.floor(height / 8);
-    const frameBytes = blocks * coefficients / (robust ? 8 : 2);
+    let frameBytes = blocks * coefficients / (robust ? 8 : 2);
+    if (vp9) {
+      coefficients = robust ? 9 : [64, 21, 10, 6].find((count) => Math.round(0.735 * intensity * Math.sqrt(64 / count)) >= 14) || 3;
+      frameBytes = robust ? Math.floor(blocks * 9 / 8) : Math.floor(blocks / 8) * Math.floor(coefficients * Math.log2(3));
+    }
     const enough = robust || size >= Math.floor(frameBytes / 8);
-    return frameBytes >= 711 && enough ? { robust, blocks, coefficients, frameBytes } : null;
+    return frameBytes >= 711 && enough ? { robust, vp9, blocks, coefficients, frameBytes } : null;
+  }
+
+  // Keep in step with Encoding::vp9() in src/main.rs.
+  function usesVp9() {
+    return !bEl("b-h264").checked && bVal("b-crf") === "" && bVal("b-preset") === ""
+      && ["", "auto", "off"].includes(bVal("b-gpu"));
   }
 
   // Keep in step with Encoding::cells() in src/main.rs.
@@ -143,7 +154,7 @@
 
   // Keep in step with Grid::total_frames() in src/lattice.rs.
   function denseFrames(data) {
-    if (!bEl("b-stealth-gaps").checked) return data;
+    if (!bEl("b-stealth-gaps").checked || usesVp9()) return data;
     const rest = (data - 1) % 224;
     return Math.floor((data - 1) / 224) * 257 + rest + Math.floor(rest / 7) + 3;
   }
@@ -165,11 +176,11 @@
       if (pick.dense) { pick.intensity = Math.max(pick.intensity, 40); }
       if (pick.dense) {
         args.push("--stealth <background.mp4>", "--stealth-dense", "--stealth-intensity " + pick.intensity);
-        why.push("The dense layer is by far the smallest and fastest: roughly 1.5\u20132.5\u00d7 the payload. It only suits videos that stay as they are; raise the robustness slider when the video will be compressed again.");
+        why.push("The dense layer is by far the smallest and fastest: 10 to 20% larger than the payload. It only suits videos that stay as they are; raise the robustness slider when the video will be compressed again.");
         return { args, why, pick };
       }
       args.push("--stealth <background.mp4>", "--stealth-intensity " + pick.intensity);
-      why.push("The robust layer survives another compression of good quality (x264 up to about CRF 32) and is roughly 4\u20135\u00d7 the payload.");
+      why.push("The robust layer survives another compression of good quality (x264 up to about CRF 32) and is roughly 2\u00d7 the payload.");
       why.push("Sites that compress hard, such as YouTube, destroy it; raise the robustness slider to 9 or 10 for those.");
     } else {
       why.push("The defaults are the smallest and the fastest: the bytes of the file are the pixels, so the video is about 2% larger than the file and needs no video encoder. It does not survive another compression; raise the robustness slider to 9 or 10 for YouTube and other sites.");
@@ -201,6 +212,7 @@
       bEl("b-fps").value = p.fps ? String(p.fps) : "";
       if (p.intensity) bEl("b-stealth-intensity").value = String(p.intensity);
       bEl("b-stealth-dense").checked = !!p.dense;
+      bEl("b-preset").value = "";
       bEl("b-ecc").value = p.ecc ? String(p.ecc) : "";
       bEl("b-crf").value = p.crf ? String(p.crf) : "";
       bEl("b-intra").checked = !!p.intra;
@@ -288,7 +300,7 @@
         return;
       }
       frames = layout.frames;
-      est = size * (stealth ? 25 : 4.2);
+      est = size * (usesVp9() ? (stealth ? 13 : 2.5) : (stealth ? 25 : 4.2));
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
@@ -299,11 +311,16 @@
       const intensity = bNum("b-stealth-intensity") ?? 25;
       // Measured 720p and 1080p round trips on calm and busy backgrounds.
       const [strong, faint] = bEl("b-stealth-gaps").checked ? [1.65, 2.4] : [2, 3.6];
-      est = grid.robust
-        ? size * (intensity >= 25 ? 4.4 : 8) * 207 / (255 - parity)
-        : size * (intensity >= 25 ? strong : faint) * 239 / (255 - parity);
+      if (grid.vp9) {
+        const low = 1.04 + 0.6 * Math.max(0, 25 - intensity) / 20;
+        est = grid.robust ? size * 1.8 * 207 / (255 - parity) : size * low * 1.06 * 251 / (255 - parity);
+      } else {
+        est = grid.robust
+          ? size * (intensity >= 25 ? 4.4 : 8) * 207 / (255 - parity)
+          : size * (intensity >= 25 ? strong : faint) * 239 / (255 - parity);
+      }
       addRow("Data per frame", fmtBytes(grid.frameBytes) + " (" + grid.blocks.toLocaleString() + " blocks \u00d7 " + grid.coefficients + " coefficients)");
-      addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.75) + " \u2026 " + fmtBytes(est * 1.33) + "  (\u2248 " + (est / size).toFixed(1) + "\u00d7 the payload)");
+      addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * (grid.vp9 ? 0.93 : 0.75)) + " \u2026 " + fmtBytes(est * (grid.vp9 ? 1.12 : 1.33)) + "  (\u2248 " + (est / size).toFixed(grid.vp9 ? 2 : 1) + "\u00d7 the payload)");
       addWarn(false, grid.robust
         ? "The robust layer survives another compression of good quality, but not a low bitrate. A lower --fps leaves more bits for every frame and helps most. Always try a small file first."
         : "The dense layer does not survive another compression (YouTube, chat apps). For those, leave --stealth-dense off.");
@@ -419,6 +436,7 @@
     parts.push(quoteArg(src), quoteArg(out));
     const online = bEl("b-online").checked;
     if (online) parts.push("--online");
+    if (bEl("b-h264").checked && (online || bStealth())) parts.push("--h264");
     if (bStealth()) {
       parts.push("--stealth", quoteArg(bVal("b-stealth") || "<background.mp4>"));
       if (!online && bNum("b-stealth-block") !== null) parts.push("--stealth-block " + bNum("b-stealth-block"));
@@ -469,7 +487,7 @@
     "b-source-size", "b-source-name", "b-output", "b-width", "b-height", "b-block-size", "b-fps",
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
-    "b-stealth-no-audio", "b-online", "b-cells",
+    "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
     "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };
@@ -554,6 +572,7 @@
       stealth_intensity: bVal("b-stealth-intensity"), stealth_block: bVal("b-stealth-block"),
       stealth_dense: bEl("b-stealth-dense").checked,
       stealth_gaps: bEl("b-stealth-gaps").checked,
+      h264: bEl("b-h264").checked,
       stealth_no_audio: bEl("b-stealth-no-audio").checked,
     };
     FIELDS.forEach((field) => {

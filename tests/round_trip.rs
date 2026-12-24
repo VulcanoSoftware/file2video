@@ -841,20 +841,34 @@ fn the_robust_layer_survives_another_compression() {
     };
     let source = "testsrc2=size=640x360:rate=30:duration=1";
     ffmpeg(&["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "bg.mp4"]);
-    for preset in ["veryfast", "medium"] {
+    for (preset, encoder, codec, most) in [
+        ("veryfast", "libx264", "h264", 6.0),
+        ("medium", "libx264", "h264", 6.0),
+        ("vp9", "libvpx-vp9", "vp9", 2.6),
+    ] {
         let video = format!("{preset}.mp4");
         let mut args = vec!["encode", "payload.bin", &video, "--no-password"];
         args.extend(["--stealth", "bg.mp4", "--stealth-intensity", "40"]);
-        args.extend(["--preset", preset]);
+        if codec == "h264" {
+            args.extend(["--preset", preset]);
+        }
         let encoded = cli(dir, &args);
         success(encoded.clone());
         let stderr = String::from_utf8_lossy(&encoded.stderr);
         assert!(stderr.contains("robust at intensity 40"), "{stderr}");
-        for detail in ["Runs on: CPU", "Encoder: libx264", " Mbit/s), ", " fps, "] {
+        let encoder = format!("Encoder: {encoder}");
+        for detail in ["Runs on: CPU", &encoder, " Mbit/s), ", " fps, "] {
             assert!(stderr.contains(detail), "{detail}: {stderr}");
         }
         let size = fs::metadata(dir.join(&video)).unwrap().len();
-        assert!(size < 6 * data.len() as u64, "{size}");
+        assert!(size as f64 <= most * data.len() as f64, "{size}");
+        // The video itself, not only what another program makes of it.
+        let restored = format!("{preset}.bin");
+        let decoded = cli(dir, &["decode", &video, &restored]);
+        success(decoded.clone());
+        assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{video}");
+        let stderr = String::from_utf8_lossy(&decoded.stderr);
+        assert!(stderr.contains(&format!("FFmpeg, {codec}")), "{stderr}");
         for quality in [["-crf", "28"], ["-qp", "38"]] {
             let copy = format!("{preset}{}.mp4", quality[0]);
             let mut args = vec!["-i", &video, "-c:v", "libx264", "-preset", "veryfast"];
@@ -891,14 +905,24 @@ fn the_dense_layer_is_small_over_many_frames() {
             .output()
             .unwrap(),
     );
-    let frames = 283;
-    for (option, frames) in [(Some("--stealth-gaps"), 326), (None, frames)] {
+    let frames = 301;
+    // The last one is measured below.
+    for (options, frames, most) in [
+        (
+            &["--stealth-gaps", "--preset", "veryfast"][..],
+            326,
+            5_000_000,
+        ),
+        (&["--preset", "veryfast"], 283, 5_000_000),
+        (&["--stealth-gaps", "--h264"], 326, 5_000_000),
+        (&[], frames, 2_600_000),
+    ] {
         let _ = fs::remove_file(dir.join("video.mp4"));
         let _ = fs::remove_file(dir.join("restored.bin"));
         let mut args = vec!["encode", "payload.bin", "video.mp4", "--no-password"];
         args.extend(["--stealth", "background.mp4", "--stealth-dense"]);
-        args.extend(option);
-        args.extend(["--stealth-intensity", "40", "--preset", "veryfast"]);
+        args.extend(options);
+        args.extend(["--stealth-intensity", "40"]);
         let encoded = cli(dir, &args);
         success(encoded.clone());
         let stderr = String::from_utf8_lossy(&encoded.stderr);
@@ -907,7 +931,7 @@ fn the_dense_layer_is_small_over_many_frames() {
             "{stderr}"
         );
         let size = fs::metadata(dir.join("video.mp4")).unwrap().len();
-        assert!(size < 5_000_000, "{size}");
+        assert!(size < most, "{size}");
         success(cli(dir, &["decode", "video.mp4", "restored.bin"]));
         assert_eq!(fs::read(dir.join("restored.bin")).unwrap(), data);
     }
@@ -1217,9 +1241,11 @@ fn online_videos_survive_websites() {
     ffmpeg(&[
         "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound, "-pix_fmt", "yuv420p", "bg.mp4",
     ]);
-    let encode: [&[&str]; 2] = [
+    let encode: [&[&str]; 4] = [
         &["--width", "640", "--height", "360"],
-        &["--stealth", "bg.mp4", "--optimise", "fastest"],
+        &["--stealth", "bg.mp4"],
+        &["--width", "640", "--height", "360", "--h264"],
+        &["--stealth", "bg.mp4", "--h264", "--optimise", "fastest"],
     ];
     let limit = [
         "-c:v", "libx264", "-b:v", "500k", "-maxrate", "750k", "-bufsize", "1000k",
@@ -1247,7 +1273,10 @@ fn online_videos_survive_websites() {
         let video = format!("{index}.mp4");
         let mut args = vec!["encode", "payload.bin", &video, "--no-password", "--online"];
         args.extend(options);
-        success(cli(dir, &args));
+        let encoded = cli(dir, &args);
+        success(encoded.clone());
+        let stderr = String::from_utf8_lossy(&encoded.stderr);
+        assert_eq!(stderr.contains("libx264"), index == 3, "{stderr}");
         let restored = format!("{index}.bin");
         success(cli(dir, &["decode", &video, &restored]));
         assert_eq!(fs::read(dir.join(&restored)).unwrap(), data);
@@ -1320,13 +1349,20 @@ fn optimise_measures_stealth_per_background_and_layer() {
         success(done);
         text
     };
+    // VP9 is always written in the same way.
     let smallest = ["--stealth-dense", "--optimise", "smallest"];
+    let vp9 = encode("0.mp4", "one.mp4", &smallest);
+    assert!(
+        vp9.contains(", VP9, ") && !vp9.contains("Measuring"),
+        "{vp9}"
+    );
+    let smallest = ["--stealth-dense", "--h264", "--optimise", "smallest"];
     let first = encode("1.mp4", "one.mp4", &smallest);
     assert!(first.contains("Measuring 5 encoders"), "{first}");
     assert!(first.contains("Optimised for smallest: cpu"), "{first}");
     assert!(first.contains(" QP ") && !first.contains("CRF"), "{first}");
     // Another target reuses the measurements of the same background.
-    let fastest = ["--stealth-dense", "--optimise", "fastest"];
+    let fastest = ["--stealth-dense", "--h264", "--optimise", "fastest"];
     let second = encode("2.mp4", "one.mp4", &fastest);
     assert!(!second.contains("Measuring"), "{second}");
     assert!(second.contains("Optimised for fastest: cpu"), "{second}");
@@ -1335,7 +1371,7 @@ fn optimise_measures_stealth_per_background_and_layer() {
     let third = encode("3.mp4", "two.mp4", &preset);
     assert!(third.contains("Measuring 1 encoders"), "{third}");
     assert!(third.contains("with preset ultrafast"), "{third}");
-    for name in ["1", "2", "3"] {
+    for name in ["0", "1", "2", "3"] {
         let restored = format!("{name}.bin");
         success(cli(dir, &["decode", &format!("{name}.mp4"), &restored]));
         assert_eq!(fs::read(dir.join(&restored)).unwrap(), data);

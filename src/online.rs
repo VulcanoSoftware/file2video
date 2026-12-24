@@ -19,10 +19,12 @@
 
 use crate::avc::{self, Headers, Kind, Repeater};
 use crate::format::{Layout, filler, validate_resolution};
-use crate::lattice::{BLOCK, Waves, measure_block, modulate_block, round};
+use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Random};
+use crate::overlay::{self, Aim, Clean, Economy, Muxer, Shape};
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
+use crate::vp9::{self, Ends, Quality};
 use crate::{ecc, format, mp4};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -325,11 +327,10 @@ fn draw(header: &Header, bits: &[u8], image: &mut [u8]) {
                 let place = (width, column * BLOCK);
                 modulate_block(strip, place, shapes, (step, slack), |values| {
                     for (value, &bit) in values.iter_mut().zip(bits) {
-                        let odd = f32::from(bit);
                         *value = if plain {
-                            0.5 - odd
+                            0.5 - f32::from(bit)
                         } else {
-                            2.0 * round((*value - 0.5 - odd) / 2.0) as f32 + odd + 0.5
+                            middle(*value, bit == 1)
                         };
                     }
                 });
@@ -789,44 +790,133 @@ fn quality(intensity: u8) -> u8 {
         .clamp(1.0, 51.0) as u8
 }
 
+/// The frames of a video over grey, made without a video encoder.
+enum Frames {
+    H264 {
+        headers: Headers,
+        greys: [Vec<u8>; 2],
+        /// Repeated pictures only differ in their number.
+        repeats: Vec<Vec<u8>>,
+        quality: u8,
+    },
+    Vp9 {
+        /// Hidden, below all pictures up to the next key frame.
+        grey: Vec<u8>,
+        quality: Quality,
+    },
+}
+
+impl Frames {
+    fn h264(header: &Header, fps: u8, longest: u32) -> Self {
+        let (width, height) = (header.width, header.height);
+        let bits = header.blocks() * avc::WAVES * usize::from(fps);
+        // Every wave takes little more than its sign.
+        let kilobits = 2 * bits / usize::from(header.hold) / 1000;
+        Self::H264 {
+            headers: Headers::new(Kind::Waves, width, height, fps, kilobits),
+            greys: [0, 1].map(|id| avc::grey(width, height, id)),
+            repeats: (0..=longest)
+                .into_par_iter()
+                .map(|number| avc::repeat(width, height, number, avc::NUMBER_BITS))
+                .collect(),
+            quality: quality(header.intensity),
+        }
+    }
+
+    fn vp9(header: &Header) -> Self {
+        Self::Vp9 {
+            grey: vp9::grey(header.width, header.height),
+            // Every wave is one step up or down.
+            quality: Quality::new(header.step() / 2.0),
+        }
+    }
+
+    fn codec(&self) -> mp4::Codec<'_> {
+        match self {
+            Self::H264 { headers, .. } => mp4::Codec::H264(headers),
+            Self::Vp9 { .. } => mp4::Codec::Vp9,
+        }
+    }
+
+    /// Draws a picture, which is frame `number` after the grey one.
+    fn draw(&self, header: &Header, number: u32, bits: &[u8]) -> Vec<u8> {
+        let (width, height) = (header.width, header.height);
+        let blocks = bits.as_chunks::<PLAIN_WAVES>().0;
+        match self {
+            Self::H264 { quality, .. } => {
+                /// The order of the waves in H.264.
+                const ORDER: [usize; avc::WAVES] = [0, 1, 4, 2, 3];
+                let signs: Vec<bool> = blocks
+                    .iter()
+                    .flat_map(|bits| ORDER.map(|wave| bits[wave] == 1))
+                    .collect();
+                avc::waves(width, height, number, *quality, &signs)
+            }
+            Self::Vp9 { quality, .. } => {
+                /// The order of the waves in VP9, after the average.
+                const ORDER: [usize; PLAIN_WAVES] = [1, 0, 4, 2, 3];
+                let columns = width.div_ceil(BLOCK);
+                let mut values = vec![0; columns * height.div_ceil(BLOCK) * AREA];
+                for (row, bits) in values
+                    .chunks_exact_mut(columns * AREA)
+                    .zip(blocks.chunks(width / BLOCK))
+                {
+                    for (values, bits) in row.as_chunks_mut::<AREA>().0.iter_mut().zip(bits) {
+                        for (value, wave) in values[1..].iter_mut().zip(ORDER) {
+                            *value = 1 - 2 * i16::from(bits[wave]);
+                        }
+                    }
+                }
+                vp9::overlay(&vp9::Picture {
+                    width,
+                    height,
+                    qualities: &[*quality],
+                    parts: &[],
+                    count: AREA,
+                    ends: Ends::Early,
+                    values: &values,
+                })
+            }
+        }
+    }
+}
+
 /// Writes a video over grey without a video encoder.
 pub fn encode_waves<R: Read + Send>(
     header: Header,
     fps: u8,
+    h264: bool,
     layout: Layout,
     dir: &Path,
     stream: R,
 ) -> Result<(NamedTempFile, u64)> {
-    /// The order of the waves in H.264.
-    const ORDER: [usize; avc::WAVES] = [0, 1, 4, 2, 3];
-    let (width, height) = (header.width, header.height);
-    let video = mp4::Video { width, height, fps };
+    let video = mp4::Video {
+        width: header.width,
+        height: header.height,
+        fps,
+    };
     mp4::check(&video)?;
     let hold = u32::from(header.hold);
     // Pictures between the grey key frames, which are four seconds apart.
     let distance = (u32::from(fps) * 4).div_ceil(hold);
-    // A key frame takes the place of a frame of a picture that has enough.
-    let shorter = u32::from(hold >= 4);
+    let kind = if h264 {
+        Frames::h264(&header, fps, distance * hold)
+    } else {
+        Frames::vp9(&header)
+    };
+    let codec = kind.codec();
+    // In H.264 a key frame takes the place of a frame of a picture that has
+    // enough. In VP9 it is hidden.
+    let shown = u32::from(h264);
+    let shorter = u32::from(h264 && hold >= 4);
     let pictures = header.pictures() as u32;
     let keys = pictures.div_ceil(distance);
-    let frames = pictures * hold + keys * (1 - shorter);
+    let frames = pictures * hold + keys * (shown - shorter);
 
-    let bits = header.blocks() * avc::WAVES * u32::from(fps) as usize;
-    // Every wave takes little more than its sign.
-    let kilobits = 2 * bits / hold as usize / 1000;
-    let headers = Headers::new(Kind::Waves, width, height, fps, kilobits);
     let tmp = temporary(dir)?;
-    let mut end = mp4::first_offset(&video, &headers, frames as usize, keys as usize);
+    let mut end = mp4::first_offset(&video, codec, frames as usize, keys as usize);
     let mut samples = Vec::with_capacity(frames as usize);
     let mut key_frames = Vec::with_capacity(keys as usize);
-    // Repeated pictures only differ in their number.
-    let longest = distance * hold;
-    let repeats: Vec<Vec<u8>> = (0..=longest)
-        .into_par_iter()
-        .map(|number| avc::repeat(width, height, number, avc::NUMBER_BITS))
-        .collect();
-    let greys = [0, 1].map(|id| avc::grey(width, height, id));
-    let quality = quality(header.intensity);
 
     let mut progress = Progress::new("Encode", u64::from(frames));
     let mut bytes = 0;
@@ -840,37 +930,53 @@ pub fn encode_waves<R: Read + Send>(
             .map(|(bits, picture)| {
                 let place = picture % distance;
                 let number = 1 + place * hold - if place > 0 { shorter } else { 0 };
-                let signs: Vec<bool> = bits
-                    .as_chunks::<{ avc::WAVES }>()
-                    .0
-                    .iter()
-                    .flat_map(|bits| ORDER.map(|wave| bits[wave] == 1))
-                    .collect();
-                avc::waves(width, height, number, quality, &signs)
+                let coded = kind.draw(&header, number, bits);
+                match &kind {
+                    Frames::Vp9 { grey, .. } if place == 0 => vp9::bundle(&[grey, &coded]),
+                    _ => coded,
+                }
             })
             .collect();
         let mut out = Vec::new();
         for coded in &coded {
             let mut add = |data: &[u8]| {
-                samples.push(mp4::Sample {
-                    offset: end + out.len() as u64,
-                    size: data.len() as u32 + 4,
-                });
-                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                let from = out.len();
+                // H.264 has the length in front.
+                if h264 {
+                    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                }
                 out.extend_from_slice(data);
+                samples.push(mp4::Sample {
+                    offset: end + from as u64,
+                    size: (out.len() - from) as u32,
+                });
                 samples.len() as u32
             };
-            let mut left = hold;
-            if picture % distance == 0 {
-                key_frames.push(add(&greys[(picture / distance % 2) as usize]));
-                number = 1;
-                left -= shorter;
-            }
-            add(coded);
-            number += 1;
-            for _ in 1..left {
-                add(&repeats[number as usize]);
-                number += 1;
+            let first = picture % distance == 0;
+            match &kind {
+                Frames::H264 { greys, repeats, .. } => {
+                    let mut left = hold;
+                    if first {
+                        key_frames.push(add(&greys[(picture / distance % 2) as usize]));
+                        number = 1;
+                        left -= shorter;
+                    }
+                    add(coded);
+                    number += 1;
+                    for _ in 1..left {
+                        add(&repeats[number as usize]);
+                        number += 1;
+                    }
+                }
+                Frames::Vp9 { .. } => {
+                    let place = add(coded);
+                    if first {
+                        key_frames.push(place);
+                    }
+                    for _ in 1..hold {
+                        add(&vp9::AGAIN);
+                    }
+                }
             }
             picture += 1;
         }
@@ -880,7 +986,7 @@ pub fn encode_waves<R: Read + Send>(
         progress.update(samples.len() as u64, bytes)?;
         Ok(())
     })?;
-    mp4::finish(tmp.as_file(), &video, &headers, &samples, &key_frames, end)?;
+    mp4::finish(tmp.as_file(), &video, codec, &samples, &key_frames, end)?;
     Ok((tmp, u64::from(frames)))
 }
 
@@ -925,6 +1031,77 @@ fn each_group<R: Read + Send>(
         write_group(&waiting)?;
     }
     Ok(())
+}
+
+/// Lays the pictures over a clean background without a video encoder for them.
+pub fn overlay<R: Read + Send>(
+    tools: &Tools,
+    settings: &Settings,
+    layout: Layout,
+    dir: &Path,
+    stream: R,
+) -> Result<NamedTempFile> {
+    let header = settings.header;
+    let size = (header.width, header.height);
+    let path = settings.background.context("there is no background")?;
+    let tmp = temporary(dir)?;
+    let hold = u32::from(header.hold);
+    let economy = Economy {
+        rate: &format!("{}/{hold}", settings.fps),
+        crf: overlay::QUALITY,
+        // About a third of what the data takes.
+        limit: (size.0 * size.1) as u64 / 6,
+        // Websites cut a video at its key frames, which are four seconds apart.
+        interval: (u32::from(settings.fps) * 4).div_ceil(hold),
+    };
+    let clean = Clean::start(tools, path, size, &economy)?;
+    let sound = settings.background.filter(|_| settings.audio);
+    let muxer = Muxer::start(tools, size, settings.fps, sound, tmp.path())?;
+    crate::details::runs_on_cpu();
+    crate::details::show("Encoder", overlay::NAME);
+    let quality = Quality::new(header.step() / 2.0);
+    let shape = Shape {
+        size,
+        waves: Waves::new(1, header.waves()),
+        step: header.step(),
+        slack: header.step() / 16.0,
+        tolerance: 0.3,
+        single: (0.3, 1.7),
+        cycle: 0,
+        ends: Ends::Early,
+        qualities: vec![quality, quality.finer(0.6)],
+    };
+    let count = header.waves();
+    let mut progress = Progress::new("Encode", header.frames());
+    overlay::lay(
+        clean,
+        muxer,
+        hold,
+        |bits: &Vec<u8>, luma| shape.draw(luma, &Bits { bits, count }),
+        |frames| Ok(progress.update(frames, 0)?),
+        |send| {
+            each_group(&header, layout, stream, |group, _| {
+                group.into_iter().try_for_each(&mut *send)
+            })
+        },
+    )?;
+    Ok(tmp)
+}
+
+/// The bits for the waves of a picture, each in a byte.
+struct Bits<'a> {
+    bits: &'a [u8],
+    /// Waves per block.
+    count: usize,
+}
+
+impl Aim for Bits<'_> {
+    #[inline(always)]
+    fn aim(&self, block: usize, values: &mut [f32]) {
+        for (value, bit) in values.iter_mut().zip(&self.bits[block * self.count..]) {
+            *value = middle(*value, *bit == 1);
+        }
+    }
 }
 
 /// Writes the Reed-Solomon stream as a video.

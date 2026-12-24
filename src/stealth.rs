@@ -18,6 +18,7 @@ use crate::format::{
     validate_resolution,
 };
 use crate::lattice;
+use crate::overlay::{self, Clean, Economy, Muxer};
 use crate::video::{Encoder, Gpu, Process, Progress, Tools, local_path};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -121,7 +122,7 @@ impl Layer {
     pub fn version(&self) -> u8 {
         match self {
             Self::Pairs(_) => 1,
-            Self::Lattice(grid) if grid.robust => 4,
+            Self::Lattice(grid) if grid.is_robust() => 4,
             Self::Lattice(grid) => 2 + u8::from(grid.gaps),
         }
     }
@@ -995,6 +996,85 @@ pub(crate) fn encode<R: Read + Send>(
     drop(background_frames.process);
     process.finish()?;
     ensure!(sent >= 1, "no stealth frames were written");
+    Ok(tmp)
+}
+
+/// Writes a lattice layer as VP9 over hidden pictures of the background.
+pub(crate) fn overlay<R: Read + Send>(
+    tools: &Tools,
+    background: &Path,
+    settings: &StealthSettings,
+    layout: Layout,
+    dir: &Path,
+    mut stream: R,
+) -> Result<NamedTempFile> {
+    let Layer::Lattice(grid) = settings.layer else {
+        anyhow::bail!("this stealth layer cannot be written as VP9");
+    };
+    let (width, height) = (grid.width, grid.height);
+    let transport_header = stealth_transport(
+        Grid {
+            width,
+            height,
+            block: lattice::BLOCK,
+        },
+        settings.parity,
+        layout.protected,
+        grid.symbol_bits() as u8,
+        grid.intensity as u8,
+    );
+    let total = settings.layer.frames(layout.protected);
+    let tmp = tempfile::Builder::new()
+        .prefix(".file2video-")
+        .tempfile_in(dir)
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    let size = grid.frame_bytes();
+    let economy = Economy {
+        rate: &settings.fps.to_string(),
+        crf: overlay::QUALITY,
+        limit: (size * 8) as u64 * u64::from(settings.fps) * 8 / 100,
+        interval: 250,
+    };
+    let clean = Clean::start(tools, background, (width, height), &economy)?;
+    let sound = settings.audio.then_some(background);
+    let muxer = Muxer::start(tools, (width, height), settings.fps, sound, tmp.path())?;
+    crate::details::runs_on_cpu();
+    crate::details::show("Encoder", overlay::NAME);
+    let shape = grid.shape();
+    let mut progress = Progress::new("Encode", total);
+    let written = overlay::lay(
+        clean,
+        muxer,
+        1,
+        |payload: &Vec<u8>, luma| grid.overlay(&shape, luma, payload),
+        |frames| Ok(progress.update(frames, frames * size as u64)?),
+        |send| {
+            let mut waiting = [&MARKER[..], &transport_header].concat();
+            let codec = ecc::Codec::new(settings.parity);
+            let header = layout.ecc_header(settings.parity);
+            codec.encode(
+                header.as_slice().chain(stream.by_ref()),
+                ECC_SIZE as u64 + layout.encrypted,
+                |data| {
+                    waiting.extend_from_slice(data);
+                    let whole = waiting.len() / size * size;
+                    for payload in waiting[..whole].chunks(size) {
+                        send(payload.to_vec())?;
+                    }
+                    waiting.drain(..whole);
+                    Ok(())
+                },
+            )?;
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            send(waiting)
+        },
+    )?;
+    ensure!(
+        written == total,
+        "the video has {written} instead of {total} frames"
+    );
     Ok(tmp)
 }
 

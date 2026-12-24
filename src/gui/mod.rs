@@ -442,6 +442,8 @@ struct Create {
     online: bool,
     /// Leave some frames without data.
     gaps: bool,
+    /// Plays on more devices.
+    h264: bool,
     sound: bool,
     goal: Goal,
     password: Zeroizing<String>,
@@ -483,6 +485,9 @@ impl Create {
         if self.online {
             arguments.push("--online".into());
         }
+        if self.h264 && (self.online || self.style == Style::Stealth) {
+            arguments.push("--h264".into());
+        }
         if self.style == Style::Stealth {
             arguments.extend(["--stealth".into(), self.background.as_ref()?.into()]);
             arguments.extend([
@@ -491,7 +496,7 @@ impl Create {
             ]);
             if !self.robust && !self.online {
                 arguments.push("--stealth-dense".into());
-                if self.gaps {
+                if self.gaps && self.h264 {
                     arguments.push("--stealth-gaps".into());
                 }
             }
@@ -551,6 +556,7 @@ impl App {
                 robust: false,
                 online: false,
                 gaps: false,
+                h264: false,
                 sound: true,
                 goal: Goal::Balanced,
                 password: Zeroizing::default(),
@@ -757,7 +763,7 @@ impl App {
                 Style::Stealth => {
                     hint(
                         ui,
-                        "Hides your file in a video you choose. The result is usually 1.5 to 2.5 times as large as your file.",
+                        "Hides your file in a video you choose. The result is usually 10 to 20% larger than your file.",
                     );
                     if file_area(
                         ui,
@@ -778,17 +784,10 @@ impl App {
                     );
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
                     ui.add_enabled(
-                        !create.robust && !create.online,
-                        egui::Checkbox::new(
-                            &mut create.gaps,
-                            "Smaller video, but the pattern flickers",
-                        ),
-                    );
-                    ui.add_enabled(
                         !create.online,
                         egui::Checkbox::new(
                             &mut create.robust,
-                            "Extra robust, for light compression (about 4 times as large)",
+                            "Extra robust, for light compression (about twice as large)",
                         ),
                     );
                 }
@@ -797,22 +796,37 @@ impl App {
                 &mut create.online,
                 "Survives YouTube and other sites that compress videos",
             );
+            if create.online || create.style == Style::Stealth {
+                ui.checkbox(
+                    &mut create.h264,
+                    "Also plays on iPhones and in QuickTime (about twice as large)",
+                );
+            }
+            if create.h264 && create.style == Style::Stealth {
+                ui.add_enabled(
+                    !create.robust && !create.online,
+                    egui::Checkbox::new(
+                        &mut create.gaps,
+                        "Smaller again, but the pattern flickers",
+                    ),
+                );
+            }
             if create.online {
                 hint(
                     ui,
                     match create.style {
                         Style::Compact => {
-                            "For small files: every MB takes about half a minute of video and 4 MB."
+                            "For small files: every MB takes about half a minute of video and 2.5 MB."
                         }
                         Style::Stealth => {
-                            "For small files: every MB takes about 50 seconds of 1080p video and 25 MB. The background moves about 4 times per second."
+                            "For small files: every MB takes about 50 seconds of 1080p video and 12 MB. The background moves about 4 times per second."
                         }
                     },
                 );
             }
         });
-        // A compact video is always both the smallest and the fastest.
-        if create.style == Style::Stealth {
+        // The other videos are always both the smallest and the fastest.
+        if create.style == Style::Stealth && create.h264 {
             card(ui, "Optimise for", |ui| {
                 choices(
                     ui,
@@ -1284,12 +1298,15 @@ mod tests {
                     app.create.goal = goal;
                     app.create.robust = flag;
                     app.create.gaps = !flag;
+                    app.create.h264 = goal == Goal::Fastest;
                     app.create.sound = flag;
                     app.create.password = Zeroizing::new(if flag { "secret" } else { "" }.into());
                     let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
                     assert!(!arguments.contains(&"secret".into()));
                     assert_eq!(arguments.contains(&"--no-password".into()), !flag);
                     assert_eq!(arguments.contains(&"--online".into()), online);
+                    let h264 = app.create.h264 && (online || style == Style::Stealth);
+                    assert_eq!(arguments.contains(&"--h264".into()), h264);
                     let program = OsString::from("file2video");
                     crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
                 }
