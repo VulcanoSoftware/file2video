@@ -164,6 +164,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 - The bytes in a video depend on each other, so it cannot simply grow. file2video restores the files to a private temporary folder next to the video, makes a new video with everything, and reads that back byte for byte. Only then the new video takes the place of the old one; whatever goes wrong before that, the old video stays as it is.
 - That takes as long as restoring and making the whole video, and free disk space for all files and the new video. When the computer stops halfway, a folder `.file2video-…` can stay behind next to the video; it has restored files in it, so delete it.
 - The password and the kind of video stay the same. A stealth video needs its background again (`--stealth background.mp4`), because that is not in the video. Other options, such as `--width` or `--ecc-symbols`, are not remembered: give them again.
+- Two commands that add something to the same video wait for each other. The same is true for two commands that make the same videos with `--split`.
 - A name that is in the video already is refused; nothing is ever replaced. A video with one file becomes a video with a folder. Nothing can be added to a file in several videos.
 
 #### Photos

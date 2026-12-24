@@ -7,14 +7,17 @@
 
 use crate::package::{self, Package};
 use crate::payload::Source;
+use crate::turn::Turn;
 use crate::video::Gpu;
 use crate::{Config, DecodeOptions, Found, Goal, Making, Restored, Restoring};
 use crate::{decode, describe, details, free_path, parent, report, same_file, worker};
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+use tempfile::TempPath;
 
 /// Changes when another program writes in the video.
 fn state(video: &Path) -> Result<(u64, Option<SystemTime>)> {
@@ -72,8 +75,7 @@ fn replace(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> Result<
     let place = match replaced {
         Ok(()) => old.to_owned(),
         Err(error) => {
-            let free = free_path(old);
-            fs::rename(new, &free).context("could not give the new video its place")?;
+            let free = place(new, || free_path(old))?;
             eprintln!(
                 "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}.",
                 old.display(),
@@ -87,6 +89,21 @@ fn replace(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> Result<
         let _ = folder.sync_all();
     }
     Ok(place)
+}
+
+/// Gives a video the first name that nobody else takes in the meantime.
+fn place(new: &Path, mut choose: impl FnMut() -> PathBuf) -> Result<PathBuf> {
+    let mut file = TempPath::try_from_path(new)?;
+    loop {
+        let free = choose();
+        match file.persist_noclobber(&free) {
+            Ok(()) => return Ok(free),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => file = error.path,
+            Err(error) => {
+                return Err(error.error).context("could not give the new video its place");
+            }
+        }
+    }
 }
 
 impl Making<'_> {
@@ -149,6 +166,8 @@ impl Making<'_> {
             !inputs.iter().any(|input| same_file(input, video)),
             "a video cannot be added to itself"
         );
+        // Another process that adds something must not work on the same video.
+        let _turn = Turn::wait(video)?;
         let before = state(video)?;
         details::step("Looking what is in the video");
         let (found, inside) = look(self, video)?;
@@ -227,6 +246,17 @@ mod tests {
         assert_eq!(place, temp.path().join("v (2).mp4"));
         assert_eq!(fs::read(&old).unwrap(), b"changed");
         assert_eq!(fs::read(&place).unwrap(), b"new one");
+
+        // Another program is faster.
+        fs::write(&new, "newer").unwrap();
+        let mut names = ["v.mp4", "v (2).mp4", "v (3).mp4"].map(|name| temp.path().join(name));
+        names.reverse();
+        let mut names = names.to_vec();
+        let other = super::place(&new, || names.pop().unwrap()).unwrap();
+        assert_eq!(other, temp.path().join("v (3).mp4"));
+        assert_eq!(fs::read(&old).unwrap(), b"changed");
+        assert_eq!(fs::read(&place).unwrap(), b"new one");
+        assert_eq!(fs::read(&other).unwrap(), b"newer");
 
         fs::write(&new, "newer").unwrap();
         assert_eq!(replace(&new, &old, state(&old).unwrap()).unwrap(), old);

@@ -276,6 +276,16 @@ pub fn strength(intensity: u8, plain: bool) -> u8 {
     }
 }
 
+/// The intensity that somebody chose for a video, which `strength` makes
+/// weaker again.
+pub fn chosen(header: &Header) -> u8 {
+    if header.plain || header.waves != WAVES {
+        header.intensity
+    } else {
+        (f32::from(header.intensity) / 0.8).round() as u8
+    }
+}
+
 /// How many frames a picture lasts. Longer survives a lower bitrate, and takes
 /// hardly more bytes.
 pub fn hold(fps: u8, plain: bool) -> u8 {
@@ -1549,6 +1559,26 @@ mod tests {
             text.ends_with("up to 4%: 0, up to 6%: 1, more: 0"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_chosen_intensity_can_be_found_again() {
+        for plain in [false, true] {
+            for intensity in 5..=50 {
+                let made = Header {
+                    intensity: strength(intensity, plain),
+                    ..header(plain)
+                };
+                assert_eq!(strength(chosen(&made), plain), made.intensity);
+            }
+        }
+        // Older versions made the waves as strong as somebody chose.
+        let old = Header {
+            waves: HEADER_WAVES as u8,
+            intensity: 25,
+            ..header(false)
+        };
+        assert_eq!(chosen(&old), 25);
     }
 
     #[test]

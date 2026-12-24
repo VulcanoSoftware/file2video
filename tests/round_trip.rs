@@ -2458,6 +2458,14 @@ fn files_can_be_seen_and_searched_without_restoring_them() {
         "no",
     ];
     assert!(failure(cli(dir, &wrong)).contains("authentication failed"));
+    let output = cli(dir, &["play", "one.mp4", "--json"]);
+    // Only the answer, and not also pictures.
+    let answer = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(
+        answer.starts_with('{') && answer.contains("--json"),
+        "{answer}"
+    );
+    assert!(!output.status.success());
     let text = failure(cli(dir, &["view", "one.mp4", "b.txt"]));
     assert!(text.contains("no file or folder b.txt"), "{text}");
     let text = failure(cli(dir, &["view", "locked.mp4", "--password", "secret"]));
@@ -2723,6 +2731,73 @@ fn every_kind_of_video_stays_the_same_kind_after_adding() {
     let left = names(dir);
     let hidden = left.iter().filter(|name| name.starts_with('.')).count();
     assert_eq!(hidden, 0, "{left:?}");
+}
+
+#[test]
+fn added_files_are_as_visible_as_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    fs::write(dir.join("a.txt"), "first").unwrap();
+    let pairs = ["--stealth-dense", "--stealth-block", "4", "--h264"];
+    let kinds: [(&str, &[&str], &str); 2] = [
+        (
+            "online.mp4",
+            &["--online", "--stealth-intensity", "20"],
+            "at intensity 20",
+        ),
+        ("pairs.mp4", &pairs, "dense"),
+    ];
+    for (name, options, words) in kinds {
+        let stealth = ["--stealth", "bg.mp4"];
+        let make = [&["encode", "a.txt", name, "--no-password"], &stealth[..]].concat();
+        success(cli(dir, &[&make[..], options].concat()));
+        // Also the second time.
+        for more in ["b.txt", "c.txt"] {
+            fs::write(dir.join(more), more).unwrap();
+            let add = [&["encode", more, name, "--add"], &stealth[..]].concat();
+            let done = cli(dir, &add);
+            let text = String::from_utf8_lossy(&done.stderr).into_owned();
+            success(done);
+            assert!(text.contains(words), "{text}");
+        }
+    }
+}
+
+#[test]
+fn two_processes_never_lose_the_work_of_each_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let files = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    for name in files {
+        fs::write(dir.join(name), name).unwrap();
+    }
+    success(cli(dir, &["encode", "a.txt", "v.mp4", "--no-password"]));
+    let data = noise(60_000);
+    fs::write(dir.join("large.bin"), &data).unwrap();
+    std::thread::scope(|scope| {
+        for name in &files[1..] {
+            scope.spawn(move || success(cli(dir, &["encode", name, "v.mp4", "--add"])));
+        }
+        let split = || {
+            let options = ["--split", "20KB", "--no-password"];
+            cli(
+                dir,
+                &[&["encode", "large.bin", "s.mp4"], &options[..]].concat(),
+            )
+        };
+        let jobs = [scope.spawn(split), scope.spawn(split)];
+        let done = jobs.map(|job| job.join().unwrap().status.success());
+        // The second one finds the videos of the first.
+        assert_eq!(done.iter().filter(|&&done| done).count(), 1);
+    });
+    let text = stdout(cli(dir, &["info", "v.mp4"]));
+    for name in files {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    success(cli(dir, &["decode", "s.part1of3.mp4", "back.bin"]));
+    assert!(fs::read(dir.join("back.bin")).unwrap() == data);
+    assert!(names(dir).iter().all(|name| !name.starts_with('.')));
 }
 
 #[test]

@@ -1507,7 +1507,7 @@ impl<R: Read> AnyReader<R> {
     /// The kind of layer, to make another one like it.
     pub(crate) fn found(&self) -> crate::Found {
         let (dense, intensity) = match self {
-            Self::Pairs(_) => (false, None),
+            Self::Pairs(reader) => (reader.geometry.symbol_bits == 4, None),
             Self::Lattice(reader) => reader.look(),
         };
         crate::Found::Stealth { dense, intensity }

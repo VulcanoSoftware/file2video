@@ -43,6 +43,7 @@ mod report;
 mod scenery;
 mod space;
 mod stealth;
+mod turn;
 mod video;
 mod vp9;
 mod worker;
@@ -66,6 +67,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tempfile::NamedTempFile;
+use turn::Turn;
 use zeroize::Zeroizing;
 
 /// The window recognises this message.
@@ -2372,7 +2374,7 @@ fn decode_online(
     );
     let _ = job.found.set(Found::Online {
         plain: header.plain,
-        intensity: header.intensity.into(),
+        intensity: online::chosen(&header).into(),
     });
     show_contents(
         &format!(
@@ -3707,6 +3709,10 @@ fn run(cli: Cli) -> Result<()> {
             worker::send("done", &[&input.display()]);
         }
         Operation::Play { input, from, wide } => {
+            ensure!(
+                !report::active(),
+                "--json does not go together with play, which writes the pictures itself"
+            );
             let video = describe(&tools, &input)?;
             play::play(&tools, &input, &video, from, wide)?;
             worker::send("done", &[&input.display()]);
@@ -3783,6 +3789,8 @@ impl Making<'_> {
             _ => None,
         };
         let password = password.as_ref().map(|password| password.as_slice());
+        // Two processes with the same videos would each make other parts.
+        let _turn = split.map(|_| Turn::wait(output)).transpose()?;
         let mut plan = parts::Plan::new(source, output, split, password)?;
         let count = plan.count();
         // Videos that nobody can check any more.
