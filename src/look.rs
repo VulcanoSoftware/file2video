@@ -89,14 +89,19 @@ const LONGEST_LINE: usize = 1 << 20;
 
 /// The words around the first match, or nothing.
 fn find(needle: &str, line: &[u8]) -> Option<String> {
-    let before = if needle.is_ascii() {
+    let before = if needle.is_ascii() && line.is_ascii() {
         // Most lines have no match, so this decides the speed.
         let lower = line.to_ascii_lowercase();
-        let at = memchr::memmem::find(&lower, needle.as_bytes())?;
-        String::from_utf8_lossy(&line[..at]).chars().count()
+        memchr::memmem::find(&lower, needle.as_bytes())?
     } else {
-        let lower = String::from_utf8_lossy(line).to_lowercase();
-        lower[..lower.find(needle)?].chars().count()
+        let text = String::from_utf8_lossy(line);
+        let at = text.to_lowercase().find(needle)?;
+        // A small letter can be longer than the capital.
+        let ends = text.chars().scan(0, |end, letter| {
+            *end += letter.to_lowercase().map(char::len_utf8).sum::<usize>();
+            Some(*end)
+        });
+        ends.take_while(|&end| end <= at).count()
     };
     let text = String::from_utf8_lossy(line);
     let from = before.saturating_sub(50);
@@ -369,6 +374,13 @@ mod tests {
         assert!(text.starts_with('…') && text.contains("éhere"));
         assert_eq!(text.chars().count(), 201);
         assert_eq!(find("b", b"  abc\r").unwrap(), "abc");
+        // The sign for kelvin is a capital k, and the small letter of the
+        // Turkish capital i has two parts.
+        assert_eq!(find("k", "20 \u{212a}".as_bytes()).unwrap(), "20 \u{212a}");
+        let line = format!("{}Here", "\u{130}".repeat(200));
+        let text = find("here", line.as_bytes()).unwrap();
+        assert!(text.ends_with("\u{130}Here"), "{text}");
+        assert_eq!(text.chars().count(), 55);
     }
 
     #[test]
