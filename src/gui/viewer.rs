@@ -64,6 +64,8 @@ pub struct Viewer {
 /// Pictures that are read together, so that the next one is there at once.
 const AHEAD: usize = 24;
 const AHEAD_SIZE: u64 = 40 << 20;
+/// Files that were seen and can be shown again at once.
+const BEHIND: usize = 8;
 
 fn is_picture(path: &str) -> bool {
     const KINDS: [&str; 9] = [
@@ -87,6 +89,13 @@ fn batch(files: &[(String, u64)], first: usize) -> Vec<String> {
     chosen
 }
 
+/// Whether the page of a file stays in the memory: those that were just seen,
+/// and those that come next.
+fn stays(path: &str, files: &[(String, u64)], open: usize) -> bool {
+    let near = &files[open.saturating_sub(BEHIND)..=open];
+    near.iter().any(|(file, _)| file == path) || batch(files, open).iter().any(|file| file == path)
+}
+
 impl Viewer {
     pub fn open(&mut self, index: usize) {
         self.open = Some(index);
@@ -99,7 +108,7 @@ impl Viewer {
         if let Some((job, data, paths)) = &mut self.job {
             ctx.request_repaint_after(Duration::from_millis(200));
             if let Some(outcome) = job.poll() {
-                let files = match outcome {
+                let seen = match outcome {
                     Outcome::Done { .. } => data.recv().ok().and_then(|data| look::receive(&data)),
                     Outcome::Failed { message, .. } => {
                         let problem = Page::Problem(explain(&message).1);
@@ -108,7 +117,7 @@ impl Viewer {
                     }
                     Outcome::Cancelled => None,
                 };
-                for (path, shown) in files.into_iter().flatten() {
+                for (path, shown) in seen.into_iter().flatten() {
                     let page = match shown {
                         Shown::Text(text, more) => Page::Text(text, more),
                         Shown::Picture(data) => match preview::read(&data) {
@@ -131,6 +140,9 @@ impl Viewer {
                 self.pages
                     .entry(first)
                     .or_insert_with(|| Page::Problem("This file could not be read.".to_owned()));
+                if let Some(open) = self.open {
+                    self.pages.retain(|path, _| stays(path, files, open));
+                }
             }
         }
         if self.pages.contains_key(path) {
@@ -228,6 +240,8 @@ impl Viewer {
         });
         if close || response.should_close() {
             self.open = None;
+            // Nobody waits for the rest.
+            self.job = None;
         } else if go.is_some() {
             self.open = go;
         }
@@ -558,6 +572,13 @@ mod tests {
         assert_eq!(batch(&files, 1), ["b.txt", "c.png"]);
         assert_eq!(batch(&files, 3), ["d.png"]);
         assert_eq!(batch(&files, 4), ["e.png"]);
+
+        // The rest does not stay in the memory.
+        let files: Vec<_> = (0..200).map(|n| (format!("{n}.png"), 1)).collect();
+        let kept = files.iter().filter(|(path, _)| stays(path, &files, 100));
+        let kept: Vec<_> = kept.map(|(path, _)| path.as_str()).collect();
+        assert_eq!(kept.len(), BEHIND + AHEAD);
+        assert_eq!((kept[0], kept[kept.len() - 1]), ("92.png", "123.png"));
     }
 
     /// Runs the window until something is true.
@@ -641,6 +662,29 @@ mod tests {
             viewer.pages.len() == 2
         });
         assert!(matches!(&viewer.pages["a.txt"], Page::Text(text, false) if text == "hello"));
+
+        // Nothing goes on after somebody closed it.
+        let mut viewer = Viewer::default();
+        viewer.open(0);
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| viewer.show(&reading, &files, ui.ctx()));
+            output.textures_delta.clear();
+            (viewer.open, viewer.job.is_some())
+        };
+        assert_eq!(frame(Vec::new()), (Some(0), true));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(frame(vec![escape]), (None, false));
 
         let mut finder = Finder::default();
         finder.start(&reading, "words", &egui::Context::default());
