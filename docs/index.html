@@ -346,8 +346,9 @@ fps = 30
       <h2 style="margin-top:1.6rem">Estimated result</h2>
       <dl class="estimate" id="b-estimate"></dl>
       <p class="hint">Lengths, frames, durations and the Reed-Solomon bookkeeping are computed exactly
-        like the Rust encoder does it, for a file that cannot be compressed. Text and other files that
-        can become smaller are compressed first, so they give a shorter video. The MP4 file size is a measurement-based estimate, not a
+        like the Rust encoder does it, for a file that is not compressed. Text and other files that
+        become at least 3% smaller are compressed first, so they give a shorter video, except with
+        <code>--cells</code>. The MP4 file size is a measurement-based estimate, not a
         promise: hardware encoders differ; budget &#177;25&#37;.</p>
       <div class="note" id="b-warnings"></div>
     </section>
@@ -631,8 +632,10 @@ fps = 30
       const key = line.slice(0, eq).trim().toLowerCase();
       const value = line.slice(eq + 1).trim();
       if (!value) return;
-      if (SELECT_ALIASES[key]) {
-        const mapped = SELECT_ALIASES[key][value.toLowerCase()];
+      if (Object.hasOwn(SELECT_ALIASES, key)) {
+        const table = SELECT_ALIASES[key];
+        const alias = value.toLowerCase();
+        const mapped = Object.hasOwn(table, alias) ? table[alias] : undefined;
         if (mapped === undefined) {
           problems.push(key + " = " + value);
         } else {

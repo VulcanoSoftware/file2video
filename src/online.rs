@@ -761,6 +761,30 @@ impl Damage {
     }
 }
 
+impl Damage {
+    /// For people.
+    fn short(&self) -> String {
+        let right: u64 = self.blocks.iter().sum();
+        if right == 0 {
+            return format!("all {} parts are lost", self.broken);
+        }
+        let share = |wrong: f64| 100.0 * wrong / BLOCK_BITS as f64;
+        let mut text = format!(
+            "{:.2}% of the bits were wrong, {:.2}% in the worst part; up to about 8% can be repaired",
+            share(self.wrong as f64 / right as f64),
+            share(self.worst as f64),
+        );
+        if self.broken > 0 {
+            text.push_str(&format!(
+                "; {} of {} parts are lost",
+                self.broken,
+                right + self.broken
+            ));
+        }
+        text
+    }
+}
+
 impl std::fmt::Display for Damage {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let right: u64 = self.blocks.iter().sum();
@@ -887,8 +911,6 @@ impl Reader {
         self.buffer.resize(self.header.group_bytes(), 0);
         let (order, flips) = (&self.map.order, &self.flips);
         let (group, code) = (&self.group, &self.code);
-        // How much was wrong is only of interest for the log.
-        let logged = crate::log::active();
         let damage = self
             .buffer
             .par_chunks_mut(LANES * DATA_BYTES)
@@ -907,7 +929,7 @@ impl Reader {
                     }
                 }
                 let mut data = [[0; DATA_BYTES]; LANES];
-                let before: Vec<Lanes> = if logged { bits.clone() } else { Vec::new() };
+                let before: Vec<Lanes> = bits.clone();
                 let right = code.decode(&mut bits, &mut data);
                 for (out, data) in out.as_chunks_mut::<DATA_BYTES>().0.iter_mut().zip(&data) {
                     out.copy_from_slice(data);
@@ -924,6 +946,7 @@ impl Reader {
             .reduce(Damage::default, Damage::plus);
         self.broken += damage.broken;
         self.damage = std::mem::take(&mut self.damage).plus(damage);
+        crate::details::damage(self.damage.short());
     }
 
     /// Writes to the log how well the video survived.
@@ -1111,6 +1134,7 @@ pub fn encode_waves<R: Read + Send>(
     let frames = pictures * hold + keys * (shown - shorter);
 
     let tmp = temporary(dir)?;
+    crate::details::writes(tmp.path());
     let mut end = mp4::first_offset(&video, codec, frames as usize, keys as usize);
     let mut samples = Vec::with_capacity(frames as usize);
     let mut key_frames = Vec::with_capacity(keys as usize);
@@ -1242,6 +1266,7 @@ pub fn overlay<R: Read + Send>(
     let size = (header.width, header.height);
     let path = settings.background.context("there is no background")?;
     let tmp = temporary(dir)?;
+    crate::details::writes(tmp.path());
     let hold = u32::from(header.hold);
     let economy = Economy {
         fps: settings.fps,
@@ -1319,6 +1344,7 @@ pub fn encode<R: Read + Send>(
     let header = settings.header;
     let (width, height) = (header.width, header.height);
     let tmp = temporary(dir)?;
+    crate::details::writes(tmp.path());
     let mut background = settings
         .background
         .map(|path| {

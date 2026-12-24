@@ -36,6 +36,7 @@ mod worker;
 
 use calibrate::{Calibration, Target};
 use config::{Config, Profile};
+use details::Group;
 use video::speed;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -474,6 +475,10 @@ fn stage(
 ) -> Result<([u8; CRYPTO_SIZE], File)> {
     let mut staged = tempfile::tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    details::step(match password {
+        Some(_) => "Encrypting the file",
+        None => "Preparing the file",
+    });
     let mut sealer = seal(payload, password)?;
     sealer.read_exact(&mut [0; CRYPTO_SIZE])?;
     let mut buffer = vec![0; CHUNK];
@@ -488,6 +493,101 @@ fn stage(
     }
     staged.rewind()?;
     Ok((sealer.finish()?.bytes(), staged))
+}
+
+/// Shows what goes into the video and how it is protected.
+fn show_input(
+    input: &Path,
+    payload: &Payload,
+    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
+    layout: Layout,
+    parity: usize,
+) {
+    let (size, original) = (payload.size, payload.original);
+    details::file(Group::Input, input);
+    let stored = payload::stored_text(size, original, payload.method);
+    details::fact(Group::Input, "Stored as", &stored);
+    let encryption = match password {
+        Some((_, rounds)) => format!(
+            "AES-256-GCM, the key takes {} rounds of PBKDF2",
+            details::count(u64::from(*rounds))
+        ),
+        None => "none, anyone with the video can restore the file".to_owned(),
+    };
+    details::fact(Group::Protection, "Encryption", &encryption);
+    let check = match password {
+        Some(_) => "AES-256-GCM notices every change",
+        None => "SHA-256 notices every change",
+    };
+    details::fact(Group::Protection, "Check", check);
+    show_correction(Group::Protection, parity);
+    details::fact(
+        Group::Protection,
+        "All together",
+        &format!(
+            "{} in the pictures, {:.1}% more than what is stored",
+            video::size_text(layout.protected),
+            100.0 * (layout.protected as f64 / size.max(1) as f64 - 1.0)
+        ),
+    );
+}
+
+fn show_correction(group: Group, parity: usize) {
+    details::fact(
+        group,
+        "Error correction",
+        &format!(
+            "Reed-Solomon, repairs {} wrong bytes in every {}",
+            parity / 2,
+            ecc::WORD
+        ),
+    );
+}
+
+/// Shows the video that is about to be made.
+fn show_output(
+    output: &Path,
+    kind: &str,
+    (width, height): (usize, usize),
+    fps: u8,
+    frames: u64,
+    layout: Layout,
+) {
+    details::plays(f64::from(fps));
+    let show = |name: &str, value: &str| details::fact(Group::Output, name, value);
+    details::file(Group::Output, output);
+    show("Kind", kind);
+    show("Picture", &format!("{width}x{height}, {fps} fps"));
+    show("Frames", &details::count(frames));
+    let seconds = frames as f64 / f64::from(fps);
+    show("Length", &details::length(seconds));
+    show(
+        "Stored per second",
+        &video::size_text((layout.encrypted as f64 / seconds.max(1e-3)) as u64),
+    );
+}
+
+/// Shows the video that hides the data. `seconds` is the length of the new one.
+fn show_background(tools: &video::Tools, path: &Path, audio: bool, seconds: f64) {
+    details::file(Group::Background, path);
+    let Ok(stream) = tools.probe(path) else {
+        return;
+    };
+    let size = fs::metadata(path).map_or(0, |metadata| metadata.len());
+    details::video(Group::Background, &stream, size);
+    if let Some(length) = stream.seconds {
+        details::fact(
+            Group::Background,
+            "Played",
+            &format!("{:.1} times", seconds / length),
+        );
+    }
+    let sound = match (audio, audio && tools.has_sound(path)) {
+        (_, true) => "kept",
+        (true, false) => "it has none",
+        (false, _) => "left out",
+    };
+    details::fact(Group::Background, "Sound", sound);
 }
 
 fn seal(
@@ -538,7 +638,17 @@ fn encode(
             };
             eprintln!("{what}; writing {frames} video frames (bytes as pixels).");
         }
+        show_input(input, &payload, password.as_ref(), layout, parity);
+        show_output(
+            output,
+            "compact, the bytes are the pixels",
+            shape,
+            settings.fps,
+            frames,
+            layout,
+        );
         details::begin(Some(size));
+        details::runs_on_cpu();
         details::show("Encoder", "none needed, the bytes are the pixels");
         let stream = seal(payload, password.as_ref())?;
         let written = direct::encode(shape, settings.fps, parity, layout, dir, stream)?;
@@ -571,6 +681,7 @@ fn encode(
         );
     }
 
+    show_input(input, &payload, password.as_ref(), layout, parity);
     // The format places the final GCM tag before the ciphertext. Stage only
     // the ciphertext (never the input file) so the original is read once.
     let (bytes, mut staged) = stage(payload, password.as_ref(), dir)?;
@@ -589,6 +700,17 @@ fn encode(
         staged.rewind()?;
         details::begin(Some(size));
         let attempt_frames = layout.frames(attempt.grid, attempt.cell_bits, attempt.chroma);
+        show_output(
+            output,
+            &cells_text(attempt.cell_bits, attempt.chroma),
+            (
+                video_dimension(attempt.grid.width),
+                video_dimension(attempt.grid.height),
+            ),
+            attempt.fps,
+            attempt_frames,
+            layout,
+        );
         let mut stream = bytes.as_slice().chain(&mut staged);
         match write_video(
             &tools,
@@ -644,6 +766,7 @@ fn write_video<R: Read + Send>(
         settings.chroma,
     );
     let tmp = temporary(dir)?;
+    details::writes(tmp.path());
     (|| -> Result<NamedTempFile> {
         let mut process = tools.encode(settings, tmp.path())?;
         let pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
@@ -759,6 +882,18 @@ fn encode_online(
             "Warning: {width}x{height} is not a usual size. When a website changes it, restoring needs --width {width} --height {height}."
         );
     }
+    show_input(
+        input,
+        &payload,
+        password.as_ref(),
+        layout,
+        usize::from(parity),
+    );
+    details::fact(
+        Group::Protection,
+        "Against websites",
+        "LDPC, repairs about 8% wrong bits",
+    );
     let (start, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let frames = header.frames();
@@ -778,9 +913,30 @@ fn encode_online(
             "Warning: YouTube accepts videos of at most 12 hours. Split the file, or leave out --online if no website has to compress this video: that is far smaller and faster."
         );
     }
+    show_output(
+        output,
+        &match background {
+            Some(_) => format!(
+                "stealth for websites, intensity {intensity}, a new pattern every {} frames",
+                header.hold
+            ),
+            None => format!("for websites, a new pattern every {} frames", header.hold),
+        },
+        (width, height),
+        fps,
+        frames,
+        layout,
+    );
+    let keep_audio =
+        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
+    if let Some(background) = background {
+        let seconds = frames as f64 / f64::from(fps);
+        show_background(tools, background, keep_audio, seconds);
+    }
     details::begin(Some(size));
     // Over grey no video encoder can do better than file2video itself.
     if plain && options.online_without_encoder(config, tools.gpu) {
+        details::runs_on_cpu();
         details::show("Encoder", "built in, made for this pattern");
         let stream = start.as_slice().chain(&mut staged);
         let (written, frames) = online::encode_waves(
@@ -794,8 +950,6 @@ fn encode_online(
         publish(written, output)?;
         return Ok(frames);
     }
-    let keep_audio =
-        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
     // The pattern hardly changes, so a processor is fast enough, and x264
     // makes far smaller videos than a GPU at this quality.
     let gpu = match tools.gpu {
@@ -977,6 +1131,7 @@ fn encode_stealth(
     let plain_size = payload.size;
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = Layout::compact(encrypted_size, parity)?;
+    show_input(input, &payload, password.as_ref(), layout, parity);
     let (crypto_header, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let configured = StealthEncoder {
@@ -1051,6 +1206,20 @@ fn encode_stealth(
             );
         }
     }
+    let kind = match (grid, dense) {
+        (Some(_), false) | (None, false) => "stealth, extra robust",
+        (_, true) => "stealth, dense",
+    };
+    show_output(
+        output,
+        &format!("{kind}, intensity {intensity}"),
+        (width, height),
+        fps,
+        frames,
+        layout,
+    );
+    let seconds = frames as f64 / f64::from(fps);
+    show_background(tools, background, keep_audio, seconds);
     let mut write = |encoder: &StealthEncoder| {
         staged.rewind()?;
         details::begin(Some(size));
@@ -1668,6 +1837,7 @@ fn restore_direct(
     is_dir: bool,
 ) -> Result<PathBuf> {
     let (parity, words) = (reader.parity(), reader.words());
+    show_contents("compact, the bytes are the pixels", parity);
     let codec = ecc::Codec::new(parity);
     let mut stream = codec.reader(&mut reader, words * (255 - parity) as u64);
     let mut ecc_header = [0; ECC_SIZE];
@@ -1703,6 +1873,7 @@ fn decode_regular(
     let chroma = frames.chroma();
     let grid = frames.grid();
     let cell_bits = frames.cell_bits();
+    show_contents(&cells_text(cell_bits, chroma), parity);
     let codec = ecc::Codec::new(parity);
     let mut ecc_header = [0; ECC_SIZE];
     let (mut reader, layout) = if frames.compact() {
@@ -1751,6 +1922,7 @@ fn decode_stealth(
     reader.set_strict(options.strict);
     let parity = reader.parity();
     let protected = reader.protected();
+    show_contents("stealth", parity);
     let codec = ecc::Codec::new(parity);
     // Plain allowance for the codewords: words carry 255 - parity data
     // bytes each, which is all the encoder ever wrote.
@@ -1784,6 +1956,20 @@ fn decode_online(
     eprintln!(
         "Found a video for websites, made at {}x{}.",
         header.width, header.height
+    );
+    show_contents(
+        &format!(
+            "{}, made at {}x{}, a new pattern every {} frames",
+            if header.plain {
+                "for websites"
+            } else {
+                "stealth for websites"
+            },
+            header.width,
+            header.height,
+            header.hold
+        ),
+        usize::from(header.parity),
     );
     let size = (header.width, header.height);
     let every = if tools.repeats(input, header.hold) {
@@ -1823,6 +2009,20 @@ fn decode_online(
     Ok(destination)
 }
 
+fn cells_text(bits: u8, chroma: bool) -> String {
+    format!(
+        "cells, {} levels of brightness{}",
+        1 << bits,
+        if chroma { " and colour" } else { "" }
+    )
+}
+
+/// Shows what kind of video was found.
+fn show_contents(kind: &str, parity: usize) {
+    details::fact(Group::Contents, "Kind", kind);
+    show_correction(Group::Contents, parity);
+}
+
 fn decrypt_staged<R: ecc::Reread + Send>(
     mut reader: ecc::Reader<'_, R>,
     layout: Layout,
@@ -1832,6 +2032,11 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     let mut header = [0; CRYPTO_SIZE];
     reader.read_exact(&mut header)?;
     let header = crypto::Header::parse(&header, layout.encrypted - CRYPTO_SIZE as u64)?;
+    details::fact(
+        Group::Contents,
+        "Encryption",
+        if header.sealed { "AES-256-GCM" } else { "none" },
+    );
     // Ask for a password only when the video actually carries ciphertext.
     let asked = Instant::now();
     let password = if header.sealed {
@@ -2324,6 +2529,8 @@ fn describe(tools: &video::Tools, path: &Path) -> Result<video::Stream> {
                 width: index.width,
                 height: index.height,
                 fps: index.fps,
+                frames: Some(index.samples.len() as u64),
+                seconds: None,
             })
         }
         None => tools.probe(path),
@@ -2393,23 +2600,34 @@ fn inputs(cli: &Cli) -> Vec<&Path> {
         input,
         other,
         password.and_then(|password| password.password_file.as_ref()),
-        cli.config.as_ref(),
-        cli.calibration.as_ref(),
         cli.ffmpeg.as_ref(),
         cli.ffprobe.as_ref(),
     ]
     .into_iter()
     .flatten()
     .map(PathBuf::as_path)
+    .chain([
+        cli.config
+            .as_deref()
+            .unwrap_or(Path::new(config::FILE_NAME)),
+        cli.calibration
+            .as_deref()
+            .unwrap_or(Path::new(calibrate::FILE_NAME)),
+    ])
     .collect()
 }
 
-/// Whether two paths lead to the same existing file.
+/// Whether two paths lead to the same existing file, also through links.
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    // Without opening the files: one may be a pipe that is read only once.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let place = |path| fs::metadata(path).map(|file| (file.dev(), file.ino()));
+        matches!((place(a), place(b)), (Ok(a), Ok(b)) if a == b)
     }
+    #[cfg(not(unix))]
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 fn run() -> Result<()> {
@@ -2524,7 +2742,7 @@ fn run() -> Result<()> {
                 )?,
             };
             let video = describe(&tools, &output).ok();
-            details::finish(video.as_ref().map_or(0.0, |video| video.fps));
+            details::finish(start.elapsed());
             let video_size = fs::metadata(&output)?.len();
             let file_size = fs::metadata(&input)?.len();
             eprintln!(
@@ -2535,8 +2753,23 @@ fn run() -> Result<()> {
                 video::size_text(video_size),
                 video_size as f64 / file_size.max(1) as f64
             );
+            details::fact(Group::Output, "Size", &details::exact_size(video_size));
+            details::fact(
+                Group::Output,
+                "Compared",
+                &format!(
+                    "{:.2}x the size of the file",
+                    video_size as f64 / file_size.max(1) as f64
+                ),
+            );
             if let Some(video) = video {
-                details::video(&video, frames, video_size);
+                let seconds = frames as f64 / video.fps.max(1e-3);
+                details::fact(Group::Output, "Codec", &video.codec);
+                details::fact(
+                    Group::Output,
+                    "Bit rate",
+                    &details::bit_rate(video_size, seconds),
+                );
             }
             worker::send("done", &[&output.display()]);
         }
@@ -2555,10 +2788,19 @@ fn run() -> Result<()> {
                 Err(_) if width.is_some() && height.is_some() => None,
                 video => Some(video?),
             };
-            details::runs_on_cpu();
+            details::file(Group::Source, &input);
             if let Some(video) = &video {
-                details::source(video, fs::metadata(&input)?.len(), alone);
+                details::plays(video.fps);
+                details::video(Group::Source, video, fs::metadata(&input)?.len());
             }
+            details::runs_on_cpu();
+            let decoder = match &video {
+                _ if alone => "none needed, the pixels are the bytes".to_owned(),
+                Some(video) => format!("FFmpeg, {} in software", video.codec),
+                None => "FFmpeg, in software".to_owned(),
+            };
+            details::show("Decoder", &decoder);
+            details::step("Looking for data in the video");
             let done = decode(
                 &tools,
                 &input,
@@ -2571,13 +2813,21 @@ fn run() -> Result<()> {
                     block: block_size,
                     strict: false,
                 },
-            )?;
+            );
+            details::repaired();
+            let done = done?;
             eprintln!(
                 "Restored {} in {:.2}s.",
                 done.display(),
                 start.elapsed().as_secs_f64()
             );
-            details::finish(video.map_or(0.0, |video| video.fps));
+            details::file(Group::Restored, &done);
+            details::fact(
+                Group::Restored,
+                "Check",
+                "passed, every byte is the same as in the original",
+            );
+            details::finish(start.elapsed());
             worker::send("done", &[&done.display()]);
         }
         Operation::Drivers => unreachable!("handled above"),

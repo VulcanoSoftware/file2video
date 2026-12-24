@@ -1443,7 +1443,12 @@ fn the_window_talks_to_its_worker() {
     let encode = ["encode", "payload.bin", "video.mp4", "--gpu", "off"];
     let (ok, text) = run(&encode, "s3cret");
     assert!(ok, "{text}");
-    assert!(text.contains("@progress\tEncode\t"), "{text}");
+    assert!(text.contains("@progress\t"), "{text}");
+    assert!(text.contains("@live\tData\t"), "{text}");
+    assert!(
+        text.contains("@detail\tYour file\tName\tpayload.bin"),
+        "{text}"
+    );
     assert!(text.contains("@done\tvideo.mp4"), "{text}");
 
     let decode = ["decode", "video.mp4", ".", "--restore-name"];
@@ -1501,6 +1506,16 @@ fn the_log_never_changes_a_file_of_the_job() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("one of the files to read"));
     assert_eq!(fs::read(dir.join(name)).unwrap(), b"my own notes");
+    // Another name for the same file, and a file that is read by itself.
+    fs::hard_link(dir.join(name), dir.join("link.txt")).unwrap();
+    fs::write(dir.join("file2video.conf"), "fps = 30\n").unwrap();
+    for other in ["link.txt", "file2video.conf"] {
+        let before = fs::read(dir.join(other)).unwrap();
+        let log = format!("--log={other}");
+        let output = cli(dir, &["encode", name, "out.mp4", "--no-password", &log]);
+        assert!(!output.status.success(), "{other}");
+        assert_eq!(fs::read(dir.join(other)).unwrap(), before, "{other}");
+    }
 }
 
 #[test]

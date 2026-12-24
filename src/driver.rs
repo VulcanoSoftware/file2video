@@ -696,7 +696,9 @@ mod platform {
             return false;
         }
         let missing = card.driver.is_none();
-        if !(insist || missing || check_is_due()) {
+        // Before `updates` starts the next week.
+        let due = check_is_due();
+        if !(insist || missing || due) {
             return false;
         }
         let id = format!("VEN_{:04X}&DEV_{:04X}", card.vendor, card.device);

@@ -1,15 +1,176 @@
 //! What people see about a running and a finished job: the speed, the
 //! hardware and driver it runs on, and the properties of the video.
 
-use crate::video::{Gpu, Stream, size_text};
+use crate::video::{Gpu, Stream, human_duration, size_text};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// What a detail is about. The window has a card for every group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Group {
+    Result,
+    Restored,
+    Output,
+    Input,
+    Background,
+    Source,
+    Contents,
+    Protection,
+    Repairs,
+    Computer,
+}
+
+impl Group {
+    /// In the order in which the window shows them.
+    pub const ALL: [Self; 10] = [
+        Self::Result,
+        Self::Restored,
+        Self::Output,
+        Self::Input,
+        Self::Background,
+        Self::Source,
+        Self::Contents,
+        Self::Protection,
+        Self::Repairs,
+        Self::Computer,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Result => "Result",
+            Self::Restored => "Restored file",
+            Self::Output => "New video",
+            Self::Input => "Your file",
+            Self::Background => "Background video",
+            Self::Source => "Video to restore",
+            Self::Contents => "Inside the video",
+            Self::Protection => "Protection",
+            Self::Repairs => "Damage and repairs",
+            Self::Computer => "Computer",
+        }
+    }
+}
 
 struct Run {
     started: Instant,
     /// Size of the file itself, without error correction and padding.
     bytes: Option<u64>,
     frames: u64,
+    /// The video that is being written.
+    output: Option<PathBuf>,
+    /// Frames that were ready at some moments in the last few seconds.
+    recent: VecDeque<(Instant, u64)>,
+}
+
+impl Run {
+    /// Seconds and frames of the last few seconds.
+    fn recent(&self) -> Option<(f64, u64)> {
+        let ((from, first), (to, last)) = (self.recent.front()?, self.recent.back()?);
+        let seconds = to.duration_since(*from).as_secs_f64();
+        (seconds >= 0.5).then_some((seconds, last - first))
+    }
+}
+
+/// What Reed-Solomon had to do while restoring.
+struct Repairs {
+    /// Codewords, and those that had wrong bytes.
+    checked: u64,
+    damaged: u64,
+    /// Wrong bytes in all codewords together, and in the worst one.
+    wrong: u64,
+    worst: usize,
+    /// Wrong bytes that a codeword can have.
+    most: usize,
+    /// Codewords that needed another reading.
+    again: u64,
+    /// The damage before the first error correction of an online video.
+    bits: Option<String>,
+}
+
+const NO_REPAIRS: Repairs = Repairs {
+    checked: 0,
+    damaged: 0,
+    wrong: 0,
+    worst: 0,
+    most: 0,
+    again: 0,
+    bits: None,
+};
+
+static REPAIRS: Mutex<Repairs> = Mutex::new(NO_REPAIRS);
+
+fn repairs() -> MutexGuard<'static, Repairs> {
+    REPAIRS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Counts checked codewords. `wrong` has the wrong bytes of every damaged one,
+/// and `most` is what one codeword can have.
+pub fn checked(words: usize, wrong: &[usize], again: usize, most: usize) {
+    let mut repairs = repairs();
+    repairs.checked += words as u64;
+    repairs.damaged += (wrong.len() + again) as u64;
+    repairs.wrong += wrong.iter().sum::<usize>() as u64;
+    repairs.worst = wrong.iter().copied().fold(repairs.worst, usize::max);
+    repairs.again += again as u64;
+    repairs.most = most;
+}
+
+/// Tells how much of an online video is damaged so far.
+pub fn damage(text: String) {
+    repairs().bits = Some(text);
+}
+
+impl Repairs {
+    fn text(&self) -> String {
+        if self.damaged == 0 {
+            return format!("no errors in {} blocks", count(self.checked));
+        }
+        let mut text = format!(
+            "{} wrong bytes in {} of {} blocks repaired",
+            count(self.wrong),
+            count(self.damaged),
+            count(self.checked)
+        );
+        if self.again > 0 {
+            text.push_str(&format!(", {} by reading again", count(self.again)));
+        }
+        text
+    }
+}
+
+/// Shows how damaged the video was, also when it could not be restored.
+pub fn repaired() {
+    let repairs = repairs();
+    if let Some(bits) = &repairs.bits {
+        fact(Group::Repairs, "Damage", bits);
+    }
+    if repairs.checked == 0 {
+        return;
+    }
+    fact(Group::Repairs, "Repairs", &repairs.text());
+    if repairs.damaged > 0 {
+        fact(
+            Group::Repairs,
+            "Worst block",
+            &format!(
+                "{} wrong bytes, up to {} can be repaired",
+                repairs.worst, repairs.most
+            ),
+        );
+    }
+}
+
+/// The frame rate of the video of this job; zero when it is unknown.
+static FPS: Mutex<f64> = Mutex::new(0.0);
+
+pub fn plays(fps: f64) {
+    *FPS.lock().unwrap_or_else(|error| error.into_inner()) = fps;
+}
+
+fn fps() -> f64 {
+    *FPS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -24,7 +185,17 @@ pub fn begin(bytes: Option<u64>) {
         started: Instant::now(),
         bytes,
         frames: 0,
+        output: None,
+        recent: VecDeque::new(),
     });
+    *repairs() = NO_REPAIRS;
+}
+
+/// The file whose size shows how large the video is so far.
+pub fn writes(path: &Path) {
+    if let Some(run) = &mut *run() {
+        run.output = Some(path.to_owned());
+    }
 }
 
 pub fn set_bytes(bytes: u64) {
@@ -57,6 +228,14 @@ pub fn advance(frame: u64, frames: u64, coded: u64) -> Status {
         };
     };
     run.frames = frame;
+    let now = Instant::now();
+    let last = run.recent.back().map(|(time, _)| *time);
+    if last.is_none_or(|last| now - last >= Duration::from_millis(200)) {
+        run.recent.push_back((now, frame));
+        while run.recent.len() > 2 && now - run.recent[0].0 > Duration::from_secs(5) {
+            run.recent.pop_front();
+        }
+    }
     let part = (frame as f64 / frames.max(1) as f64).min(1.0);
     Status {
         seconds: run.started.elapsed().as_secs_f64(),
@@ -83,24 +262,169 @@ impl Watch {
     }
 }
 
-/// Shows one property of the job, but not of trial encodes.
-pub fn show(name: &str, value: &str) {
-    if crate::worker::measuring() {
-        crate::log::note(format_args!("{name}: {value}"));
-    } else if crate::worker::active() {
-        crate::log::note(format_args!("{name}: {value}"));
-        crate::worker::send("detail", &[&name, &value]);
-    } else {
-        eprintln!("{name}: {value}");
+/// The numbers of a running job, as names and values.
+pub fn live(frame: u64, frames: u64, status: &Status) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let run = run();
+    let Some(run) = &*run else { return rows };
+    let part = (frame as f64 / frames.max(1) as f64).min(1.0);
+    rows.push((
+        "Data",
+        match run.bytes {
+            Some(bytes) => format!("{} of {}", size_text(status.bytes), size_text(bytes)),
+            None => size_text(status.bytes),
+        },
+    ));
+    rows.push(("Frames", format!("{} of {}", count(frame), count(frames))));
+    let fps = fps();
+    if fps > 0.0 {
+        let time = |frames: u64| human_duration((frames as f64 / fps).round() as u64);
+        rows.push((
+            "Playing time",
+            format!("{} of {}", time(frame), time(frames)),
+        ));
     }
+    if let Some((seconds, done)) = run.recent() {
+        // The bytes come at the same rate as the frames.
+        let bytes = status.bytes as f64 / frame.max(1) as f64 * done as f64;
+        rows.push(("Speed now", speeds(bytes as u64, done, seconds, fps)));
+    }
+    rows.push((
+        "Average speed",
+        speeds(status.bytes, frame, status.seconds, fps),
+    ));
+    if let Some(written) = run.written() {
+        rows.push((
+            "Video so far",
+            if part > 0.05 {
+                let whole = size_text((written as f64 / part) as u64);
+                format!("{}, about {whole} when ready", size_text(written))
+            } else {
+                size_text(written)
+            },
+        ));
+    }
+    let repairs = repairs();
+    if let Some(bits) = &repairs.bits {
+        rows.push(("Damage", bits.clone()));
+    }
+    if repairs.checked > 0 {
+        rows.push(("Repairs", repairs.text()));
+    }
+    rows
+}
+
+/// The size of the video that is being written, for the terminal.
+pub fn written() -> Option<u64> {
+    run().as_ref()?.written()
+}
+
+impl Run {
+    fn written(&self) -> Option<u64> {
+        let length = std::fs::metadata(self.output.as_ref()?).ok()?.len();
+        (length > 0).then_some(length)
+    }
+}
+
+/// Tells what happens before the first frame.
+pub fn step(text: &str) {
+    crate::log::note(format_args!("{text}..."));
+    if !crate::worker::measuring() {
+        crate::worker::send("step", &[&text]);
+    }
+}
+
+/// Shows one property of the job, but not of trial encodes.
+pub fn fact(group: Group, name: &str, value: &str) {
+    static LAST: Mutex<Option<Group>> = Mutex::new(None);
+    let title = group.title();
+    if crate::worker::measuring() {
+        crate::log::note(format_args!("{title}: {name}: {value}"));
+    } else if crate::worker::active() {
+        crate::log::note(format_args!("{title}: {name}: {value}"));
+        crate::worker::send("detail", &[&title, &name, &value]);
+    } else {
+        let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+        if last.replace(group) != Some(group) {
+            eprintln!("{title}:");
+        }
+        eprintln!("  {name}: {value}");
+    }
+}
+
+/// Shows on what the job runs.
+pub fn show(name: &str, value: &str) {
+    fact(Group::Computer, name, value);
+}
+
+/// Shows what only the window does not have yet.
+pub fn window(group: Group, name: &str, value: &str) {
+    crate::worker::send("detail", &[&group.title(), &name, &value]);
+}
+
+/// The name, place, size and age of a file.
+pub fn file(group: Group, path: &Path) {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    fact(group, "Name", &name.to_string_lossy());
+    if let Some(folder) = std::path::absolute(path)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        fact(group, "Folder", &folder.display().to_string());
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    fact(group, "Size", &exact_size(metadata.len()));
+    let changed = metadata.modified().ok().filter(|_| group == Group::Input);
+    if let Some(age) = changed.and_then(|time: SystemTime| time.duration_since(UNIX_EPOCH).ok()) {
+        fact(group, "Last changed", &crate::log::utc(age.as_secs()));
+    }
+}
+
+/// A size as people read it, and in bytes.
+pub fn exact_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        size_text(bytes)
+    } else {
+        format!("{} ({} bytes)", size_text(bytes), count(bytes))
+    }
+}
+
+/// A number with a comma after every three digits.
+pub fn count(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn speeds(bytes: u64, frames: u64, seconds: f64, fps: f64) -> String {
+    let mut text = format!("{}, {}", rate(bytes, seconds), frame_rate(frames, seconds));
+    if fps > 0.0 {
+        let factor = frames as f64 / fps / seconds.max(1e-3);
+        text.push_str(&format!(", {factor:.1}x real time"));
+    }
+    text
 }
 
 /// Megabytes and megabits per second.
 pub fn rate(bytes: u64, seconds: f64) -> String {
-    let megabits = bytes as f64 * 8.0 / 1e6 / seconds.max(1e-3);
+    let seconds = seconds.max(1e-3);
+    let megabits = bytes as f64 * 8.0 / 1e6 / seconds;
+    let kilobytes = bytes as f64 / 1024.0 / seconds;
+    if kilobytes < 1024.0 {
+        return format!("{kilobytes:.1} KB/s ({megabits:.1} Mbit/s)");
+    }
     format!(
         "{} ({megabits:.1} Mbit/s)",
-        crate::video::speed(bytes, seconds.max(1e-3))
+        crate::video::speed(bytes, seconds)
     )
 }
 
@@ -140,58 +464,59 @@ pub fn runs_on_gpu(gpu: Gpu) {
     show("Driver", driver.as_deref().unwrap_or("unknown version"));
 }
 
-/// The average speed of the finished job; `fps` is the speed of the video.
-pub fn finish(fps: f64) {
+/// The time and the average speed of the finished job.
+pub fn finish(total: Duration) {
     let Some(run) = run().take() else { return };
     let seconds = run.started.elapsed().as_secs_f64();
-    let mut text = format!(
-        "{}, {}",
-        rate(run.bytes.unwrap_or(0), seconds),
-        frame_rate(run.frames, seconds)
+    fact(
+        Group::Result,
+        "Time",
+        &format!("{:.1} s", total.as_secs_f64()),
     );
-    if fps > 0.0 {
-        let factor = run.frames as f64 / fps / seconds.max(1e-3);
-        text.push_str(&format!(", {factor:.1}x real time"));
-    }
-    show("Average speed", &text);
+    let text = speeds(run.bytes.unwrap_or(0), run.frames, seconds, fps());
+    fact(Group::Result, "Average speed", &text);
 }
 
 fn round(fps: f64) -> f64 {
     (fps * 100.0).round() / 100.0
 }
 
-/// Describes the finished video.
-pub fn video(video: &Stream, frames: u64, bytes: u64) {
-    let seconds = frames as f64 / video.fps.max(1e-3);
-    show(
-        "Video",
-        &format!(
-            "{}x{}, {} fps, {frames} frames, {seconds:.1} s, {:.1} Mbit/s",
-            video.width,
-            video.height,
-            round(video.fps),
-            bytes as f64 * 8.0 / 1e6 / seconds.max(1e-3)
-        ),
+/// The properties that every video has.
+pub fn video(group: Group, video: &Stream, bytes: u64) {
+    fact(group, "Codec", &video.codec);
+    fact(
+        group,
+        "Picture",
+        &format!("{}x{}, {} fps", video.width, video.height, round(video.fps)),
     );
+    let frames = video.frames.or_else(|| {
+        let frames = video.seconds? * video.fps;
+        (frames >= 1.0).then_some(frames.round() as u64)
+    });
+    let seconds = video.seconds.or_else(|| {
+        let seconds = video.frames? as f64 / video.fps;
+        seconds.is_finite().then_some(seconds)
+    });
+    if let Some(frames) = frames {
+        fact(group, "Frames", &count(frames));
+    }
+    if let Some(seconds) = seconds {
+        fact(group, "Length", &length(seconds));
+        fact(group, "Bit rate", &bit_rate(bytes, seconds));
+    }
 }
 
-/// Describes the video that is being restored.
-pub fn source(video: &Stream, bytes: u64, alone: bool) {
-    if alone {
-        show("Decoder", "none needed, the pixels are the bytes");
+pub fn bit_rate(bytes: u64, seconds: f64) -> String {
+    format!("{:.1} Mbit/s", bytes as f64 * 8.0 / 1e6 / seconds.max(1e-3))
+}
+
+/// How long a video plays.
+pub fn length(seconds: f64) -> String {
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
     } else {
-        show("Decoder", &format!("FFmpeg, {} in software", video.codec));
+        human_duration(seconds.round() as u64)
     }
-    show(
-        "Video",
-        &format!(
-            "{}x{}, {} fps, {}",
-            video.width,
-            video.height,
-            round(video.fps),
-            size_text(bytes)
-        ),
-    );
 }
 
 #[cfg(test)]
@@ -201,9 +526,44 @@ mod tests {
     #[test]
     fn speeds_have_both_units() {
         assert_eq!(rate(10 * 1024 * 1024, 2.0), "5.0 MB/s (41.9 Mbit/s)");
+        assert_eq!(rate(100 * 1024, 2.0), "50.0 KB/s (0.4 Mbit/s)");
         assert_eq!(frame_rate(30, 4.0), "7.5 fps");
         assert_eq!(frame_rate(900, 3.0), "300 fps");
+        assert_eq!(
+            speeds(10 << 20, 60, 2.0, 30.0),
+            "5.0 MB/s (41.9 Mbit/s), 30 fps, 1.0x real time"
+        );
         // A job that takes no time at all must not show "inf".
         assert!(!rate(5, 0.0).contains("inf"));
+    }
+
+    #[test]
+    fn numbers_are_easy_to_read() {
+        for (number, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (1234567, "1,234,567"),
+        ] {
+            assert_eq!(count(number), text);
+        }
+        assert_eq!(exact_size(12), "12 bytes");
+        assert_eq!(exact_size(1536), "1.5 KB (1,536 bytes)");
+        assert_eq!(length(37.33), "37.3s");
+        assert_eq!(length(3725.0), "1h02m05s");
+    }
+
+    #[test]
+    fn repairs_are_described() {
+        let mut repairs = NO_REPAIRS;
+        repairs.checked = 1200;
+        assert_eq!(repairs.text(), "no errors in 1,200 blocks");
+        repairs.damaged = 3;
+        repairs.wrong = 7;
+        repairs.again = 1;
+        assert_eq!(
+            repairs.text(),
+            "7 wrong bytes in 3 of 1,200 blocks repaired, 1 by reading again"
+        );
     }
 }

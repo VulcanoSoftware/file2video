@@ -577,8 +577,10 @@
   // Hand the shared values to the config generator (a config file stores
   // defaults; the command flags built here always win over it).
   bEl("b-to-config").addEventListener("click", () => {
+    // Like the command: --online needs both, or picks a size itself.
+    const sized = !bEl("b-online").checked || (bVal("b-width") && bVal("b-height"));
     const share = {
-      width: bVal("b-width"), height: bVal("b-height"), block_size: bVal("b-block-size"),
+      width: sized ? bVal("b-width") : "", height: sized ? bVal("b-height") : "", block_size: bVal("b-block-size"),
       fps: bVal("b-fps"), chroma: bEl("b-chroma").checked, intra: bEl("b-intra").checked,
       compress: bVal("b-compress"), crf: bVal("b-crf"), preset: bVal("b-preset"),
       ecc_symbols: bVal("b-ecc"), pbkdf2_iterations: bVal("b-pbkdf2"), threads: bVal("b-threads"),

@@ -84,7 +84,7 @@ fn quoted(argument: &OsStr) -> String {
 }
 
 /// `2026-12-22 14:03:59 UTC` (Howard Hinnant's days-to-civil algorithm).
-fn utc(seconds: u64) -> String {
+pub fn utc(seconds: u64) -> String {
     let (days, time) = (seconds / 86400 + 719_468, seconds % 86400);
     let era = days / 146_097;
     let day_of_era = days % 146_097;
@@ -116,11 +116,6 @@ fn write(text: &str) {
     let mut file = log.file.lock().unwrap_or_else(|error| error.into_inner());
     // A full disk must not stop the real work.
     let _ = file.write_all(lines.as_bytes());
-}
-
-/// Whether there is a log, for details that take time to find out.
-pub fn active() -> bool {
-    LOG.get().is_some()
 }
 
 /// Writes a detail to the log only.

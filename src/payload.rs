@@ -45,8 +45,23 @@ pub struct Payload {
     pub original: u64,
     /// The size of everything that `into_reader` gives.
     pub size: u64,
+    /// How the file was made smaller.
+    pub method: Method,
     metadata: Vec<u8>,
     contents: File,
+}
+
+/// How a file of `original` bytes is in the video.
+pub fn stored_text(size: u64, original: u64, method: Method) -> String {
+    match method {
+        Method::Stored => "the file itself, without compression".to_owned(),
+        _ => format!(
+            "{}, {:.0}% of the file, compressed with {}",
+            size_text(size),
+            100.0 * size as f64 / original.max(1) as f64,
+            method.name()
+        ),
+    }
 }
 
 /// The size of the file at `path`, which must be an ordinary file.
@@ -86,7 +101,9 @@ impl Payload {
         let original = contents.metadata()?.len();
         let mut metadata = format::metadata(path, original)?;
         let mut stored = original;
+        let mut chosen = Method::Stored;
         if effort != Effort::None && estimate(&mut contents, original)? < WORTH {
+            crate::details::step("Compressing the file");
             let (packed, method) = if effort == Effort::Thorough && original <= SMALL {
                 squeeze(&mut contents, original, dir)?
             } else {
@@ -102,6 +119,7 @@ impl Payload {
                 );
                 contents = packed;
                 stored = size;
+                chosen = method;
                 format::mark_compressed(&mut metadata, method);
             }
             contents.rewind()?;
@@ -112,6 +130,7 @@ impl Payload {
         Ok(Self {
             original,
             size,
+            method: chosen,
             metadata,
             contents,
         })
@@ -302,6 +321,14 @@ impl Restorer {
                     data = &data[metadata.offset..];
                     self.name = metadata.name.map(str::to_owned);
                     crate::details::set_bytes(metadata.original);
+                    let show = |name: &str, value: &str| {
+                        crate::details::fact(crate::details::Group::Contents, name, value)
+                    };
+                    show("File", &crate::details::exact_size(metadata.original));
+                    show(
+                        "Stored as",
+                        &stored_text(self.size, metadata.original, metadata.method),
+                    );
                     let size = metadata.original;
                     self.output = Some(match metadata.method {
                         Method::Stored => Output::Plain(file),

@@ -347,6 +347,17 @@ pub enum Method {
     Ppmd = 4,
 }
 
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stored => "nothing",
+            Self::Zstandard => "Zstandard",
+            Self::Xz => "XZ",
+            Self::Ppmd => "PPMd",
+        }
+    }
+}
+
 /// The largest file that the slow methods are for.
 pub const SMALL: u64 = 32 << 20;
 

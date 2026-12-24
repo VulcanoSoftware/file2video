@@ -132,9 +132,20 @@ pub fn measuring() -> bool {
 }
 
 /// Frame progress of the job itself, not of trial encodes.
-pub fn progress(label: &str, frame: u64, frames: u64, bytes: u64, seconds: f64) {
+pub fn progress(frame: u64, frames: u64) {
     if !measuring() {
-        send("progress", &[&label, &frame, &frames, &bytes, &seconds]);
+        send("progress", &[&frame, &frames]);
+    }
+}
+
+/// The numbers of the running job; they replace the earlier ones.
+pub fn live(rows: &[(&'static str, String)]) {
+    if !measuring() {
+        let fields: Vec<&dyn std::fmt::Display> = rows
+            .iter()
+            .flat_map(|(name, value)| [name as &dyn std::fmt::Display, value])
+            .collect();
+        send("live", &fields);
     }
 }
 

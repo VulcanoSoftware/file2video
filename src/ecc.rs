@@ -1,6 +1,6 @@
 //! Systematic RS(255,k), GF(256) polynomial 0x11d, roots alpha^0..alpha^(parity-1).
 use crate::format::{ECC_SIZE, Layout, filler};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::io::Read;
 use std::sync::mpsc;
@@ -286,28 +286,26 @@ impl Codec {
         })
     }
 
-    fn decode_word(&self, word: &[u8], plain: &mut [u8]) -> Result<()> {
+    /// Gives the number of wrong bytes.
+    fn decode_word(&self, word: &[u8], plain: &mut [u8]) -> Result<usize> {
         let (data, parity) = word.split_at(self.k());
         plain.copy_from_slice(data);
         let mut remainder = self.parity(data);
         if remainder[..self.parity] == *parity {
-            return Ok(());
+            return Ok(0);
         }
         for (cell, &stored) in remainder.iter_mut().zip(parity) {
             *cell ^= stored;
         }
-        ensure!(
-            self.correct(&remainder[..self.parity], parity, plain),
-            "Reed-Solomon recovery failed: too many damaged symbols"
-        );
-        Ok(())
+        self.correct(&remainder[..self.parity], parity, plain)
+            .context("Reed-Solomon recovery failed: too many damaged symbols")
     }
 
     /// Repairs up to parity/2 damaged symbols in place, given the difference
     /// between the computed and the stored parity: Berlekamp-Massey, a root
-    /// search and Forney's algorithm. Returns false when the damage exceeds
-    /// the correction capacity.
-    fn correct(&self, remainder: &[u8], stored: &[u8], plain: &mut [u8]) -> bool {
+    /// search and Forney's algorithm. Returns how many there were, or nothing
+    /// when the damage exceeds the correction capacity.
+    fn correct(&self, remainder: &[u8], stored: &[u8], plain: &mut [u8]) -> Option<usize> {
         let field = &self.field;
         let n = self.parity;
         // The received word and its remainder agree at every generator root.
@@ -348,7 +346,7 @@ impl Codec {
             }
         }
         if 2 * errors > n {
-            return false;
+            return None;
         }
         let locator = &locator[..=errors];
 
@@ -372,7 +370,7 @@ impl Codec {
                 sum ^ field.mul(locator[i], field.exp[i * inverse % 255])
             });
             if slope == 0 {
-                return false;
+                return None;
             }
             let magnitude = field.div(field.eval(&evaluator[..errors], inverse), slope);
             match plain.get_mut(position) {
@@ -382,7 +380,7 @@ impl Codec {
             found += 1;
         }
         // Accept only a genuine codeword.
-        found == errors && self.parity(plain)[..n] == parity[..n]
+        (found == errors && self.parity(plain)[..n] == parity[..n]).then_some(errors)
     }
 
     // Grow the read and recovery buffers once; the caller can consume aligned
@@ -428,16 +426,24 @@ impl<R: Reread> Reader<'_, R> {
                 let words = n.div_ceil(k);
                 let coded = &mut self.coded[..words * WORD];
                 self.input.read_exact(coded)?;
-                let damaged: Vec<usize> = self.plain[..words * k]
+                // Which words had wrong bytes, and how many.
+                let damaged: Vec<(usize, Option<usize>)> = self.plain[..words * k]
                     .par_chunks_mut(k)
                     .zip(coded.par_chunks(WORD))
                     .enumerate()
                     .with_min_len(128)
                     .filter_map(|(index, (plain, word))| {
-                        self.codec.decode_word(word, plain).err().map(|_| index)
+                        match self.codec.decode_word(word, plain) {
+                            Ok(0) => None,
+                            Ok(wrong) => Some((index, Some(wrong))),
+                            Err(_) => Some((index, None)),
+                        }
                     })
                     .collect();
-                for index in damaged {
+                let wrong: Vec<usize> = damaged.iter().filter_map(|(_, wrong)| *wrong).collect();
+                let again = damaged.len() - wrong.len();
+                crate::details::checked(words, &wrong, again, self.codec.parity / 2);
+                for (index, _) in damaged.into_iter().filter(|(_, wrong)| wrong.is_none()) {
                     let behind = (words - index) * WORD;
                     let plain = &mut self.plain[index * k..][..k];
                     let mut word = [0; WORD];

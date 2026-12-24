@@ -393,7 +393,7 @@ impl Tools {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=codec_name,width,height,r_frame_rate",
+                "stream=codec_name,width,height,r_frame_rate,nb_frames:format=duration",
                 "-of",
                 "default=noprint_wrappers=1",
             ])
@@ -1019,6 +1019,9 @@ pub struct Stream {
     pub height: usize,
     /// Frames per second; zero when unknown.
     pub fps: f64,
+    /// Only when the file tells.
+    pub frames: Option<u64>,
+    pub seconds: Option<f64>,
 }
 
 impl Stream {
@@ -1037,6 +1040,10 @@ impl Stream {
             width: field("width")?.parse().ok()?,
             height: field("height")?.parse().ok()?,
             fps: fps.filter(|fps| fps.is_finite()).unwrap_or(0.0),
+            frames: field("nb_frames").and_then(|count| count.parse().ok()),
+            seconds: field("duration")
+                .and_then(|seconds| seconds.parse().ok())
+                .filter(|seconds: &f64| seconds.is_finite() && *seconds > 0.0),
         })
     }
 }
@@ -1071,12 +1078,13 @@ impl Progress {
     /// Reports a finished frame; fails when the window cancelled the job.
     pub fn update(&mut self, n: u64, bytes: u64) -> io::Result<()> {
         crate::worker::check()?;
-        let crate::details::Status { seconds, bytes } =
-            crate::details::advance(n, self.total, bytes);
+        let status = crate::details::advance(n, self.total, bytes);
+        let crate::details::Status { seconds, bytes } = status;
         if crate::worker::active()
             && (n == self.total || self.reported.elapsed().as_millis() >= 200)
         {
-            crate::worker::progress(self.label, n, self.total, bytes, seconds);
+            crate::worker::progress(n, self.total);
+            crate::worker::live(&crate::details::live(n, self.total, &status));
             self.reported = Instant::now();
         }
         if self.enabled && self.interval.elapsed().as_secs() >= 2 {
@@ -1086,14 +1094,18 @@ impl Progress {
                 "?".to_owned()
             };
             eprintln!(
-                "{}: {n}/{} frames ({:.1}%) | {} | {} | elapsed {} | eta {}",
+                "{}: {n}/{} frames ({:.1}%) | {} | {} | elapsed {} | eta {}{}",
                 self.label,
                 self.total,
                 (n as f64 / self.total as f64) * 100.0,
                 crate::details::frame_rate(n, seconds),
                 crate::details::rate(bytes, seconds),
                 human_duration(seconds.ceil() as u64),
-                eta
+                eta,
+                crate::details::written().map_or(String::new(), |size| format!(
+                    " | video {}",
+                    size_text(size)
+                )),
             );
             self.interval = Instant::now();
         }

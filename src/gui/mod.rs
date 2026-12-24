@@ -8,7 +8,7 @@ use crate::online::{self, Header};
 use crate::video::{human_duration, size_text};
 use crate::{details, download};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
-use job::{Job, Outcome, Stage};
+use job::{Detail, Job, Outcome, Stage};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -338,24 +338,52 @@ fn name_of(path: &Path) -> String {
 }
 
 /// Names on the left, values that may wrap on the right.
-fn table(ui: &mut egui::Ui, rows: &[(String, String)]) {
-    if rows.is_empty() {
-        return;
-    }
+fn table<'a>(ui: &mut egui::Ui, rows: impl Iterator<Item = (&'a str, &'a str)>) {
     ui.add_space(4.0);
     for (name, value) in rows {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(110.0, 18.0),
+                Vec2::new(130.0, 18.0),
                 Layout::left_to_right(Align::Min),
                 |ui| {
-                    ui.set_min_width(110.0);
+                    ui.set_min_width(130.0);
                     ui.weak(name);
                 },
             );
             ui.add(egui::Label::new(value).wrap());
         });
     }
+}
+
+/// The groups that have details, with those.
+fn groups(details: &[Detail]) -> impl Iterator<Item = (&'static str, Vec<(&str, &str)>)> {
+    details::Group::ALL.into_iter().filter_map(|group| {
+        let rows: Vec<_> = details
+            .iter()
+            .filter(|detail| detail.group == group.title())
+            .map(|detail| (detail.name.as_str(), detail.value.as_str()))
+            .collect();
+        (!rows.is_empty()).then_some((group.title(), rows))
+    })
+}
+
+/// A card for every group.
+fn cards(ui: &mut egui::Ui, details: &[Detail]) {
+    for (title, rows) in groups(details) {
+        card(ui, title, |ui| table(ui, rows.into_iter()));
+    }
+}
+
+/// All details as text, to send to somebody.
+fn as_text(details: &[Detail]) -> String {
+    let mut text = String::new();
+    for (title, rows) in groups(details) {
+        text.push_str(&format!("{title}:\n"));
+        for (name, value) in rows {
+            text.push_str(&format!("  {name}: {value}\n"));
+        }
+    }
+    text
 }
 
 fn time_text(left: Duration) -> String {
@@ -776,6 +804,7 @@ impl App {
                 self.outcome = Some(Outcome::Failed {
                     message: format!("could not start: {error}"),
                     log: String::new(),
+                    details: Vec::new(),
                 });
             }
         }
@@ -967,7 +996,7 @@ impl App {
         };
         card(ui, title, |ui| {
             let (fraction, text) = match job.stage() {
-                Stage::Preparing => (None, "Preparing...".to_owned()),
+                Stage::Preparing(what) => (None, format!("{what}...")),
                 Stage::Downloading { bytes } => (
                     None,
                     format!(
@@ -979,7 +1008,7 @@ impl App {
                     Some((*step as f32 - 0.5) / (*steps).max(1) as f32),
                     format!("Measuring what works best on this computer ({step} of {steps})..."),
                 ),
-                Stage::Working { fraction, left, .. } => {
+                Stage::Working { fraction, left } => {
                     let left =
                         left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
                     (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
@@ -1004,31 +1033,20 @@ impl App {
                     ui.spinner();
                 }
             }
-            ui.label(text);
-            let mut rows = Vec::new();
-            if let Stage::Working { frames, .. } = job.stage() {
-                rows.push((
-                    "Speed".to_owned(),
-                    details::rate(frames.bytes, frames.seconds),
-                ));
-                rows.push((
-                    "Frames".to_owned(),
-                    format!(
-                        "{} of {}, {}",
-                        frames.done,
-                        frames.total,
-                        details::frame_rate(frames.done, frames.seconds)
-                    ),
-                ));
-            }
-            rows.extend(job.details().iter().cloned());
-            table(ui, &rows);
+            let running = crate::video::human_duration(job.running().as_secs());
+            ui.label(format!("{text}  -  running for {running}"));
+            let live = job.live().iter();
+            table(
+                ui,
+                live.map(|(name, value)| (name.as_str(), value.as_str())),
+            );
             ui.add_space(4.0);
             let busy = matches!(job.stage(), Stage::Cancelling | Stage::Installing);
             if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                 job.cancel();
             }
         });
+        cards(ui, job.details());
     }
 
     /// Shows how the job ended; true when the user is done with it.
@@ -1038,7 +1056,7 @@ impl App {
         };
         let mut close = false;
         match outcome {
-            Outcome::Done { path, details } => card(ui, "", |ui| {
+            Outcome::Done { path, .. } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Done!").heading().color(SUCCESS));
                     ui.strong(name_of(path));
@@ -1059,10 +1077,9 @@ impl App {
                         })
                         .clicked();
                 });
-                table(ui, details);
             }),
             Outcome::Cancelled => return true,
-            Outcome::Failed { message, log } => {
+            Outcome::Failed { message, log, .. } => {
                 let (title, text) = explain(message);
                 card(ui, "", |ui| {
                     ui.label(RichText::new(title).heading().color(DANGER));
@@ -1078,6 +1095,14 @@ impl App {
                     ui.add_space(4.0);
                     close = ui.add(primary("Back")).clicked();
                 });
+            }
+        }
+        if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome
+            && !details.is_empty()
+        {
+            cards(ui, details);
+            if ui.button("Copy all details").clicked() {
+                ui.ctx().copy_text(as_text(details));
             }
         }
         if let Some(file) = self.log_file.as_ref().filter(|file| file.exists()) {

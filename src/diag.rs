@@ -261,6 +261,23 @@ pub fn print(ffmpeg: &Path) {
             summary,
         )
     });
+    let window = |name: &str, value: &str| {
+        crate::details::window(crate::details::Group::Computer, name, value);
+    };
+    window(
+        "System",
+        &format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+    );
+    if let Some(memory) = &memory {
+        window("Memory", memory);
+    }
+    if let Some(gpus) = gpu.as_ref().filter(|gpus| !gpus.is_empty()) {
+        window("Graphics", &gpus.join("; "));
+    }
+    if let Some(summary) = &summary {
+        // Without the list of encoders.
+        window("FFmpeg", summary.split(" | ").next().unwrap_or(summary));
+    }
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!(
         "{} {}",

@@ -878,6 +878,7 @@ pub(crate) fn encode<R: Read + Send>(
         .prefix(".file2video-")
         .tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    crate::details::writes(tmp.path());
     let crf = settings.crf.to_string();
     let fps = settings.fps.to_string();
     let size = format!("{width}x{height}");
@@ -1028,6 +1029,7 @@ pub(crate) fn overlay<R: Read + Send>(
         .prefix(".file2video-")
         .tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    crate::details::writes(tmp.path());
     let size = grid.frame_bytes();
     let economy = Economy {
         fps: settings.fps,

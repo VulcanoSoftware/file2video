@@ -439,15 +439,37 @@ During long runs, progress lines show frames, percentage, speed in frames, megab
 Encode: 90000/353959 frames (25.4%) | 1343 fps | 21.3 MB/s (178.7 Mbit/s) | elapsed 1m07s | eta 3m18s
 ```
 
-The speed is that of your file, without error correction. Before and after the work, `encode` and `decode` also show what they run on and what came out. The window shows the same details:
+The speed is that of your file, without error correction. Encoding also shows how large the video is so far.
+
+`encode` and `decode` also show everything they know about the job, in groups: your file, the new video, the background video, the encryption and error correction, the computer and the result. This is a part of it:
 
 ```text
-Runs on: CPU, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (needs no GPU driver)
-Encoder: libvpx-vp9 for the background, built in for the data
-Average speed: 1.2 MB/s (10.2 Mbit/s), 97 fps, 3.2x real time
-Wrote 913 frames in hidden.mp4 in 9.42s: 20.2 MB, 1.76x the file size.
-Video: 1280x720, 30 fps, 913 frames, 30.4 s, 5.6 Mbit/s
+Your file:
+  Name: notes.zip
+  Size: 293.0 KB (300,000 bytes)
+  Stored as: the file itself, without compression
+New video:
+  Kind: stealth for websites, intensity 40, a new pattern every 14 frames
+  Picture: 1280x720, 30 fps
+  Frames: 1,120
+  Length: 37.3s
+Computer:
+  Runs on: CPU, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (needs no GPU driver)
+  Encoder: libvpx-vp9 for the background, built in for the data
+Result:
+  Time: 6.1 s
+  Average speed: 48.0 KB/s (0.4 Mbit/s), 191 fps, 6.4x real time
 ```
+
+Restoring shows how damaged the video was and how much of that can be repaired, also when it is too much:
+
+```text
+Damage and repairs:
+  Damage: 0.07% of the bits were wrong, 0.55% in the worst part; up to about 8% can be repaired
+  Repairs: no errors in 1,257 blocks
+```
+
+The window shows the same groups. While it works, it also has the current speed, the playing time so far and the expected size of the video. *Copy all details* copies everything as text when the job is done.
 
 With a GPU encoder there is also a `Driver:` line with the name and version of the driver. Restoring always uses FFmpeg's software decoder on the CPU, so it needs no GPU driver.
 

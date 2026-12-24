@@ -222,6 +222,7 @@ pub fn encode(
         .prefix(".file2video-")
         .tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    crate::details::writes(tmp.path());
     let file = tmp.as_file();
     let video = mp4::Video { width, height, fps };
     mp4::check(&video)?;
