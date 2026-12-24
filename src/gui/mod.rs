@@ -53,6 +53,8 @@ pub fn was_shown() -> bool {
 /// Opens the window and returns when it is closed. `file` is an optional file
 /// to start with.
 pub fn run(file: Option<PathBuf>) -> eframe::Result {
+    // Something may be left after a crash.
+    std::thread::spawn(crate::disk::tidy);
     #[cfg(windows)]
     release_own_console();
     let options = eframe::NativeOptions {
@@ -620,6 +622,8 @@ enum Task {
     Restore,
     /// Restore without writing the file.
     Check,
+    /// Show the files until somebody closes them.
+    Open,
     /// Tell what is in a video.
     Describe,
     /// Put more files in a video.
@@ -918,6 +922,7 @@ impl Restore {
         }
         let command = match task {
             Task::Check => "verify",
+            Task::Open => "open",
             Task::Describe => "info",
             _ => "decode",
         };
@@ -1285,6 +1290,8 @@ struct App {
     shut_down_problem: Option<String>,
     /// Does that. Tests use something else.
     power_off: fn() -> Result<(), String>,
+    /// Opens a folder. Tests use something else.
+    show: fn(&Path),
     facts: Facts,
     example: Example,
     /// Write a log file next to the result.
@@ -1356,6 +1363,7 @@ impl App {
             shut_down_at: None,
             shut_down_problem: None,
             power_off: finish::power_off,
+            show: open_with_system,
             facts: Facts::new(&download::cache_dir()),
             example: Example::default(),
             log: false,
@@ -2055,7 +2063,7 @@ impl App {
                     true,
                     "The parts of a file are put together, in any order.",
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Add videos...").clicked() {
                         open = Some(Field::AddVideo);
                     }
@@ -2066,6 +2074,19 @@ impl App {
                     }
                     if restore.more.is_empty() && ui.button("What is in it?").clicked() {
                         task = Some(Task::Describe);
+                    }
+                    if ui
+                        .button(if cfg!(windows) {
+                            "Open as a drive"
+                        } else {
+                            "Open as a folder"
+                        })
+                        .on_hover_text(
+                            "Shows the files, read-only, until you close them. They are unpacked in a private folder and removed afterwards.",
+                        )
+                        .clicked()
+                    {
+                        task = Some(Task::Open);
                     }
                     if ui
                         .button("Only check it")
@@ -2102,10 +2123,29 @@ impl App {
 
     fn progress(&mut self, ui: &mut egui::Ui) {
         let Some(job) = &mut self.job else { return };
+        if let Some(path) = job.open().map(Path::to_owned) {
+            card(ui, "Your video is open", |ui| {
+                ui.label(path.display().to_string());
+                hint(
+                    ui,
+                    "You can read, play and copy the files, but not change them. They are removed as soon as you close them here; the video stays.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(primary(ui, "Show the files")).clicked() {
+                        (self.show)(&path);
+                    }
+                    if ui.button("Close").clicked() {
+                        job.cancel();
+                    }
+                });
+            });
+            return;
+        }
         let mut title = match self.task {
             Task::Create => "Creating your video",
             Task::Restore => "Restoring your file",
             Task::Check => "Checking your video",
+            Task::Open => "Opening your video",
             Task::Add => "Adding the files",
             Task::Describe => "Looking into your video",
         }
@@ -2200,7 +2240,7 @@ impl App {
                     job.cancel();
                 }
             });
-            if self.task != Task::Describe {
+            if !matches!(self.task, Task::Describe | Task::Open) {
                 ui.checkbox(
                     &mut self.shut_down,
                     "Shut the computer down when everything is ready",
@@ -2252,6 +2292,7 @@ impl App {
                     let title = match self.task {
                         Task::Create | Task::Restore | Task::Add => "Done!",
                         Task::Check => "The video is healthy",
+                        Task::Open => "The video was open",
                         Task::Describe => "Inside this video",
                     };
                     ui.label(RichText::new(title).heading().color(SUCCESS));
@@ -2278,7 +2319,7 @@ impl App {
                         .button(match self.task {
                             Task::Create => "Create another video",
                             Task::Restore => "Restore another file",
-                            Task::Check | Task::Describe | Task::Add => "Back",
+                            Task::Check | Task::Describe | Task::Add | Task::Open => "Back",
                         })
                         .clicked();
                 });
@@ -2555,8 +2596,16 @@ impl eframe::App for App {
             }
         }
         self.follow_sides(&ctx);
+        if let Some(path) = self.job.as_mut().and_then(Job::newly_open) {
+            (self.show)(&path);
+        }
         if self.job.is_some() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Nothing is lost, so there is nothing to ask.
+            if let Some(job) = self.job.as_mut().filter(|job| job.open().is_some()) {
+                job.cancel();
+                self.closing = true;
+            }
             self.confirm_close = !self.closing;
         }
         let idle = self.job.is_none() && self.outcome.is_none();
@@ -2823,7 +2872,13 @@ mod tests {
         app.choose(Field::PackFiles, dir.join("notes.txt"));
         for background in [None, Some(dir.join("game.mp4"))] {
             app.restore.background = background;
-            for task in [Task::Restore, Task::Check, Task::Describe, Task::Add] {
+            for task in [
+                Task::Restore,
+                Task::Check,
+                Task::Open,
+                Task::Describe,
+                Task::Add,
+            ] {
                 let arguments = app.restore.arguments(task).unwrap();
                 let program = OsString::from("file2video");
                 crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
@@ -3267,6 +3322,45 @@ printf '@done\t%s\n' "$3" >&2"#;
             most = most.max(now);
         }
         assert!((2..=4).contains(&most), "{most} at the same time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_stays_open_until_somebody_closes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        static SHOWN: AtomicUsize = AtomicUsize::new(0);
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.show = |path| {
+            assert_eq!(path, Path::new("/a folder"));
+            SHOWN.fetch_add(1, Ordering::Relaxed);
+        };
+        let program = temp.path().join("worker");
+        let script = r#"#!/bin/sh
+printf '@done\t/temporary\n@open\t/a folder\n' >&2
+while read -r line; do :; done"#;
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        app.program = program;
+        app.choose(Field::Video, temp.path().join("game.mp4"));
+        let ctx = egui::Context::default();
+        app.tab = Tab::Restore;
+        app.start(Task::Open, &ctx);
+        let since = Instant::now();
+        let mut closed = false;
+        while app.job.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(30));
+            frame(&mut app, &ctx, Vec::new());
+            if !closed && app.job.as_ref().is_some_and(|job| job.open().is_some()) {
+                frame(&mut app, &ctx, Vec::new());
+                closed = true;
+                app.job.as_mut().unwrap().cancel();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(closed && app.outcome.is_none());
+        assert_eq!(SHOWN.load(Ordering::Relaxed), 1);
     }
 
     /// Draws the window and clicks on a label, as soon as it is there.

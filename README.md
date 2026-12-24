@@ -60,6 +60,7 @@ More that the window can do:
 - **Several files and folders:** drop them together, or click *Add files* or *Add a folder*. Each becomes its own video, one after the other, and one that fails does not stop the rest. Or tick *Put everything in one video*. A folder is always one video, and comes back as a folder.
 - **Only some files back:** click *What is in it?* on a video with several files, tick the ones you want and restore only those.
 - **Look before you restore:** *What is in it?* also shows photos and text files right in the window. *Search in the files* finds words in the names and in plain text (not in PDF or Word files). The video is checked first, and nothing of your files is written to the disk.
+- **Use the files without restoring them:** *Open as a drive* (Windows) or *Open as a folder* shows all files read-only until you click *Close*. See [`open`](#open-input).
 - **Put more files in a video:** also under *What is in it?*. The old video only goes away after the new one was checked completely.
 - **Play it** plays a video in the window, without sound. *Open in your own player* gives the sound too.
 - **What to expect:** before you start, the window shows about how large and how long the video becomes. After the first larger video of a kind it also knows how long that takes on your computer; it keeps those speeds in its cache folder and sends them nowhere.
@@ -428,6 +429,17 @@ Recovers the original file from the video. The resolution, block size, cell dept
 | `--restore-name` | Use the stored filename, in the directory that contains `OUTPUT`. |
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
+
+### `open <INPUT>...`
+
+Shows the files of a video, read-only, until you press Enter: `file2video open photos.mp4`. It prints where they are.
+
+| System | What you get | Extra software |
+| --- | --- | --- |
+| Windows | A drive letter, such as `Z:`, in Explorer | None |
+| Linux and macOS | A folder | None; a real disk would need FUSE (on macOS: macFUSE) and could not do more |
+
+The files are unpacked and checked first, in a folder in the cache that only you can open. So opening takes as long as restoring, and the files need that space in the meantime. They are removed when you close it, and after a crash or a power cut the next time you use `open` or start the window. Removed files can sometimes be recovered from a disk, so keep this in mind for secret files on a disk without encryption.
 
 ### `verify <INPUT>...`
 

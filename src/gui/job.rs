@@ -60,6 +60,8 @@ enum Event {
     /// One of several videos of this job.
     Item(Item),
     Done(PathBuf),
+    /// Where the files of a video are for now.
+    Open(PathBuf),
     /// A file in a video, and its size.
     File(String, u64),
     /// The only file in a video.
@@ -117,6 +119,7 @@ fn parse(line: &str) -> Event {
                 line: fields.next()?.parse().ok()?,
                 text: unescape(fields.next()?),
             }),
+            "open" => Event::Open(PathBuf::from(unescape(fields.next()?))),
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
@@ -186,6 +189,9 @@ pub struct Job {
     item: Option<Item>,
     /// Spent time on something else than the video itself.
     slowed: bool,
+    open: Option<PathBuf>,
+    /// Somebody saw it.
+    shown: bool,
     done: Vec<PathBuf>,
     details: Details,
     live: Vec<(String, String)>,
@@ -286,6 +292,8 @@ impl Job {
             first_frame: None,
             item: None,
             slowed: false,
+            open: None,
+            shown: false,
             done: Vec::new(),
             details: Vec::new(),
             live: Vec::new(),
@@ -334,6 +342,18 @@ impl Job {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// Where the files of a video can be seen until this job is cancelled.
+    pub fn open(&self) -> Option<&Path> {
+        let stops = self.cancelled.is_some();
+        self.open.as_deref().filter(|_| !stops)
+    }
+
+    /// The same, but only once.
+    pub fn newly_open(&mut self) -> Option<PathBuf> {
+        let new = !std::mem::replace(&mut self.shown, true);
+        self.open.clone().filter(|_| new)
     }
 
     pub fn take_graph(&mut self) -> Graph {
@@ -407,6 +427,12 @@ impl Job {
             match event {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
+                Event::Open(path) => {
+                    // Nothing stays afterwards.
+                    self.done.clear();
+                    self.open = Some(path);
+                    self.shown = false;
+                }
                 Event::File(name, size) => self.files.push((name, size)),
                 Event::Single(name, size) => self.single = Some((name, size)),
                 Event::Found(found) => self.found.push(found),

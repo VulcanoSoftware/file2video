@@ -15,6 +15,7 @@ mod crypto;
 mod details;
 mod diag;
 mod direct;
+mod disk;
 mod download;
 mod driver;
 mod ecc;
@@ -232,6 +233,16 @@ enum Operation {
         /// Override block-size detection.
         #[arg(long)]
         block_size: Option<usize>,
+    },
+    /// Show the files of a video, read-only, until you close it. On Windows
+    /// they get a drive letter, elsewhere a folder. They are unpacked in the
+    /// cache folder in the meantime, and removed afterwards.
+    Open {
+        /// The video, or all videos of a file in several videos.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
+        #[command(flatten)]
+        password: Password,
     },
     /// Check that a video can be restored, without writing the file.
     Verify {
@@ -3161,9 +3172,9 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
                 !settings.cells(config, gpu)
             }
         }
-        Operation::Decode { inputs, .. } | Operation::Verify { inputs, .. } => {
-            all_direct(&parts::videos(inputs)?)?
-        }
+        Operation::Decode { inputs, .. }
+        | Operation::Open { inputs, .. }
+        | Operation::Verify { inputs, .. } => all_direct(&parts::videos(inputs)?)?,
         Operation::View { .. } if worker::active() => false,
         Operation::Info { input, .. }
         | Operation::View { input, .. }
@@ -3262,6 +3273,7 @@ fn files(cli: &Cli) -> Vec<&Path> {
             password,
             ..
         } => (inputs, Some(output), None, Some(password)),
+        Operation::Open { inputs, password } => (inputs, None, None, Some(password)),
         Operation::Verify {
             inputs,
             original,
@@ -3355,7 +3367,9 @@ fn log_is_in_the_way(cli: &Cli, log: &Path) -> Result<bool> {
         Operation::Encode { inputs, .. } | Operation::Estimate { inputs, .. } => {
             (inputs.as_slice(), Vec::new())
         }
-        Operation::Decode { inputs, .. } => (&[][..], parts::videos(inputs)?),
+        Operation::Decode { inputs, .. } | Operation::Open { inputs, .. } => {
+            (&[][..], parts::videos(inputs)?)
+        }
         Operation::Verify {
             inputs, original, ..
         } => (original.as_slice(), parts::videos(inputs)?),
@@ -3544,6 +3558,34 @@ fn run(cli: Cli) -> Result<()> {
                 found: OnceLock::new(),
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+        }
+        Operation::Open { inputs, password } => {
+            ensure!(
+                !report::active(),
+                "--json does not go together with open, which waits until you close it"
+            );
+            let mut disk = disk::Disk::new()?;
+            let job = Restoring {
+                password: &password,
+                options: DecodeOptions::default(),
+                goal: Goal::Restore {
+                    output: &disk.files(),
+                    restore_name: true,
+                    only: &[],
+                },
+                found: OnceLock::new(),
+            };
+            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+            let path = disk.show()?;
+            worker::send("open", &[&path.display()]);
+            if !worker::active() {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{}", path.display()).and_then(|()| out.flush())?;
+                eprintln!(
+                    "The files are there, read-only. Press Enter to close this and remove them."
+                );
+            }
+            disk::wait();
         }
         Operation::Verify {
             inputs,

@@ -2707,3 +2707,90 @@ fn a_video_can_hide_in_a_background_that_comes_with_the_program() {
     success(cli(dir, &["decode", "b.mp4", "back.bin"]));
     assert!(fs::read(dir.join("back.bin")).unwrap() == data);
 }
+
+/// Starts `open`, and says where the files are.
+fn open(dir: &Path, video: &str) -> (std::process::Child, std::path::PathBuf) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .env("FILE2VIDEO_CACHE", dir.join("cache"))
+        .args(["open", video, "--password", "abc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    assert!(!line.is_empty(), "the video did not open");
+    (child, line.trim_end().into())
+}
+
+#[test]
+fn a_video_opens_without_restoring_it() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let left = || {
+        let entries = fs::read_dir(dir.join("cache/open")).unwrap();
+        entries
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+    fs::create_dir_all(dir.join("photos/sub")).unwrap();
+    fs::write(dir.join("photos/a.txt"), "first").unwrap();
+    fs::write(dir.join("photos/sub/b.bin"), [7; 5000]).unwrap();
+    for (input, video) in [("photos", "photos.mp4"), ("photos/a.txt", "a.mp4")] {
+        success(cli(dir, &["encode", input, video, "--password", "abc"]));
+    }
+    let (mut child, path) = open(dir, "photos.mp4");
+    assert_eq!(fs::read(path.join("a.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(path.join("sub/b.bin")).unwrap(), [7; 5000]);
+    let about = fs::metadata(path.join("sub/b.bin")).unwrap();
+    assert!(about.permissions().readonly());
+    if cfg!(windows) {
+        assert_eq!(path.as_os_str().len(), 3, "{}", path.display());
+    } else {
+        assert_eq!(path.file_name().unwrap(), "photos");
+    }
+
+    // Another one does not remove the first.
+    let (mut other, second) = open(dir, "a.mp4");
+    assert_ne!(path, second);
+    assert_eq!(fs::read(second.join("a.txt")).unwrap(), b"first");
+    assert!(path.join("a.txt").exists());
+    assert_eq!(left(), 2);
+
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!path.join("a.txt").exists());
+    assert_eq!(left(), 1);
+
+    // A process that was stopped cannot clean up; the next one does.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(left(), 1);
+    let (mut child, path) = open(dir, "a.mp4");
+    assert_eq!(left(), 1);
+    #[cfg(unix)]
+    {
+        let id = child.id().to_string();
+        success(Command::new("kill").args(["-TERM", &id]).output().unwrap());
+    }
+    #[cfg(not(unix))]
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!path.join("a.txt").exists());
+    assert_eq!(left(), 0);
+
+    // Nothing stays when it goes wrong.
+    let wrong = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .env("FILE2VIDEO_CACHE", dir.join("cache"))
+        .args(["open", "a.mp4", "--password", "wrong"])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert_eq!(left(), 0);
+}
