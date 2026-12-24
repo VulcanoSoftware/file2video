@@ -83,8 +83,10 @@ struct Repairs {
     worst: usize,
     /// Wrong bytes that a codeword can have.
     most: usize,
-    /// Codewords that needed another reading.
+    /// Codewords that were repaired by reading them another way.
     again: u64,
+    /// Codewords that could not be repaired.
+    lost: u64,
     /// The damage before the first error correction of an online video.
     bits: Option<String>,
 }
@@ -96,6 +98,7 @@ const NO_REPAIRS: Repairs = Repairs {
     worst: 0,
     most: 0,
     again: 0,
+    lost: 0,
     bits: None,
 };
 
@@ -117,6 +120,11 @@ pub fn checked(words: usize, wrong: &[usize], again: usize, most: usize) {
     repairs.most = most;
 }
 
+/// Counts a codeword that could not be repaired.
+pub fn lost() {
+    repairs().lost += 1;
+}
+
 /// Tells how much of an online video is damaged so far.
 pub fn damage(text: String) {
     repairs().bits = Some(text);
@@ -124,7 +132,7 @@ pub fn damage(text: String) {
 
 impl Repairs {
     fn text(&self) -> String {
-        if self.damaged == 0 {
+        if self.damaged == 0 && self.lost == 0 {
             return format!("no errors in {} blocks", count(self.checked));
         }
         let mut text = format!(
@@ -135,6 +143,9 @@ impl Repairs {
         );
         if self.again > 0 {
             text.push_str(&format!(", {} by reading again", count(self.again)));
+        }
+        if self.lost > 0 {
+            text.push_str(", then one was damaged too much");
         }
         text
     }
@@ -564,6 +575,13 @@ mod tests {
         assert_eq!(
             repairs.text(),
             "7 wrong bytes in 3 of 1,200 blocks repaired, 1 by reading again"
+        );
+        let mut repairs = NO_REPAIRS;
+        repairs.checked = 9;
+        repairs.lost = 1;
+        assert_eq!(
+            repairs.text(),
+            "0 wrong bytes in 0 of 9 blocks repaired, then one was damaged too much"
         );
     }
 }

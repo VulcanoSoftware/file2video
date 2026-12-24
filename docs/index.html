@@ -347,8 +347,8 @@ fps = 30
       <dl class="estimate" id="b-estimate"></dl>
       <p class="hint">Lengths, frames, durations and the Reed-Solomon bookkeeping are computed exactly
         like the Rust encoder does it, for a file that is not compressed. Text and other files that
-        become at least 3% smaller are compressed first, so they give a shorter video, except with
-        <code>--cells</code>. The MP4 file size is a measurement-based estimate, not a
+        become at least 3% smaller are compressed first, so they give a shorter video, except in
+        cells: with <code>--cells</code> or an option that implies it, such as <code>--crf</code>. The MP4 file size is a measurement-based estimate, not a
         promise: hardware encoders differ; budget &#177;25&#37;.</p>
       <div class="note" id="b-warnings"></div>
     </section>

@@ -249,7 +249,7 @@ At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested
 
 - `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
 - Very dark and very bright parts of the background become a little lighter and darker. The pattern needs that room, and it makes the video a fifth smaller.
-- The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720, or a larger one for long videos; `--width` and `--height` choose another one. The smallest is 640×360.
+- The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720, or a larger one for long videos; `--width` and `--height` choose another one. When a website changes such an unusual size, `decode` needs the same `--width` and `--height`. The smallest is 640×360.
 - Without a background, file2video writes the whole video itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs several times as many bits and far more time.
 - With a background, the default is VP9 as well (see [VP9 or H.264](#vp9-or-h264)). With `--h264`, x264 encodes every picture once, and file2video adds the frames in which nothing changes; `--optimise fastest` saves some more time there and makes the video about a third larger.
 - A background that is shorter than the video is read and encoded only once. The copies of it can end a fraction of a second early, so that picture and sound stay together. With `--online` the sound gets 64 kbit/s, because it takes as long as the video.

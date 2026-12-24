@@ -1792,6 +1792,9 @@ fn decode(
     ) {
         Err(error) if error.to_string().contains(stealth::NOT_STEALTH) => {
             let Some(header) = online::detect(tools, input, width, height, false)? else {
+                eprintln!(
+                    "If this video was made with --online in an unusual size, give that size with --width and --height."
+                );
                 return Err(error);
             };
             decode_online(
@@ -2580,24 +2583,29 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
     })
 }
 
-/// The files that a command reads.
-fn inputs(cli: &Cli) -> Vec<&Path> {
-    let (input, other, password) = match &cli.command {
+/// The files that a command reads or makes.
+fn files(cli: &Cli) -> Vec<&Path> {
+    let (input, output, other, password) = match &cli.command {
         Operation::Encode {
             input,
+            output,
             stealth,
             password,
             ..
-        } => (Some(input), stealth.as_ref(), Some(password)),
+        } => (Some(input), Some(output), stealth.as_ref(), Some(password)),
         Operation::Decode {
-            input, password, ..
-        } => (Some(input), None, Some(password)),
-        Operation::Estimate { input, .. } => (Some(input), None, None),
-        Operation::Benchmark { input, .. } => (input.as_ref(), None, None),
-        Operation::Drivers => (None, None, None),
+            input,
+            output,
+            password,
+            ..
+        } => (Some(input), Some(output), None, Some(password)),
+        Operation::Estimate { input, .. } => (Some(input), None, None, None),
+        Operation::Benchmark { input, .. } => (input.as_ref(), None, None, None),
+        Operation::Drivers => (None, None, None, None),
     };
     [
         input,
+        output,
         other,
         password.and_then(|password| password.password_file.as_ref()),
         cli.ffmpeg.as_ref(),
@@ -2617,8 +2625,39 @@ fn inputs(cli: &Cli) -> Vec<&Path> {
     .collect()
 }
 
-/// Whether two paths lead to the same existing file, also through links.
+/// Where a file is or would be made: the full path without links.
+fn destination(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_owned();
+    // A link to a file that does not exist yet; links can go in circles.
+    for _ in 0..40 {
+        if let Ok(path) = fs::canonicalize(&path) {
+            return Some(path);
+        }
+        match fs::read_link(&path) {
+            Ok(target) => path = parent(&path).join(target),
+            Err(_) => {
+                let folder = fs::canonicalize(parent(&path)).ok()?;
+                return Some(folder.join(path.file_name()?));
+            }
+        }
+    }
+    None
+}
+
+/// Whether two paths lead to the same file, also through links and when it
+/// does not exist yet.
 fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Some(a), Some(b)) = (destination(a), destination(b)) {
+        // These systems usually see no difference between upper and lower case.
+        let same = if cfg!(any(windows, target_os = "macos")) {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        } else {
+            a == b
+        };
+        if same {
+            return true;
+        }
+    }
     // Without opening the files: one may be a pipe that is read only once.
     #[cfg(unix)]
     {
@@ -2635,8 +2674,8 @@ fn run() -> Result<()> {
     worker::attach()?;
     if let Some(path) = &cli.log {
         ensure!(
-            !inputs(&cli).into_iter().any(|input| same_file(input, path)),
-            "the log file {} is one of the files to read; choose another name with --log=<FILE>",
+            !files(&cli).into_iter().any(|file| same_file(file, path)),
+            "the log file {} is one of the files of this job; choose another name with --log=<FILE>",
             path.display()
         );
         log::open(path)?;

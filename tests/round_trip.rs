@@ -1300,6 +1300,22 @@ fn online_videos_survive_websites() {
             assert_eq!(fs::read(dir.join(&restored)).unwrap(), data, "{copy}");
         }
     }
+    // An unusual size is not found after a change, but it can be given.
+    let unusual = ["--width", "640", "--height", "400"];
+    let encode = ["encode", "payload.bin", "unusual.mp4", "--no-password"];
+    let output = cli(dir, &[&encode[..], &["--online"], &unusual].concat());
+    success(output.clone());
+    let hint = "--width 640 --height 400";
+    assert!(String::from_utf8_lossy(&output.stderr).contains(hint));
+    ffmpeg(&["-i", "unusual.mp4", "-vf", "scale=320:200", "half.mp4"]);
+    let output = cli(dir, &["decode", "half.mp4", "half.bin"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("in an unusual size"));
+    success(cli(
+        dir,
+        &[&["decode", "half.mp4", "half.bin"], &unusual[..]].concat(),
+    ));
+    assert_eq!(fs::read(dir.join("half.bin")).unwrap(), data);
     let small = [
         "--width",
         "320",
@@ -1504,7 +1520,7 @@ fn the_log_never_changes_a_file_of_the_job() {
     fs::write(dir.join(name), b"my own notes").unwrap();
     let output = cli(dir, &["encode", name, "out.mp4", "--no-password", "--log"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("one of the files to read"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("one of the files of this job"));
     assert_eq!(fs::read(dir.join(name)).unwrap(), b"my own notes");
     // Another name for the same file, and a file that is read by itself.
     fs::hard_link(dir.join(name), dir.join("link.txt")).unwrap();
@@ -1516,6 +1532,28 @@ fn the_log_never_changes_a_file_of_the_job() {
         assert!(!output.status.success(), "{other}");
         assert_eq!(fs::read(dir.join(other)).unwrap(), before, "{other}");
     }
+    // Nor the file that the job makes, whether it exists already or not.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("new.mp4", dir.join("new.txt")).unwrap();
+    fs::write(dir.join("old.mp4"), b"an older video").unwrap();
+    fs::hard_link(dir.join("old.mp4"), dir.join("old.txt")).unwrap();
+    for (output, log) in [
+        ("old.mp4", "old.mp4"),
+        ("old.mp4", "old.txt"),
+        ("new.mp4", "./new.mp4"),
+        #[cfg(unix)]
+        ("new.mp4", "new.txt"),
+    ] {
+        let log = format!("--log={log}");
+        for command in ["encode", "decode"] {
+            let result = cli(dir, &[command, name, output, &log]);
+            assert!(!result.status.success(), "{command} {output} {log}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains("one of the files of this job"), "{stderr}");
+        }
+    }
+    assert_eq!(fs::read(dir.join("old.mp4")).unwrap(), b"an older video");
+    assert!(!dir.join("new.mp4").exists());
 }
 
 #[test]

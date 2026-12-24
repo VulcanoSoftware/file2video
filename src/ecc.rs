@@ -1,6 +1,6 @@
 //! Systematic RS(255,k), GF(256) polynomial 0x11d, roots alpha^0..alpha^(parity-1).
 use crate::format::{ECC_SIZE, Layout, filler};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::io::Read;
 use std::sync::mpsc;
@@ -441,24 +441,27 @@ impl<R: Reread> Reader<'_, R> {
                     })
                     .collect();
                 let wrong: Vec<usize> = damaged.iter().filter_map(|(_, wrong)| *wrong).collect();
-                let again = damaged.len() - wrong.len();
-                crate::details::checked(words, &wrong, again, self.codec.parity / 2);
+                let most = self.codec.parity / 2;
+                let mut again = 0;
                 for (index, _) in damaged.into_iter().filter(|(_, wrong)| wrong.is_none()) {
                     let behind = (words - index) * WORD;
                     let plain = &mut self.plain[index * k..][..k];
                     let mut word = [0; WORD];
                     let mut attempt = 0;
                     loop {
-                        ensure!(
-                            self.input.reread(behind, attempt, &mut word),
-                            "Reed-Solomon recovery failed: too many damaged symbols"
-                        );
+                        if !self.input.reread(behind, attempt, &mut word) {
+                            crate::details::checked(words, &wrong, again, most);
+                            crate::details::lost();
+                            bail!("Reed-Solomon recovery failed: too many damaged symbols");
+                        }
                         if self.codec.decode_word(&word, plain).is_ok() {
                             break;
                         }
                         attempt += 1;
                     }
+                    again += 1;
                 }
+                crate::details::checked(words, &wrong, again, most);
                 self.remaining -= n as u64;
                 self.pos = 0;
                 self.end = n;
