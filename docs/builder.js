@@ -281,7 +281,7 @@
       bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const direct = !online && !stealth && !usesCells();
     const parity = bNum("b-ecc") ?? (online ? 16 : direct ? 4 : stealth
-      ? (grid ? (grid.robust ? 48 : 16) : 64)
+      ? (grid ? (grid.robust ? 48 : grid.vp9 ? 4 : 16) : 64)
       : { light: 64, medium: 32, high: 16 }[bEl("b-compress").value] || 32);
     const { words, protectedLen } = layoutFor(encrypted, parity);
     const fps = bNum("b-fps") ?? 30;
