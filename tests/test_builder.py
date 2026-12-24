@@ -34,7 +34,7 @@ globalThis.document = {
 };
 globalThis.window = globalThis;
 (0, eval)(script);
-const answers = steps.map(({ file, ...fields }) => {
+const answers = steps.map(({ file, press, show = "b-command", ...fields }) => {
   for (const [id, value] of Object.entries(fields)) {
     nodes[id][typeof value === "boolean" ? "checked" : "value"] = value;
     nodes[id].fire("input");
@@ -43,7 +43,8 @@ const answers = steps.map(({ file, ...fields }) => {
     nodes["b-source-file"].files = file ? [file] : [];
     nodes["b-source-file"].fire("change");
   }
-  return nodes["b-command"].value;
+  if (press) nodes[press].fire("click");
+  return nodes[show].value;
 });
 console.log(JSON.stringify(answers));
 process.exit(0);
@@ -54,7 +55,8 @@ process.exit(0);
 class BuilderTests(unittest.TestCase):
     def commands(self, *steps):
         page = (DOCS / "index.html").read_text(encoding="utf-8")
-        script = (DOCS / "builder.js").read_text(encoding="utf-8")
+        (config,) = re.findall(r"<script>(.*?)</script>", page, re.S)
+        script = config + (DOCS / "builder.js").read_text(encoding="utf-8")
         ids = re.findall(r'id="([^"]+)"', page)
         done = subprocess.run(
             ["node", "-e", PAGE],
@@ -86,6 +88,10 @@ class BuilderTests(unittest.TestCase):
         plain, off = self.commands({"b-photos": False}, {"b-photos": True})
         self.assertNotIn("--photos", plain)
         self.assertIn("--photos false", off)
+        config = {"press": "b-to-config", "show": "output"}
+        plain, off = self.commands(config, {"b-photos": True, **config})
+        self.assertNotIn("photos =", plain)
+        self.assertIn("\nphotos = off\n", off)
 
 
 if __name__ == "__main__":

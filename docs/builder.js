@@ -622,6 +622,7 @@
       stealth_gaps: bEl("b-stealth-gaps").checked,
       h264: bEl("b-h264").checked, online: bEl("b-online").checked,
       cells: bEl("b-cells").checked ? "on" : "",
+      photos: bEl("b-photos").checked ? "off" : "",
       stealth_no_audio: bEl("b-stealth-no-audio").checked,
     };
     FIELDS.forEach((field) => {

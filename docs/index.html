@@ -214,6 +214,13 @@ fps = 30
       </div>
     </div>
     <div>
+      <label for="photos"><b>photos</b> — make JPEG photos about 20% smaller, which takes time (never with cells)</label>
+      <select id="photos">
+        <option value="">yes (default)</option>
+        <option value="off">off</option>
+      </select>
+    </div>
+    <div>
       <label for="cells"><b>cells</b> — store cells that a video encoder compresses, which older versions can read; about 1.65 times the size of the file instead of 1.02, and slower. Setting crf, preset, compress, chroma, intra or a GPU implies this, unless it is off</label>
       <select id="cells">
         <option value="">automatic</option>
@@ -565,7 +572,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells", "photos"];
 
   const el = (id) => document.getElementById(id);
 
@@ -633,6 +640,7 @@ fps = 30
   const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264"];
   const SELECT_ALIASES = {
     cells: { on: "on", yes: "on", true: "on", 1: "on", off: "off", no: "off", false: "off", 0: "off" },
+    photos: { on: "", yes: "", true: "", 1: "", off: "off", no: "off", false: "off", 0: "off" },
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },
     compress: { light: "light", medium: "medium", high: "high" },
