@@ -28,7 +28,9 @@ mod log;
 mod mp4;
 mod online;
 mod overlay;
+mod parts;
 mod payload;
+mod preview;
 mod stealth;
 mod video;
 mod vp9;
@@ -41,12 +43,15 @@ use video::speed;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+use crypto::Kdf;
 use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video_dimension};
-use payload::{Effort, Payload, Restorer, file_size};
+use parts::Split;
+use payload::{Effort, Original, Payload, Restorer, Source, Target as Destination, file_size};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -159,10 +164,28 @@ enum Operation {
         /// muxing it as AAC (default: keep it in sync with the video).
         #[arg(long)]
         stealth_no_audio: bool,
+        /// Spread the file over several videos, each with at most this much of
+        /// it: a size such as 500MB or 4GB, or "youtube" for the 12 hours that
+        /// YouTube accepts (with --online). Give the same command again to
+        /// continue after an interruption.
+        #[arg(long, value_name = "SIZE")]
+        split: Option<Split>,
+        /// Read the finished video back and compare it with the file, so that
+        /// the file can be deleted safely.
+        #[arg(long)]
+        verify: bool,
+        /// Only write a picture with a piece of the background, without and
+        /// with the data (used by the window).
+        #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
+        preview: bool,
     },
     /// Recover and authenticate an original file from an MP4 video.
     Decode {
-        input: PathBuf,
+        /// The video. For a file in several videos: one of them when they are
+        /// in the same folder and kept their names, or all of them in any
+        /// order, or a folder with videos.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
         output: PathBuf,
         #[command(flatten)]
         password: Password,
@@ -178,6 +201,23 @@ enum Operation {
         /// Override block-size detection.
         #[arg(long)]
         block_size: Option<usize>,
+    },
+    /// Check that a video can be restored, without writing the file.
+    Verify {
+        /// The video, or several.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
+        /// Also compare every byte with this file.
+        #[arg(long, value_name = "FILE")]
+        original: Option<PathBuf>,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// Show what a video contains, and whether it has a password.
+    Info {
+        input: PathBuf,
+        #[command(flatten)]
+        password: Password,
     },
     /// Calculate the exact frame count and playback duration without writing video.
     Estimate {
@@ -199,10 +239,14 @@ enum Operation {
     },
 }
 
+/// A password, and how it becomes a key.
+type Secret = (Zeroizing<Vec<u8>>, Kdf);
+
 fn password_for(program: &str) -> Password {
     Password {
         password: Some(program.to_owned()),
         password_file: None,
+        known: OnceLock::new(),
     }
 }
 
@@ -214,6 +258,9 @@ struct Password {
     /// Set the password directly (may be visible in shell history and process lists).
     #[arg(long, hide_default_value = true)]
     password: Option<String>,
+    /// What was typed, so that nobody has to type it again.
+    #[arg(skip)]
+    known: OnceLock<Zeroizing<Vec<u8>>>,
 }
 
 impl Password {
@@ -221,24 +268,35 @@ impl Password {
         Password {
             password: None,
             password_file: None,
+            known: OnceLock::new(),
         }
     }
 
-    // Borrows the stored password so a failed regular decode can retry the
-    // same credentials in stealth mode.
-    /// The password for a new video, with the number of PBKDF2 iterations.
-    fn for_encoding(
-        &self,
-        without: bool,
-        iterations: u32,
-    ) -> Result<Option<(Zeroizing<Vec<u8>>, u32)>> {
+    /// The password for a new video, and how it becomes a key.
+    fn for_encoding(&self, without: bool, kdf: Kdf) -> Result<Option<Secret>> {
         if without {
             return Ok(None);
         }
-        Ok(Some((self.get(true)?, iterations)))
+        Ok(Some((self.get(true)?, kdf)))
+    }
+
+    /// Whether it can be used without asking for it.
+    fn is_given(&self) -> bool {
+        self.password.is_some()
+            || self.password_file.is_some()
+            || self.known.get().is_some()
+            || worker::password().is_some_and(|typed| !typed.is_empty())
     }
 
     fn get(&self, confirm: bool) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(known) = self.known.get() {
+            return Ok(known.clone());
+        }
+        let password = self.read(confirm)?;
+        Ok(self.known.get_or_init(|| password).clone())
+    }
+
+    fn read(&self, confirm: bool) -> Result<Zeroizing<Vec<u8>>> {
         let value = Zeroizing::new(if let Some(s) = &self.password {
             s.clone()
         } else if let Some(path) = &self.password_file {
@@ -315,12 +373,29 @@ struct Encoding {
     /// machine (default: off, or set by the config file).
     #[arg(long, value_enum, value_name = "TARGET")]
     optimise: Option<Target>,
-    /// Number of PBKDF2-HMAC-SHA256 iterations.
+    /// Protect the password with this many rounds of PBKDF2-HMAC-SHA256, which
+    /// older versions can read, instead of with Argon2id. --cells always uses
+    /// PBKDF2 (default: 600000).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_KDF)))]
     pbkdf2_iterations: Option<u32>,
 }
 
 impl Encoding {
+    /// How the password of a new video becomes a key.
+    fn kdf(&self, config: &Config, cells: bool) -> Kdf {
+        match self.pbkdf2_iterations.or(config.pbkdf2_iterations) {
+            Some(rounds) => Kdf::Pbkdf2(rounds),
+            // Older versions can read these videos.
+            None if cells => Kdf::Pbkdf2(600_000),
+            None => Kdf::ARGON2,
+        }
+    }
+
+    /// Whether nobody chose a size for the video.
+    fn any_size(&self, config: &Config) -> bool {
+        self.width.or(config.width).is_none() && self.height.or(config.height).is_none()
+    }
+
     /// What to optimise for: an explicit flag wins over the config file.
     fn optimise_target(&self, config: &Config) -> Target {
         self.optimise.or(config.optimise).unwrap_or(Target::Off)
@@ -356,7 +431,7 @@ impl Encoding {
             && forced_backend(gpu).is_none_or(|backend| backend == "cpu")
     }
 
-    fn resolve(&self, config: &Config) -> Result<(video::Settings, usize, u32)> {
+    fn resolve(&self, config: &Config) -> Result<(video::Settings, usize)> {
         // Compact mode draws the transport header into the cell video, which
         // is at least 256x256 pixels, so only the display grid's own layout
         // needs to be valid here; demanding room for the header on the
@@ -408,9 +483,6 @@ impl Encoding {
                 intra,
             },
             parity,
-            self.pbkdf2_iterations
-                .or(config.pbkdf2_iterations)
-                .unwrap_or(600_000),
         ))
     }
 }
@@ -470,7 +542,7 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<()> {
 /// can start again from there.
 fn stage(
     payload: Payload,
-    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
+    password: Option<&Secret>,
     dir: &Path,
 ) -> Result<([u8; CRYPTO_SIZE], File)> {
     let mut staged = tempfile::tempfile_in(dir)
@@ -499,7 +571,7 @@ fn stage(
 fn show_input(
     input: &Path,
     payload: &Payload,
-    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
+    password: Option<&Secret>,
     layout: Layout,
     parity: usize,
 ) {
@@ -508,10 +580,7 @@ fn show_input(
     let stored = payload::stored_text(size, original, payload.method);
     details::fact(Group::Input, "Stored as", &stored);
     let encryption = match password {
-        Some((_, rounds)) => format!(
-            "AES-256-GCM, the key takes {} rounds of PBKDF2",
-            details::count(u64::from(*rounds))
-        ),
+        Some((_, kdf)) => format!("AES-256-GCM, the key takes {kdf}"),
         None => "none, anyone with the video can restore the file".to_owned(),
     };
     details::fact(Group::Protection, "Encryption", &encryption);
@@ -590,36 +659,34 @@ fn show_background(tools: &video::Tools, path: &Path, audio: bool, seconds: f64)
     details::fact(Group::Background, "Sound", sound);
 }
 
-fn seal(
-    payload: Payload,
-    password: Option<&(Zeroizing<Vec<u8>>, u32)>,
-) -> Result<crypto::Sealer<impl Read + Send>> {
+fn seal(payload: Payload, password: Option<&Secret>) -> Result<crypto::Sealer<impl Read + Send>> {
     let size = payload.size;
-    let password = password.map(|(password, iterations)| (password.as_slice(), *iterations));
+    let password = password.map(|(password, kdf)| (password.as_slice(), *kdf));
     crypto::Sealer::new(payload.into_reader(), size, password)
 }
 
 fn encode(
     tools: &video::Tools,
-    input: &Path,
+    source: Source,
     output: &Path,
-    password: Password,
+    password: &Password,
     no_password: bool,
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
-    let (settings, mut parity, iterations) = options.resolve(ctx.config)?;
+    let input = source.path;
+    let (settings, mut parity) = options.resolve(ctx.config)?;
     let direct = !options.cells(ctx.config, tools.gpu);
     if direct {
         let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
         parity = chosen.map_or(direct::PARITY, usize::from);
     }
     check_output(output)?;
-    file_size(input)?;
-    let password = password.for_encoding(no_password, iterations)?;
+    source.size()?;
+    let password = password.for_encoding(no_password, options.kdf(ctx.config, !direct))?;
     let dir = parent(output);
     let effort = if direct { Effort::Fast } else { Effort::None };
-    let payload = Payload::open(input, effort, dir)?;
+    let payload = Payload::open(source, effort, dir)?;
     let (size, plain_size) = (payload.original, payload.size);
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = if settings.compact {
@@ -797,19 +864,26 @@ fn write_video<R: Read + Send>(
         Ok(tmp)
     })()
 }
-/// Encodes a video for websites, over a background or over grey.
-#[allow(clippy::too_many_arguments)]
-fn encode_online(
+/// How visible the pattern of a video for websites is.
+fn online_intensity(layer: Option<StealthLayer>, config: &Config) -> Result<u8> {
+    Ok(layer
+        .and_then(|layer| layer.intensity.map(usize::from))
+        .or(config.stealth_intensity)
+        .filter(|_| layer.is_some())
+        .map(u8::try_from)
+        .transpose()
+        .context("--stealth-intensity out of range")?
+        .unwrap_or(online::INTENSITY))
+}
+
+/// The shape of a video for websites, before it is known how much goes into
+/// it, and its frames per second.
+fn online_header(
     tools: &video::Tools,
-    input: &Path,
-    output: &Path,
     layer: Option<StealthLayer>,
-    password: Password,
-    no_password: bool,
-    options: Encoding,
-    ctx: &Ctx,
-) -> Result<u64> {
-    let config = ctx.config;
+    options: &Encoding,
+    config: &Config,
+) -> Result<(online::Header, u8)> {
     let background = layer.map(|layer| layer.background);
     let plain = background.is_none();
     let chosen = (
@@ -826,20 +900,42 @@ fn encode_online(
         }
         (_, None) => (1920, 1080),
     };
-    let (width, height) = (chosen.0.unwrap_or(width), chosen.1.unwrap_or(height));
-    let intensity = layer
-        .and_then(|layer| layer.intensity.map(usize::from))
-        .or(config.stealth_intensity)
-        .filter(|_| !plain)
-        .map(u8::try_from)
-        .transpose()
-        .context("--stealth-intensity out of range")?
-        .unwrap_or(online::INTENSITY);
     let fps = options.fps.or(config.fps).unwrap_or(30);
-    let parity = options
-        .ecc_symbols
-        .or(config.ecc_symbols)
-        .unwrap_or(online::PARITY);
+    let header = online::Header {
+        width: chosen.0.unwrap_or(width),
+        height: chosen.1.unwrap_or(height),
+        plain,
+        waves: online::WAVES,
+        intensity: online::strength(online_intensity(layer, config)?, plain),
+        hold: online::hold(fps, plain),
+        parity: options
+            .ecc_symbols
+            .or(config.ecc_symbols)
+            .unwrap_or(online::PARITY),
+        words: 1,
+    };
+    Ok((header, fps))
+}
+
+/// Encodes a video for websites, over a background or over grey.
+#[allow(clippy::too_many_arguments)]
+fn encode_online(
+    tools: &video::Tools,
+    source: Source,
+    output: &Path,
+    layer: Option<StealthLayer>,
+    password: &Password,
+    no_password: bool,
+    options: Encoding,
+    ctx: &Ctx,
+) -> Result<u64> {
+    let input = source.path;
+    let config = ctx.config;
+    let background = layer.map(|layer| layer.background);
+    let plain = background.is_none();
+    let (mut header, fps) = online_header(tools, layer, &options, config)?;
+    let intensity = online_intensity(layer, config)?;
+    let parity = header.parity;
     // Faster presets need more bits for the same strength.
     let (preset, crf) = match options.optimise_target(config) {
         Target::Fastest => ("superfast", online::FAST_CRF),
@@ -851,28 +947,15 @@ fn encode_online(
         .clone()
         .or_else(|| config.preset.clone())
         .unwrap_or_else(|| preset.to_owned());
-    let iterations = options
-        .pbkdf2_iterations
-        .or(config.pbkdf2_iterations)
-        .unwrap_or(600_000);
     check_output(output)?;
-    file_size(input)?;
-    let password = password.for_encoding(no_password, iterations)?;
+    source.size()?;
+    let password = password.for_encoding(no_password, options.kdf(config, false))?;
     let dir = parent(output);
-    let payload = Payload::open(input, Effort::Thorough, dir)?;
+    let payload = Payload::open(source, Effort::Thorough, dir)?;
     let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
-    let mut header = online::Header {
-        width,
-        height,
-        plain,
-        waves: online::WAVES,
-        intensity: online::strength(intensity, plain),
-        hold: online::hold(fps, plain),
-        parity,
-        words: layout.words,
-    };
-    if chosen == (None, None) {
+    header.words = layout.words;
+    if options.any_size(config) {
         header.shorten(fps);
     }
     header.check()?;
@@ -910,7 +993,7 @@ fn encode_online(
     }
     if frames.div_ceil(u64::from(fps)) > online::LONGEST {
         eprintln!(
-            "Warning: YouTube accepts videos of at most 12 hours. Split the file, or leave out --online if no website has to compress this video: that is far smaller and faster."
+            "Warning: YouTube accepts videos of at most 12 hours. Use --split youtube, or leave out --online if no website has to compress this video: that is far smaller and faster."
         );
     }
     show_output(
@@ -999,14 +1082,15 @@ struct StealthLayer<'a> {
 #[allow(clippy::too_many_arguments)]
 fn encode_stealth(
     tools: &video::Tools,
-    input: &Path,
+    source: Source,
     output: &Path,
     layer: StealthLayer,
-    password: Password,
+    password: &Password,
     no_password: bool,
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
+    let input = source.path;
     // The looping background's audio is muxed into the output by default so
     // the stealth video looks (and sounds) like the original footage; an
     // explicit flag or config default drops it and saves the AAC bitrate.
@@ -1051,14 +1135,10 @@ fn encode_stealth(
         .or(ctx.config.height)
         .unwrap_or_else(|| bg_height / block * block);
     check_output(output)?;
-    file_size(input)?;
-    let iterations = options
-        .pbkdf2_iterations
-        .or(ctx.config.pbkdf2_iterations)
-        .unwrap_or(600_000);
-    let password = password.for_encoding(no_password, iterations)?;
+    source.size()?;
+    let password = password.for_encoding(no_password, options.kdf(ctx.config, false))?;
     let dir = parent(output);
-    let payload = Payload::open(input, Effort::Thorough, dir)?;
+    let payload = Payload::open(source, Effort::Thorough, dir)?;
     let size = payload.original;
     // VP9 is smaller, but only `overlay` can write it.
     let vp9 = options.vp9(ctx.config, tools);
@@ -1490,7 +1570,7 @@ fn measure_stealth(
         let started = Instant::now();
         let frames = encode_stealth(
             &run_tools,
-            &payload,
+            payload.as_path().into(),
             &video_path,
             StealthLayer {
                 // A chosen block size keeps the layer of a tiny file.
@@ -1501,7 +1581,7 @@ fn measure_stealth(
                 no_audio: true,
                 ..layer
             },
-            Password::none(),
+            &Password::none(),
             true,
             settings,
             &quiet,
@@ -1513,19 +1593,16 @@ fn measure_stealth(
         decode_stealth(
             &run_tools,
             &video_path,
-            &restored,
-            &Password::none(),
-            &DecodeOptions {
-                restore_name: false,
-                width: None,
-                height: None,
-                block: None,
-                strict: true,
+            &Restoring {
+                password: &Password::none(),
+                options: DecodeOptions {
+                    strict: true,
+                    ..DecodeOptions::default()
+                },
+                goal: Goal::file(&restored),
             },
             width,
             height,
-            temp.path(),
-            false,
         )?;
         let decode_s = started.elapsed().as_secs_f64();
         ensure!(
@@ -1727,8 +1804,95 @@ fn restorable_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// What to do with the file in a video.
+enum Goal<'a> {
+    Restore {
+        output: &'a Path,
+        /// Use the stored name, also when the output has a name.
+        restore_name: bool,
+    },
+    /// Only read it, and compare it with this file.
+    Check(Option<&'a Path>),
+    /// Stop as soon as it is known what is in the video.
+    Describe,
+}
+
+impl<'a> Goal<'a> {
+    fn file(output: &'a Path) -> Self {
+        Self::Restore {
+            output,
+            restore_name: false,
+        }
+    }
+}
+
+struct Restoring<'a> {
+    password: &'a Password,
+    options: DecodeOptions,
+    goal: Goal<'a>,
+}
+
+/// What came out of a video.
+#[derive(Debug, Default)]
+struct Restored {
+    /// The restored file; absent for a part, and when nothing had to be kept.
+    path: Option<PathBuf>,
+    /// The stored name.
+    name: Option<String>,
+    part: Option<format::Part>,
+}
+
+/// Stops the work because nothing else is needed. Not a failure.
+#[derive(Debug)]
+struct Enough(Restored);
+
+impl std::fmt::Display for Enough {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("nothing else is needed")
+    }
+}
+
+impl std::error::Error for Enough {}
+
+impl Restoring<'_> {
+    /// The folder for the file and for temporary files.
+    fn dir(&self) -> &Path {
+        match &self.goal {
+            Goal::Restore { output, .. } if output.is_dir() => output,
+            Goal::Restore { output, .. } => parent(output),
+            _ => Path::new("."),
+        }
+    }
+
+    /// Gives a restored file its place.
+    fn keep(&self, (file, mut restored): (Option<NamedTempFile>, Restored)) -> Result<Restored> {
+        let Some(file) = file else {
+            return Ok(restored);
+        };
+        match &restored.part {
+            Some(part) => parts::keep(file, self.dir(), part)?,
+            None => restored.path = Some(self.publish(file, restored.name.clone())?),
+        }
+        Ok(restored)
+    }
+
+    fn publish(&self, file: NamedTempFile, name: Option<String>) -> Result<PathBuf> {
+        let Goal::Restore {
+            output,
+            restore_name,
+        } = &self.goal
+        else {
+            bail!("internal error: this job makes no file");
+        };
+        let (dir, is_dir) = (self.dir(), output.is_dir());
+        let destination = destination_for(name, output, dir, is_dir, *restore_name)?;
+        publish(file, &destination)?;
+        Ok(destination)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct DecodeOptions {
-    restore_name: bool,
     width: Option<usize>,
     height: Option<usize>,
     block: Option<usize>,
@@ -1740,22 +1904,27 @@ const NOT_A_FILE2VIDEO_VIDEO: &str = "not a file2video video; wrong layout or da
 
 /// Decodes a regular (cell-based) video, and falls back to the blind stealth
 /// decoder automatically when the first frame carries no cell layout.
-fn decode(
-    tools: &video::Tools,
-    input: &Path,
-    output: &Path,
-    password: &Password,
-    options: DecodeOptions,
-) -> Result<PathBuf> {
+fn decode(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Restored> {
+    match find_and_decode(tools, input, job) {
+        Err(error) => error.downcast::<Enough>().map(|enough| enough.0),
+        done => done,
+    }
+}
+
+fn find_and_decode(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Restored> {
     file_size(input)?;
-    let is_dir = output.is_dir();
-    if !is_dir && !options.restore_name {
+    let options = &job.options;
+    if let Goal::Restore {
+        output,
+        restore_name: false,
+    } = &job.goal
+        && !output.is_dir()
+    {
         check_output(output)?;
     }
-    let dir = if is_dir { output } else { parent(output) };
     details::begin(None);
     if let Some(reader) = direct::Reader::open_file(input)? {
-        return restore_direct(reader, output, password, &options, dir, is_dir);
+        return restore_direct(reader, job);
     }
     let (width, height) = if let Some((width, height)) = options.width.zip(options.height) {
         format::validate_resolution(width, height)?;
@@ -1764,17 +1933,13 @@ fn decode(
         let video = describe(tools, input)?;
         (video.width, video.height)
     };
-    if let Some(done) = decode_direct(
-        tools, input, output, password, &options, width, height, dir, is_dir,
-    )? {
+    if let Some(done) = decode_direct(tools, input, job, width, height)? {
         return Ok(done);
     }
     // Another kind of video may show itself in the meantime.
     let (regular, online) = std::thread::scope(|scope| {
         let online = scope.spawn(|| online::detect(tools, input, width, height, true));
-        let regular = decode_regular(
-            tools, input, output, password, &options, width, height, dir, is_dir,
-        );
+        let regular = decode_regular(tools, input, job, width, height);
         (regular, online.join())
     });
     match regular {
@@ -1782,14 +1947,10 @@ fn decode(
         result => return result,
     }
     if let Ok(Ok(Some(header))) = online {
-        return decode_online(
-            tools, input, output, password, &options, header, dir, is_dir,
-        );
+        return decode_online(tools, input, job, header);
     }
     eprintln!("Not a regular file2video video; trying the stealth decoder...");
-    match decode_stealth(
-        tools, input, output, password, &options, width, height, dir, is_dir,
-    ) {
+    match decode_stealth(tools, input, job, width, height) {
         Err(error) if error.to_string().contains(stealth::NOT_STEALTH) => {
             let Some(header) = online::detect(tools, input, width, height, false)? else {
                 eprintln!(
@@ -1797,27 +1958,20 @@ fn decode(
                 );
                 return Err(error);
             };
-            decode_online(
-                tools, input, output, password, &options, header, dir, is_dir,
-            )
+            decode_online(tools, input, job, header)
         }
         result => result,
     }
 }
 
 /// Restores a file whose bytes are the pixels; `None` for other formats.
-#[allow(clippy::too_many_arguments)]
 fn decode_direct(
     tools: &video::Tools,
     input: &Path,
-    output: &Path,
-    password: &Password,
-    options: &DecodeOptions,
+    job: &Restoring,
     width: usize,
     height: usize,
-    dir: &Path,
-    is_dir: bool,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Restored>> {
     let mut process = tools.decode(input)?;
     let pipe = process
         .child
@@ -1828,17 +1982,10 @@ fn decode_direct(
     let Some(reader) = direct::Reader::open(pictures, width, height)? else {
         return Ok(None);
     };
-    restore_direct(reader, output, password, options, dir, is_dir).map(Some)
+    restore_direct(reader, job).map(Some)
 }
 
-fn restore_direct(
-    mut reader: direct::Reader,
-    output: &Path,
-    password: &Password,
-    options: &DecodeOptions,
-    dir: &Path,
-    is_dir: bool,
-) -> Result<PathBuf> {
+fn restore_direct(mut reader: direct::Reader, job: &Restoring) -> Result<Restored> {
     let (parity, words) = (reader.parity(), reader.words());
     show_contents("compact, the bytes are the pixels", parity);
     let codec = ecc::Codec::new(parity);
@@ -1847,24 +1994,17 @@ fn restore_direct(
     stream.read_exact(&mut ecc_header)?;
     let protected = ECC_SIZE as u64 + words * 255;
     let layout = Layout::parse(&ecc_header, parity, protected, true)?;
-    let (tmp, name) = decrypt_staged(stream, layout, password, dir)?;
-    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
-    publish(tmp, &destination)?;
-    Ok(destination)
+    let restored = decrypt_staged(stream, layout, job)?;
+    job.keep(restored)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_regular(
     tools: &video::Tools,
     input: &Path,
-    output: &Path,
-    password: &Password,
-    options: &DecodeOptions,
+    job: &Restoring,
     width: usize,
     height: usize,
-    dir: &Path,
-    is_dir: bool,
-) -> Result<PathBuf> {
+) -> Result<Restored> {
     let mut process = tools.decode(input)?;
     let pipe = process
         .child
@@ -1872,7 +2012,7 @@ fn decode_regular(
         .take()
         .context("missing FFmpeg stdout")?;
     let (mut frames, parity, protected) =
-        video::Source::open(video::Prefetch::new(pipe), width, height, options.block)?;
+        video::Source::open(video::Prefetch::new(pipe), width, height, job.options.block)?;
     let chroma = frames.chroma();
     let grid = frames.grid();
     let cell_bits = frames.cell_bits();
@@ -1895,26 +2035,19 @@ fn decode_regular(
     reader
         .input_mut()
         .set_frames(layout.frames(grid, cell_bits, chroma));
-    let (tmp, name) = decrypt_staged(reader, layout, password, dir)?;
+    let restored = decrypt_staged(reader, layout, job)?;
     frames.finish()?;
     process.finish()?;
-    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
-    publish(tmp, &destination)?;
-    Ok(destination)
+    job.keep(restored)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_stealth(
     tools: &video::Tools,
     input: &Path,
-    output: &Path,
-    password: &Password,
-    options: &DecodeOptions,
+    job: &Restoring,
     width: usize,
     height: usize,
-    dir: &Path,
-    is_dir: bool,
-) -> Result<PathBuf> {
+) -> Result<Restored> {
     let mut process = tools.decode(input)?;
     let pipe = process
         .child
@@ -1922,7 +2055,7 @@ fn decode_stealth(
         .take()
         .context("missing FFmpeg stdout")?;
     let mut reader = stealth::AnyReader::open(video::Prefetch::new(pipe), width, height)?;
-    reader.set_strict(options.strict);
+    reader.set_strict(job.options.strict);
     let parity = reader.parity();
     let protected = reader.protected();
     show_contents("stealth", parity);
@@ -1934,28 +2067,21 @@ fn decode_stealth(
     let mut ecc_header = [0; ECC_SIZE];
     stream.read_exact(&mut ecc_header)?;
     let layout = Layout::parse(&ecc_header, parity, protected, true)?;
-    let (tmp, name) = decrypt_staged(stream, layout, password, dir)?;
+    let restored = decrypt_staged(stream, layout, job)?;
     reader.finish()?;
     process.finish()?;
-    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
-    publish(tmp, &destination)?;
-    Ok(destination)
+    job.keep(restored)
 }
 
 /// Validates and stages the plaintext from an ECC reader; the reader must
 /// already sit at the first codeword byte. The 128-byte video header says
 /// whether the bytes that follow are still to be decrypted.
-#[allow(clippy::too_many_arguments)]
 fn decode_online(
     tools: &video::Tools,
     input: &Path,
-    output: &Path,
-    password: &Password,
-    options: &DecodeOptions,
+    job: &Restoring,
     header: online::Header,
-    dir: &Path,
-    is_dir: bool,
-) -> Result<PathBuf> {
+) -> Result<Restored> {
     eprintln!(
         "Found a video for websites, made at {}x{}.",
         header.width, header.height
@@ -1995,7 +2121,7 @@ fn decode_online(
         let mut ecc_header = [0; ECC_SIZE];
         stream.read_exact(&mut ecc_header)?;
         let layout = Layout::parse(&ecc_header, parity, header.protected(), true)?;
-        decrypt_staged(stream, layout, password, dir)
+        decrypt_staged(stream, layout, job)
     })();
     reader.report();
     if reader.broken() > 0 {
@@ -2004,12 +2130,10 @@ fn decode_online(
             reader.broken()
         );
     }
-    let (tmp, name) = restored?;
+    let restored = restored?;
     drop(reader);
     drop(process);
-    let destination = destination_for(name, output, dir, is_dir, options.restore_name)?;
-    publish(tmp, &destination)?;
-    Ok(destination)
+    job.keep(restored)
 }
 
 fn cells_text(bits: u8, chroma: bool) -> String {
@@ -2029,34 +2153,123 @@ fn show_contents(kind: &str, parity: usize) {
 fn decrypt_staged<R: ecc::Reread + Send>(
     mut reader: ecc::Reader<'_, R>,
     layout: Layout,
-    password: &Password,
-    dir: &Path,
-) -> Result<(NamedTempFile, Option<String>)> {
+    job: &Restoring,
+) -> Result<(Option<NamedTempFile>, Restored)> {
     let mut header = [0; CRYPTO_SIZE];
     reader.read_exact(&mut header)?;
     let header = crypto::Header::parse(&header, layout.encrypted - CRYPTO_SIZE as u64)?;
     details::fact(
         Group::Contents,
         "Encryption",
-        if header.sealed { "AES-256-GCM" } else { "none" },
+        &if header.sealed {
+            format!("AES-256-GCM, the key takes {}", header.kdf)
+        } else {
+            "none, anyone with the video can restore the file".to_owned()
+        },
     );
+    if matches!(job.goal, Goal::Describe) {
+        describe_payload(&mut reader, &header, job.password)?;
+        bail!(Enough(Restored::default()));
+    }
     // Ask for a password only when the video actually carries ciphertext.
     let asked = Instant::now();
     let password = if header.sealed {
-        password.get(false)?
+        job.password.get(false)?
     } else {
         Zeroizing::default()
     };
     details::pause(asked.elapsed());
-    let tmp = temporary(dir)?;
-    let mut restorer = Restorer::new(tmp.as_file().try_clone()?, header.size);
+    let dir = job.dir();
+    let (tmp, target) = match job.goal {
+        Goal::Check(None) | Goal::Describe => (None, Destination::Nothing),
+        Goal::Check(Some(path)) => (None, Destination::Compare(Original::new(path))),
+        Goal::Restore { .. } => {
+            let tmp = temporary(dir)?;
+            let file = tmp.as_file().try_clone()?;
+            (Some(tmp), Destination::File(file))
+        }
+    };
+    let restoring = tmp.is_some();
+    // An earlier job may have restored this part already.
+    let inspect = |metadata: &format::Metadata| {
+        if let Some(part) = metadata.part {
+            details::fact(Group::Contents, "Part", &part_text(&part));
+            if restoring && parts::is_waiting(dir, &part, metadata.original) {
+                bail!(Enough(Restored {
+                    path: None,
+                    name: metadata.name.map(str::to_owned),
+                    part: Some(part),
+                }));
+            }
+        }
+        Ok(())
+    };
+    let mut restorer = Restorer::new(target, header.size, Box::new(inspect));
     crypto::unseal(
         &header,
         &password,
         |out| reader.read_exact(out),
         |data| restorer.write(data),
     )?;
-    Ok((tmp, restorer.finish()?))
+    let (name, part) = restorer.finish()?;
+    let path = None;
+    Ok((tmp, Restored { path, name, part }))
+}
+
+fn part_text(part: &format::Part) -> String {
+    format!(
+        "{} of {}, of a file of {}",
+        part.index + 1,
+        part.count,
+        details::exact_size(part.total)
+    )
+}
+
+/// Shows the name and the size of the file in a video.
+fn describe_payload<R: ecc::Reread + Send>(
+    reader: &mut ecc::Reader<'_, R>,
+    header: &crypto::Header,
+    password: &Password,
+) -> Result<()> {
+    let show = |name: &str, value: &str| details::fact(Group::Contents, name, value);
+    if header.sealed && !password.is_given() {
+        show(
+            "File",
+            &format!(
+                "about {}; the name is only visible with the password",
+                details::exact_size(header.size)
+            ),
+        );
+        return Ok(());
+    }
+    let password = if header.sealed {
+        password.get(false)?
+    } else {
+        Zeroizing::default()
+    };
+    const LONGEST: u64 = (format::META_SIZE + format::MAX_NAME + 64) as u64;
+    let mut start = Zeroizing::new(vec![0; header.size.min(LONGEST) as usize]);
+    reader.read_exact(&mut start)?;
+    crypto::peek(header, &password, &mut start)?;
+    let metadata = format::parse_metadata(&start, header.size)?;
+    let Some(name) = metadata.name else {
+        ensure!(
+            !header.sealed,
+            "authentication failed: wrong password, or a video from a very old version"
+        );
+        show("File", &details::exact_size(header.size));
+        return Ok(());
+    };
+    show("File name", name);
+    show("File", &details::exact_size(metadata.original));
+    if let Some(part) = &metadata.part {
+        show("Part", &part_text(part));
+    }
+    show(
+        "Stored as",
+        &payload::stored_text(header.size, metadata.original, metadata.method),
+    );
+    Ok(())
 }
 
 fn destination_for(
@@ -2109,9 +2322,9 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
             ),
         });
     }
-    let (settings, parity, _) = options.resolve(ctx.config)?;
+    let (settings, parity) = options.resolve(ctx.config)?;
     let size = file_size(input)?;
-    let metadata = format::metadata(input, size)?.len() as u64;
+    let metadata = format::metadata(input, size, None)?.len() as u64;
     let encrypted = size
         .checked_add(metadata + CRYPTO_SIZE as u64)
         .context("input size overflow")?;
@@ -2155,11 +2368,11 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
 }
 
 fn estimate_direct(input: &Path, options: &Encoding, ctx: &Ctx) -> Result<()> {
-    let (settings, _, _) = options.resolve(ctx.config)?;
+    let (settings, _) = options.resolve(ctx.config)?;
     let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
     let parity = chosen.map_or(direct::PARITY, usize::from);
     let size = file_size(input)?;
-    let metadata = format::metadata(input, size)?.len() as u64;
+    let metadata = format::metadata(input, size, None)?.len() as u64;
     let part = payload::estimate(&mut File::open(input)?, size)?.min(1.0);
     let packed = (size as f64 * part).ceil() as u64;
     let encrypted = packed
@@ -2322,9 +2535,9 @@ fn run_matrix(
             let started = Instant::now();
             let outcome = encode(
                 &run_tools,
-                payload,
+                payload.into(),
                 &video_path,
-                password_for("file2video benchmark"),
+                &password_for("file2video benchmark"),
                 false,
                 bench,
                 &quiet,
@@ -2336,14 +2549,10 @@ fn run_matrix(
                 decode(
                     &run_tools,
                     &video_path,
-                    &restored,
-                    &password_for("file2video benchmark"),
-                    DecodeOptions {
-                        restore_name: false,
-                        width: None,
-                        height: None,
-                        block: None,
-                        strict: false,
+                    &Restoring {
+                        password: &password_for("file2video benchmark"),
+                        options: DecodeOptions::default(),
+                        goal: Goal::file(&restored),
                     },
                 )
                 .map(|_| {
@@ -2514,9 +2723,22 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
                 !settings.cells(config, gpu)
             }
         }
-        Operation::Decode { input, .. } => direct::Reader::open_file(input)?.is_some(),
+        Operation::Decode { inputs, .. } | Operation::Verify { inputs, .. } => {
+            all_direct(&parts::videos(inputs)?)?
+        }
+        Operation::Info { input, .. } => direct::Reader::open_file(input)?.is_some(),
         _ => false,
     })
+}
+
+/// Whether file2video can read all these videos without FFmpeg.
+fn all_direct(videos: &[PathBuf]) -> Result<bool> {
+    for video in videos {
+        if direct::Reader::open_file(video)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Describes a finished or given video, if possible without FFmpeg.
@@ -2585,26 +2807,38 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
 
 /// The files that a command reads or makes.
 fn files(cli: &Cli) -> Vec<&Path> {
-    let (input, output, other, password) = match &cli.command {
+    let (inputs, output, other, password): (&[PathBuf], _, _, _) = match &cli.command {
         Operation::Encode {
             input,
             output,
             stealth,
             password,
             ..
-        } => (Some(input), Some(output), stealth.as_ref(), Some(password)),
+        } => (
+            std::slice::from_ref(input),
+            Some(output),
+            stealth.as_ref(),
+            Some(password),
+        ),
         Operation::Decode {
-            input,
+            inputs,
             output,
             password,
             ..
-        } => (Some(input), Some(output), None, Some(password)),
-        Operation::Estimate { input, .. } => (Some(input), None, None, None),
-        Operation::Benchmark { input, .. } => (input.as_ref(), None, None, None),
-        Operation::Drivers => (None, None, None, None),
+        } => (inputs, Some(output), None, Some(password)),
+        Operation::Verify {
+            inputs,
+            original,
+            password,
+        } => (inputs, None, original.as_ref(), Some(password)),
+        Operation::Info { input, password } => {
+            (std::slice::from_ref(input), None, None, Some(password))
+        }
+        Operation::Estimate { input, .. } => (std::slice::from_ref(input), None, None, None),
+        Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
+        Operation::Drivers => (&[], None, None, None),
     };
     [
-        input,
         output,
         other,
         password.and_then(|password| password.password_file.as_ref()),
@@ -2613,6 +2847,7 @@ fn files(cli: &Cli) -> Vec<&Path> {
     ]
     .into_iter()
     .flatten()
+    .chain(inputs)
     .map(PathBuf::as_path)
     .chain([
         cli.config
@@ -2724,7 +2959,6 @@ fn run() -> Result<()> {
         driver::improve(&tools, false);
         worker::check()?;
     }
-    let start = Instant::now();
     match cli.command {
         Operation::Encode {
             input,
@@ -2739,81 +2973,35 @@ fn run() -> Result<()> {
             stealth_dense,
             stealth_gaps,
             stealth_no_audio,
+            split,
+            verify,
+            preview,
         } => {
-            let layer = stealth.as_deref().map(|background| StealthLayer {
-                background,
-                block: stealth_block,
-                intensity: stealth_intensity,
-                dense: stealth_dense,
-                gaps: stealth_gaps,
-                no_audio: stealth_no_audio,
-            });
-            let online = online || config.online == Some(true);
-            let frames = match layer {
-                layer if online => encode_online(
-                    &tools,
-                    &input,
-                    &output,
-                    layer,
-                    password,
-                    no_password,
-                    settings,
-                    &ctx,
-                )?,
-                Some(layer) => encode_stealth(
-                    &tools,
-                    &input,
-                    &output,
-                    layer,
-                    password,
-                    no_password,
-                    settings,
-                    &ctx,
-                )?,
-                None => encode(
-                    &tools,
-                    &input,
-                    &output,
-                    password,
-                    no_password,
-                    settings,
-                    &ctx,
-                )?,
+            let job = Making {
+                tools: &tools,
+                layer: stealth.as_deref().map(|background| StealthLayer {
+                    background,
+                    block: stealth_block,
+                    intensity: stealth_intensity,
+                    dense: stealth_dense,
+                    gaps: stealth_gaps,
+                    no_audio: stealth_no_audio,
+                }),
+                online: online || config.online == Some(true),
+                password: &password,
+                no_password,
+                settings,
+                ctx: &ctx,
             };
-            let video = describe(&tools, &output).ok();
-            details::finish(start.elapsed());
-            let video_size = fs::metadata(&output)?.len();
-            let file_size = fs::metadata(&input)?.len();
-            eprintln!(
-                "Wrote {} frames in {} in {:.2}s: {}, {:.2}x the file size.",
-                frames,
-                output.display(),
-                start.elapsed().as_secs_f64(),
-                video::size_text(video_size),
-                video_size as f64 / file_size.max(1) as f64
-            );
-            details::fact(Group::Output, "Size", &details::exact_size(video_size));
-            details::fact(
-                Group::Output,
-                "Compared",
-                &format!(
-                    "{:.2}x the size of the file",
-                    video_size as f64 / file_size.max(1) as f64
-                ),
-            );
-            if let Some(video) = video {
-                let seconds = frames as f64 / video.fps.max(1e-3);
-                details::fact(Group::Output, "Codec", &video.codec);
-                details::fact(
-                    Group::Output,
-                    "Bit rate",
-                    &details::bit_rate(video_size, seconds),
-                );
+            if preview {
+                preview::make(&job, &output)?;
+                worker::send("done", &[&output.display()]);
+            } else {
+                job.all(&input, &output, split, verify)?;
             }
-            worker::send("done", &[&output.display()]);
         }
         Operation::Decode {
-            input,
+            inputs,
             output,
             password,
             restore_name,
@@ -2821,53 +3009,42 @@ fn run() -> Result<()> {
             height,
             block_size,
         } => {
-            file_size(&input)?;
-            let video = match describe(&tools, &input) {
-                // Somebody who names the size does not need ffprobe.
-                Err(_) if width.is_some() && height.is_some() => None,
-                video => Some(video?),
-            };
-            details::file(Group::Source, &input);
-            if let Some(video) = &video {
-                details::plays(video.fps);
-                details::video(Group::Source, video, fs::metadata(&input)?.len());
-            }
-            details::runs_on_cpu();
-            let decoder = match &video {
-                _ if alone => "none needed, the pixels are the bytes".to_owned(),
-                Some(video) => format!("FFmpeg, {} in software", video.codec),
-                None => "FFmpeg, in software".to_owned(),
-            };
-            details::show("Decoder", &decoder);
-            details::step("Looking for data in the video");
-            let done = decode(
-                &tools,
-                &input,
-                &output,
-                &password,
-                DecodeOptions {
-                    restore_name,
+            let job = Restoring {
+                password: &password,
+                options: DecodeOptions {
                     width,
                     height,
                     block: block_size,
                     strict: false,
                 },
-            );
-            details::repaired();
-            let done = done?;
-            eprintln!(
-                "Restored {} in {:.2}s.",
-                done.display(),
-                start.elapsed().as_secs_f64()
-            );
-            details::file(Group::Restored, &done);
-            details::fact(
-                Group::Restored,
-                "Check",
-                "passed, every byte is the same as in the original",
-            );
-            details::finish(start.elapsed());
-            worker::send("done", &[&done.display()]);
+                goal: Goal::Restore {
+                    output: &output,
+                    restore_name,
+                },
+            };
+            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+        }
+        Operation::Verify {
+            inputs,
+            original,
+            password,
+        } => {
+            let job = Restoring {
+                password: &password,
+                options: DecodeOptions::default(),
+                goal: Goal::Check(original.as_deref()),
+            };
+            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+        }
+        Operation::Info { input, password } => {
+            details::to_stdout();
+            let job = Restoring {
+                password: &password,
+                options: DecodeOptions::default(),
+                goal: Goal::Describe,
+            };
+            restore_one(&tools, &input, &job)?;
+            worker::send("done", &[&input.display()]);
         }
         Operation::Drivers => unreachable!("handled above"),
         Operation::Estimate { input, settings } => estimate(&tools, &input, settings, &ctx)?,
@@ -2877,6 +3054,315 @@ fn run() -> Result<()> {
             settings,
         } => benchmark(&tools, input, size, settings, &ctx)?,
     }
+    Ok(())
+}
+
+/// How to make the videos of a file.
+struct Making<'a> {
+    tools: &'a video::Tools,
+    layer: Option<StealthLayer<'a>>,
+    online: bool,
+    password: &'a Password,
+    no_password: bool,
+    settings: Encoding,
+    ctx: &'a Ctx<'a>,
+}
+
+impl Making<'_> {
+    /// Makes one video, and returns the number of frames.
+    fn one(&self, source: Source, output: &Path) -> Result<u64> {
+        let settings = self.settings.clone();
+        let (tools, password, ctx) = (self.tools, self.password, self.ctx);
+        let open = self.no_password;
+        match self.layer {
+            layer if self.online => {
+                encode_online(tools, source, output, layer, password, open, settings, ctx)
+            }
+            Some(layer) => {
+                encode_stealth(tools, source, output, layer, password, open, settings, ctx)
+            }
+            None => encode(tools, source, output, password, open, settings, ctx),
+        }
+    }
+
+    /// The largest part of a file that may go into one video.
+    fn part_size(&self, split: Split) -> Result<u64> {
+        // A little less than YouTube accepts.
+        const SECONDS: u64 = online::LONGEST - 600;
+        match split {
+            Split::Size(size) => Ok(size),
+            Split::YouTube => {
+                ensure!(
+                    self.online,
+                    "--split youtube only works with --online; YouTube destroys the data in other videos"
+                );
+                let config = self.ctx.config;
+                let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
+                header.check()?;
+                let room = header.room(fps, self.settings.any_size(config), SECONDS);
+                ensure!(room > 0, "nothing fits in a video with these settings");
+                Ok(room)
+            }
+        }
+    }
+
+    /// Makes all videos of a file. Videos that an earlier job finished stay.
+    fn all(&self, input: &Path, output: &Path, split: Option<Split>, verify: bool) -> Result<()> {
+        file_size(input)?;
+        let split = split
+            .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
+            .transpose()?;
+        // Without a split there is nothing to remember.
+        let password = match split {
+            Some(_) if !self.no_password => Some(self.password.get(true)?),
+            _ => None,
+        };
+        let password = password.as_ref().map(|password| password.as_slice());
+        let mut plan = parts::Plan::new(input, output, split, password)?;
+        let count = plan.count();
+        for index in 0..count {
+            let path = plan.path(index);
+            if count > 1 {
+                worker::send("item", &[&(index + 1), &count, &path.display()]);
+            }
+            if plan.is_done(index) {
+                eprintln!(
+                    "{} was made earlier{}.",
+                    path.display(),
+                    if path.exists() {
+                        ""
+                    } else {
+                        ", and is no longer there"
+                    }
+                );
+                continue;
+            }
+            worker::check()?;
+            let source = Source {
+                path: input,
+                part: plan.part(index),
+            };
+            // The computer stopped after the video was ready, but before that
+            // was written down.
+            if count > 1 && path.exists() && self.verify(source, &path).is_ok() {
+                plan.done(index)?;
+                continue;
+            }
+            self.report(source, &path)?;
+            if verify {
+                details::step("Reading the video back");
+                if let Err(error) = self.verify(source, &path) {
+                    // It was made a moment ago, and is of no use to anybody.
+                    let _ = fs::remove_file(&path);
+                    if worker::cancelled() {
+                        return Err(error);
+                    }
+                    return Err(error.context(
+                        "the new video does not give the file back, and was removed; keep the file",
+                    ));
+                }
+                eprintln!("Checked: the video gives exactly the same bytes back.");
+                details::fact(
+                    Group::Result,
+                    "Checked",
+                    "read back, every byte is the same as in your file",
+                );
+            }
+            plan.done(index)?;
+            worker::send("done", &[&path.display()]);
+        }
+        Ok(())
+    }
+
+    /// Reads a video back and compares it with the file.
+    fn verify(&self, source: Source, video: &Path) -> Result<()> {
+        let job = Restoring {
+            password: self.password,
+            options: DecodeOptions::default(),
+            goal: Goal::Check(Some(source.path)),
+        };
+        let restored = decode(self.tools, video, &job)?;
+        ensure!(
+            restored.part == source.part.map(|(part, _)| part),
+            "the video contains another part of the file"
+        );
+        Ok(())
+    }
+
+    /// Makes one video and tells about it.
+    fn report(&self, source: Source, output: &Path) -> Result<()> {
+        let start = Instant::now();
+        let frames = self.one(source, output)?;
+        let video = describe(self.tools, output).ok();
+        details::finish(start.elapsed());
+        let video_size = fs::metadata(output)?.len();
+        let compared = video_size as f64 / source.size()?.max(1) as f64;
+        eprintln!(
+            "Wrote {frames} frames in {} in {:.2}s: {}, {compared:.2}x the {} size.",
+            output.display(),
+            start.elapsed().as_secs_f64(),
+            video::size_text(video_size),
+            if source.part.is_some() {
+                "part"
+            } else {
+                "file"
+            },
+        );
+        details::fact(Group::Output, "Size", &details::exact_size(video_size));
+        details::fact(
+            Group::Output,
+            "Compared",
+            &format!("{compared:.2}x the size of the file"),
+        );
+        if let Some(video) = video {
+            let seconds = frames as f64 / video.fps.max(1e-3);
+            details::fact(Group::Output, "Codec", &video.codec);
+            details::fact(
+                Group::Output,
+                "Bit rate",
+                &details::bit_rate(video_size, seconds),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Reads one video and tells about it.
+fn restore_one(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Restored> {
+    let start = Instant::now();
+    file_size(input)?;
+    let sized = job.options.width.is_some() && job.options.height.is_some();
+    let video = match describe(tools, input) {
+        // Somebody who names the size does not need ffprobe.
+        Err(_) if sized => None,
+        video => Some(video?),
+    };
+    details::file(Group::Source, input);
+    if let Some(video) = &video {
+        details::plays(video.fps);
+        details::video(Group::Source, video, fs::metadata(input)?.len());
+    }
+    if matches!(job.goal, Goal::Describe) {
+        details::step("Looking for data in the video");
+        return decode(tools, input, job);
+    }
+    details::runs_on_cpu();
+    let direct = direct::Reader::open_file(input)?.is_some();
+    let decoder = match &video {
+        _ if direct => "none needed, the pixels are the bytes".to_owned(),
+        Some(video) => format!("FFmpeg, {} in software", video.codec),
+        None => "FFmpeg, in software".to_owned(),
+    };
+    details::show("Decoder", &decoder);
+    details::step("Looking for data in the video");
+    let restored = decode(tools, input, job);
+    details::repaired();
+    let restored = restored?;
+    let seconds = start.elapsed().as_secs_f64();
+    let checked = match (&job.goal, &restored) {
+        (Goal::Check(original), _) => {
+            eprintln!(
+                "{} is healthy, checked in {seconds:.2}s{}.",
+                input.display(),
+                if original.is_some() {
+                    ": every byte is the same as in the file"
+                } else {
+                    ""
+                }
+            );
+            match original {
+                Some(_) => "passed, every byte is the same as in the file",
+                None => "passed, the video can be restored",
+            }
+        }
+        (
+            _,
+            Restored {
+                path: Some(path), ..
+            },
+        ) => {
+            eprintln!("Restored {} in {seconds:.2}s.", path.display());
+            details::file(Group::Restored, path);
+            "passed, every byte is the same as in the original"
+        }
+        (_, Restored { part, .. }) => {
+            if let Some(part) = part {
+                eprintln!(
+                    "Restored part {} of {} in {seconds:.2}s.",
+                    part.index + 1,
+                    part.count
+                );
+            }
+            "passed, every byte of this part is the same as in the original"
+        }
+    };
+    details::fact(Group::Restored, "Check", checked);
+    details::finish(start.elapsed());
+    Ok(restored)
+}
+
+/// Restores or checks videos in any order, and puts parts together.
+fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Result<()> {
+    let mut problems = Vec::new();
+    // One part of every file that is not complete yet.
+    let mut sets: Vec<(format::Part, Option<String>)> = Vec::new();
+    for (index, video) in videos.iter().enumerate() {
+        if videos.len() > 1 {
+            worker::send("item", &[&(index + 1), &videos.len(), &video.display()]);
+            eprintln!(
+                "Video {} of {}: {}",
+                index + 1,
+                videos.len(),
+                video.display()
+            );
+        }
+        let restored = match restore_one(tools, video, job) {
+            Ok(restored) => restored,
+            // The others may still work.
+            Err(error) if videos.len() > 1 && !worker::cancelled() => {
+                eprintln!("{}: {error:#}", video.display());
+                problems.push(format!("{}: {error:#}", video.display()));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let path = match (&job.goal, restored.part) {
+            (Goal::Restore { .. }, None) => restored.path,
+            (Goal::Restore { .. }, Some(part)) => {
+                sets.retain(|(other, _)| other.set != part.set);
+                if parts::missing(job.dir(), &part).is_empty() {
+                    details::step("Putting the parts together");
+                    let whole = parts::join(job.dir(), &part)?;
+                    let path = job.publish(whole, restored.name)?;
+                    eprintln!("Restored {} from {} parts.", path.display(), part.count);
+                    details::file(Group::Restored, &path);
+                    Some(path)
+                } else {
+                    sets.push((part, restored.name));
+                    None
+                }
+            }
+            _ => Some(video.clone()),
+        };
+        if let Some(path) = path {
+            worker::send("done", &[&path.display()]);
+        }
+    }
+    for (part, name) in sets {
+        let missing = parts::missing(job.dir(), &part);
+        problems.push(format!(
+            "{} is not complete: the {} (of {}) must still be restored. The other parts are restored and wait in {}; restore the missing {} to the same folder to finish",
+            name.as_deref().unwrap_or("the file"),
+            match missing.len() {
+                1 => format!("video of part {}", missing[0]),
+                _ => format!("videos of parts {}", parts::list(&missing)),
+            },
+            part.count,
+            job.dir().display(),
+            if missing.len() == 1 { "video" } else { "videos" },
+        ));
+    }
+    ensure!(problems.is_empty(), "{}", problems.join("; "));
     Ok(())
 }
 

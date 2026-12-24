@@ -21,6 +21,15 @@ pub struct Question {
     pub detail: String,
 }
 
+/// Which of several videos the job is busy with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// Counts from one.
+    pub number: u32,
+    pub count: u32,
+    pub path: PathBuf,
+}
+
 /// How far the job is.
 #[derive(Clone, Debug, PartialEq)]
 struct Frames {
@@ -44,6 +53,8 @@ enum Event {
     },
     Ask(Question),
     Installing(bool),
+    /// One of several videos of this job.
+    Item(Item),
     Done(PathBuf),
     Log(String),
     Closed,
@@ -83,6 +94,11 @@ fn parse(line: &str) -> Event {
             }),
             "install" => Event::Installing(true),
             "installed" => Event::Installing(false),
+            "item" => Event::Item(Item {
+                number: fields.next()?.parse().ok()?,
+                count: fields.next()?.parse().ok()?,
+                path: PathBuf::from(unescape(fields.next()?)),
+            }),
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
@@ -122,12 +138,15 @@ pub type Details = Vec<Detail>;
 
 pub enum Outcome {
     Done {
-        path: PathBuf,
+        /// The new files; videos when nothing was made.
+        paths: Vec<PathBuf>,
         details: Details,
     },
     Cancelled,
     Failed {
         message: String,
+        /// What was ready before it failed.
+        paths: Vec<PathBuf>,
         log: String,
         details: Details,
     },
@@ -143,7 +162,10 @@ pub struct Job {
     /// Stopping a package manager halfway can damage the system.
     installing: bool,
     first_frame: Option<(Instant, u64)>,
-    done: Option<PathBuf>,
+    item: Option<Item>,
+    /// Spent time on something else than the video itself.
+    slowed: bool,
+    done: Vec<PathBuf>,
     details: Details,
     live: Vec<(String, String)>,
     started: Instant,
@@ -210,7 +232,9 @@ impl Job {
             question: None,
             installing: false,
             first_frame: None,
-            done: None,
+            item: None,
+            slowed: false,
+            done: Vec::new(),
             details: Vec::new(),
             live: Vec::new(),
             started: Instant::now(),
@@ -221,6 +245,15 @@ impl Job {
 
     pub fn stage(&self) -> &Stage {
         &self.stage
+    }
+
+    pub fn item(&self) -> Option<&Item> {
+        self.item.as_ref()
+    }
+
+    /// How long the work took, if that says something about the next time.
+    pub fn typical(&self) -> Option<Duration> {
+        (!self.slowed).then(|| self.running())
     }
 
     pub fn details(&self) -> &Details {
@@ -272,9 +305,10 @@ impl Job {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Closed => return Some(self.finish()),
-                Event::Done(path) => self.done = Some(path),
+                Event::Done(path) => self.done.push(path),
                 Event::Log(line) => self.log.push(line),
                 Event::Installing(active) => {
+                    self.slowed = true;
                     self.installing = active;
                     if self.cancelled.is_none() {
                         self.stage = if active {
@@ -285,9 +319,22 @@ impl Job {
                     }
                 }
                 _ if self.cancelled.is_some() => {}
-                Event::Ask(question) => self.question = Some(question),
-                Event::Downloading { bytes } => self.stage = Stage::Downloading { bytes },
+                Event::Item(item) => {
+                    // The next video takes its own time.
+                    self.first_frame = None;
+                    self.stage = Stage::Preparing("Preparing".to_owned());
+                    self.item = Some(item);
+                }
+                Event::Ask(question) => {
+                    self.slowed = true;
+                    self.question = Some(question);
+                }
+                Event::Downloading { bytes } => {
+                    self.slowed = true;
+                    self.stage = Stage::Downloading { bytes };
+                }
                 Event::Measuring { step, steps } => {
+                    self.slowed = true;
                     self.stage = Stage::Measuring { step, steps };
                 }
                 Event::Detail(detail) => {
@@ -300,7 +347,10 @@ impl Job {
                     }
                 }
                 Event::Live(rows) => self.live = rows,
-                Event::Step(text) => self.stage = Stage::Preparing(text),
+                Event::Step(text) => {
+                    self.first_frame = None;
+                    self.stage = Stage::Preparing(text);
+                }
                 Event::Frames(frames) => self.frames(frames),
             }
         }
@@ -331,12 +381,12 @@ impl Job {
         self.stdin = None;
         let details = std::mem::take(&mut self.details);
         let succeeded = self.child.wait().is_ok_and(|status| status.success());
-        match self.done.take() {
-            Some(path) if succeeded => {
-                return Outcome::Done { path, details };
-            }
-            _ if self.cancelled.is_some() => return Outcome::Cancelled,
-            _ => {}
+        let paths = std::mem::take(&mut self.done);
+        if succeeded && !paths.is_empty() {
+            return Outcome::Done { paths, details };
+        }
+        if self.cancelled.is_some() {
+            return Outcome::Cancelled;
         }
         let message = self
             .log
@@ -347,6 +397,7 @@ impl Job {
             .to_owned();
         Outcome::Failed {
             message,
+            paths,
             log: self.log.join("\n"),
             details,
         }
@@ -355,7 +406,7 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
-    use super::{Detail, Event, Frames, Question, parse};
+    use super::{Detail, Event, Frames, Item, Question, parse};
     use std::path::PathBuf;
 
     #[test]
@@ -396,6 +447,14 @@ mod tests {
             Event::Ask(Question {
                 title: "Install it?".into(),
                 detail: "one\ntwo".into()
+            })
+        );
+        assert_eq!(
+            parse("@item\t2\t5\t/tmp/b.mp4"),
+            Event::Item(Item {
+                number: 2,
+                count: 5,
+                path: "/tmp/b.mp4".into()
             })
         );
         assert_eq!(

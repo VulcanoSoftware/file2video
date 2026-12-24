@@ -222,6 +222,20 @@ impl Header {
         }
     }
 
+    /// How many bytes of a file certainly fit in a video of `seconds`.
+    pub fn room(mut self, fps: u8, any_size: bool, seconds: u64) -> u64 {
+        // A video this long gets the largest pictures.
+        self.words = u32::MAX;
+        if any_size {
+            self.shorten(fps);
+        }
+        let pictures = seconds * u64::from(fps) / u64::from(self.hold);
+        let bytes = pictures / GROUP as u64 * self.group_bytes() as u64;
+        let words = bytes / ecc::WORD as u64;
+        let extra = format::ECC_SIZE + format::CRYPTO_SIZE + format::META_SIZE + format::MAX_NAME;
+        (words * (ecc::WORD as u64 - u64::from(self.parity))).saturating_sub(extra as u64 + 100)
+    }
+
     /// The video for a file of `size` bytes, when nothing is chosen.
     pub fn usual(size: u64, plain: bool) -> Result<Self> {
         let layout = Layout::compact(size + format::CRYPTO_SIZE as u64, usize::from(PARITY))?;

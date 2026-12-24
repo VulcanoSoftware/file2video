@@ -190,8 +190,8 @@ fps = 30
     </div>
     <div class="row">
       <div>
-        <label for="pbkdf2_iterations"><b>pbkdf2_iterations</b> — PBKDF2-HMAC-SHA256 rounds (min 600000 recommended)</label>
-        <input type="number" id="pbkdf2_iterations" placeholder="600000" min="1" step="1">
+        <label for="pbkdf2_iterations"><b>pbkdf2_iterations</b> — use PBKDF2 with this many rounds instead of Argon2id (600000 or more recommended)</label>
+        <input type="number" id="pbkdf2_iterations" placeholder="Argon2id" min="1" step="1">
       </div>
       <div>
         <label for="threads"><b>threads</b> — thread limit, 0 = automatic</label>
@@ -268,11 +268,11 @@ fps = 30
     </div>
     <div class="note">
       <b>Encryption.</b> Video files are encrypted with a password (AES-GCM +
-      PBKDF2) unless you encode with <b>--no-password</b>; the videos travel
+      Argon2id) unless you encode with <b>--no-password</b>; the videos travel
       through YouTube and other platforms and should stay private. There is deliberately
       no <b>password =</b> value in this file, so passwords never end up on disk by
-      accident. Tuning the work factor with <b>pbkdf2_iterations</b> is the supported
-      way to make encoding cheaper or stronger.
+      accident. <b>pbkdf2_iterations</b> replaces
+      Argon2id by PBKDF2 with that many rounds.
     </div>
   </section>
 
@@ -422,6 +422,26 @@ fps = 30
         </div>
       </fieldset>
       <fieldset>
+        <legend>Large files</legend>
+        <div class="flags">
+          <div>
+            <label for="b-split"><b>--split</b> &#8212; spread the file over several videos; the same command continues after an interruption</label>
+            <select id="b-split">
+              <option value="">one video</option>
+              <option value="youtube">as much as YouTube accepts (with --online)</option>
+              <option value="500MB">500 MB per video</option>
+              <option value="1GB">1 GB per video</option>
+              <option value="4GB">4 GB per video</option>
+              <option value="10GB">10 GB per video</option>
+            </select>
+          </div>
+          <div class="check">
+            <input type="checkbox" id="b-verify">
+            <span><b>--verify</b> &#8212; read the video back and compare it with the file, so that the file can be deleted safely</span>
+          </div>
+        </div>
+      </fieldset>
+      <fieldset>
         <legend>Security</legend>
         <div class="flags">
           <div class="check">
@@ -437,8 +457,8 @@ fps = 30
             <input type="text" id="b-password-file" placeholder="C:\secrets\pass.txt">
           </div>
           <div>
-            <label for="b-pbkdf2"><b>--pbkdf2-iterations</b> &#8212; KDF rounds (default 600000)</label>
-            <input type="number" id="b-pbkdf2" placeholder="600000" min="1" step="1">
+            <label for="b-pbkdf2"><b>--pbkdf2-iterations</b> &#8212; PBKDF2 with this many rounds instead of Argon2id</label>
+            <input type="number" id="b-pbkdf2" placeholder="Argon2id" min="1" step="1">
           </div>
         </div>
       </fieldset>

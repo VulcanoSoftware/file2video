@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 aes = { version = "0.8", features = ["zeroize"] }
 anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4.5", features = ["derive"] }
 # The window; the renderer is chosen per platform below.
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts"] }
@@ -24,6 +25,7 @@ sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
 zeroize = "1"
+zxcvbn = { version = "3", default-features = false }
 zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
 ppmd-rust = "1.6"
 liblzma = { version = "0.4", features = ["static"] }

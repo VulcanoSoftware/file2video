@@ -11,12 +11,120 @@ use std::io::{self, Read};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::format::{CRYPTO_SIZE, MAX_GCM, MAX_KDF, u32_at, u64_at};
+use crate::format::{CRYPTO_SIZE, MAX_GCM, MAX_KDF, u16_at, u32_at, u64_at};
 
 const BLOCK: usize = 16;
 
+/// How a password becomes a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kdf {
+    /// With the number of rounds. Older versions only know this one.
+    Pbkdf2(u32),
+    /// Needs much memory for every guess, which makes guessing with graphics
+    /// cards expensive.
+    Argon2 {
+        mebibytes: u16,
+        passes: u8,
+        lanes: u8,
+    },
+}
+
+impl Kdf {
+    pub const ARGON2: Self = Self::Argon2 {
+        mebibytes: 256,
+        passes: 3,
+        lanes: 4,
+    };
+
+    /// Refuses numbers that would keep a computer busy for hours.
+    fn check(self) -> Result<Self> {
+        match self {
+            Self::Pbkdf2(rounds) => {
+                ensure!((1..=MAX_KDF).contains(&rounds), "invalid PBKDF2 iterations")
+            }
+            Self::Argon2 {
+                mebibytes,
+                passes,
+                lanes,
+            } => ensure!(
+                (1..=2048).contains(&mebibytes)
+                    && (1..=32).contains(&passes)
+                    && (1..=16).contains(&lanes),
+                "invalid Argon2 settings"
+            ),
+        }
+        Ok(self)
+    }
+
+    fn bytes(self) -> [u8; 4] {
+        match self {
+            Self::Pbkdf2(rounds) => rounds.to_be_bytes(),
+            Self::Argon2 {
+                mebibytes,
+                passes,
+                lanes,
+            } => {
+                let [high, low] = mebibytes.to_be_bytes();
+                [high, low, passes, lanes]
+            }
+        }
+    }
+
+    /// Makes the key.
+    pub fn derive(self, password: &[u8], salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        match self {
+            Self::Pbkdf2(rounds) => {
+                pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, rounds, &mut *key);
+            }
+            Self::Argon2 {
+                mebibytes,
+                passes,
+                lanes,
+            } => {
+                let failed = |error| anyhow::anyhow!("Argon2: {error}");
+                let memory = u32::from(mebibytes) * 1024;
+                let settings = argon2::Params::new(memory, passes.into(), lanes.into(), Some(32))
+                    .map_err(failed)?;
+                argon2::Argon2::new(
+                    argon2::Algorithm::Argon2id,
+                    argon2::Version::V0x13,
+                    settings,
+                )
+                .hash_password_into(password, salt, &mut *key)
+                .map_err(failed)?;
+            }
+        }
+        Ok(key)
+    }
+}
+
+impl std::fmt::Display for Kdf {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Pbkdf2(rounds) => write!(
+                f,
+                "{} rounds of PBKDF2",
+                crate::details::count(u64::from(*rounds))
+            ),
+            Self::Argon2 {
+                mebibytes, passes, ..
+            } => write!(
+                f,
+                "{mebibytes} MB of memory and {passes} rounds of Argon2id"
+            ),
+        }
+    }
+}
+
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut out = [0; N];
+    getrandom::fill(&mut out).map_err(|error| anyhow::anyhow!("random numbers: {error}"))?;
+    Ok(out)
+}
+
 pub struct Header {
-    pub iterations: u32,
+    pub kdf: Kdf,
     pub salt: [u8; 16],
     pub nonce: [u8; 12],
     pub size: u64,
@@ -31,20 +139,12 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn new(iterations: u32, size: u64) -> Result<Self> {
-        ensure!(
-            (1..=MAX_KDF).contains(&iterations),
-            "invalid PBKDF2 iterations"
-        );
+    pub fn new(kdf: Kdf, size: u64) -> Result<Self> {
         ensure!(size <= MAX_GCM, "file exceeds the AES-GCM size limit");
-        let mut salt = [0u8; 16];
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("random salt: {e}"))?;
-        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
         Ok(Self {
-            iterations,
-            salt,
-            nonce,
+            kdf: kdf.check()?,
+            salt: random()?,
+            nonce: random()?,
             size,
             tag: [0; 16],
             hash: [0; 32],
@@ -59,7 +159,7 @@ impl Header {
     pub fn plain(size: u64) -> Result<Self> {
         ensure!(size <= MAX_GCM, "file exceeds the AES-GCM size limit");
         Ok(Self {
-            iterations: 0,
+            kdf: Kdf::Pbkdf2(0),
             salt: [0; 16],
             nonce: [0; 12],
             size,
@@ -72,12 +172,13 @@ impl Header {
 
     pub fn bytes(&self) -> [u8; CRYPTO_SIZE] {
         let mut out = [0u8; CRYPTO_SIZE];
-        out[..9].copy_from_slice(match (self.sealed, self.scrambled) {
-            (true, _) => b"CFVLT001\x01",
-            (false, true) => b"CFVLT001\x02",
-            (false, false) => b"CFVLT001\x00",
+        out[..9].copy_from_slice(match (self.sealed, self.scrambled, self.kdf) {
+            (true, _, Kdf::Pbkdf2(_)) => b"CFVLT001\x01",
+            (true, _, Kdf::Argon2 { .. }) => b"CFVLT001\x03",
+            (false, true, _) => b"CFVLT001\x02",
+            (false, false, _) => b"CFVLT001\x00",
         });
-        out[12..16].copy_from_slice(&self.iterations.to_be_bytes());
+        out[12..16].copy_from_slice(&self.kdf.bytes());
         out[16..32].copy_from_slice(&self.salt);
         out[32..44].copy_from_slice(&self.nonce);
         out[44..60].copy_from_slice(&self.tag);
@@ -88,24 +189,28 @@ impl Header {
 
     pub fn parse(bytes: &[u8; CRYPTO_SIZE], size: u64) -> Result<Self> {
         let (sealed, scrambled) = match &bytes[..9] {
-            b"CFVLT001\x01" => (true, false),
+            b"CFVLT001\x01" | b"CFVLT001\x03" => (true, false),
             b"CFVLT001\x02" => (false, true),
             b"CFVLT001\x00" => (false, false),
             _ => bail!("invalid encryption header"),
         };
-        let iterations = u32_at(bytes, 12);
+        let kdf = match bytes[8] {
+            3 => Kdf::Argon2 {
+                mebibytes: u16_at(bytes, 12),
+                passes: bytes[14],
+                lanes: bytes[15],
+            },
+            _ => Kdf::Pbkdf2(u32_at(bytes, 12)),
+        };
         if sealed {
-            ensure!(
-                (1..=MAX_KDF).contains(&iterations),
-                "invalid PBKDF2 iterations"
-            );
+            kdf.check()?;
         }
         ensure!(
             size <= MAX_GCM && u64_at(bytes, 60) == size,
             "invalid ciphertext length"
         );
         Ok(Self {
-            iterations,
+            kdf,
             salt: bytes[16..32].try_into().unwrap(),
             nonce: bytes[32..44].try_into().unwrap(),
             size,
@@ -193,20 +298,19 @@ struct Work {
 
 impl Work {
     /// `password` is only used when the header says that there is one.
-    fn new(header: &Header, password: &[u8]) -> Self {
+    fn new(header: &Header, password: &[u8]) -> Result<Self> {
         if header.sealed {
-            let mut key = Zeroizing::new([0u8; 32]);
-            pbkdf2::pbkdf2_hmac::<Sha256>(password, &header.salt, header.iterations, &mut *key);
-            return Self::with_key(header.nonce, header.size, &key);
+            let key = header.kdf.derive(password, &header.salt)?;
+            return Ok(Self::with_key(header.nonce, header.size, &key));
         }
-        Self {
+        Ok(Self {
             cipher: header.scrambled.then(|| Cipher {
                 aes: Aes256::new(SCRAMBLE_KEY.into()),
                 start: [0; BLOCK],
             }),
             tag: None,
             digest: Sha256::new(),
-        }
+        })
     }
 
     fn with_key(nonce: [u8; 12], size: u64, key: &[u8; 32]) -> Self {
@@ -279,13 +383,13 @@ pub struct Sealer<R> {
 }
 
 impl<R: Read + Send> Sealer<R> {
-    /// `password` comes with the number of PBKDF2 iterations.
-    pub fn new(source: R, size: u64, password: Option<(&[u8], u32)>) -> Result<Self> {
+    /// `password` comes with the way to make a key of it.
+    pub fn new(source: R, size: u64, password: Option<(&[u8], Kdf)>) -> Result<Self> {
         let (header, password) = match password {
-            Some((password, iterations)) => (Header::new(iterations, size)?, password),
+            Some((password, kdf)) => (Header::new(kdf, size)?, password),
             None => (Header::plain(size)?, &[][..]),
         };
-        let work = Work::new(&header, password);
+        let work = Work::new(&header, password)?;
         let mut sealer = Self {
             source,
             header,
@@ -399,6 +503,15 @@ impl<R: Read + Send> Read for Sealer<R> {
     }
 }
 
+/// The original first bytes of a file, which nothing checked yet. `start` is
+/// how they are in the video.
+pub fn peek(header: &Header, password: &[u8], start: &mut [u8]) -> Result<()> {
+    if let Some(cipher) = Work::new(header, password)?.cipher {
+        cipher.apply(0, start);
+    }
+    Ok(())
+}
+
 /// Gives the original bytes of a video to `write` and checks them. Only when
 /// this succeeds, the bytes can be trusted.
 pub fn unseal(
@@ -407,7 +520,7 @@ pub fn unseal(
     mut read: impl FnMut(&mut [u8]) -> Result<()> + Send,
     mut write: impl FnMut(&[u8]) -> Result<()> + Send,
 ) -> Result<()> {
-    let mut work = Work::new(header, password);
+    let mut work = Work::new(header, password)?;
     let mut left = header.size;
     let mut offset = 0;
     let mut chunks: [Zeroizing<Vec<u8>>; 3] = Default::default();
@@ -479,7 +592,7 @@ mod tests {
         assert_eq!(parsed.size, 12321);
         assert_eq!(parsed.hash, [7; 32]);
         // The encrypted magic and any other lead-in stay valid only as-is.
-        let sealed = Header::new(MAX_KDF, 12321)?;
+        let sealed = Header::new(Kdf::Pbkdf2(MAX_KDF), 12321)?;
         assert_eq!(&sealed.bytes()[..8], b"CFVLT001");
         assert_eq!(sealed.bytes()[8], 1);
         let mut damaged = sealed.bytes();
@@ -489,7 +602,7 @@ mod tests {
     }
 
     /// Seals and unseals, and gives the header with the stored bytes.
-    fn round_trip(plain: &[u8], password: Option<(&[u8], u32)>) -> Result<(Header, Vec<u8>)> {
+    fn round_trip(plain: &[u8], password: Option<(&[u8], Kdf)>) -> Result<(Header, Vec<u8>)> {
         let mut sealer = Sealer::new(plain, plain.len() as u64, password)?;
         let mut stored = Vec::new();
         sealer.read_to_end(&mut stored)?;
@@ -550,7 +663,7 @@ mod tests {
             2 * whole + 7,
         ] {
             let plain: Vec<u8> = (0..n).map(|i| (i * 113) as u8).collect();
-            let (header, stored) = round_trip(&plain, Some((b"secret", 2)))?;
+            let (header, stored) = round_trip(&plain, Some((b"secret", Kdf::Pbkdf2(2))))?;
             let mut key = [0; 32];
             pbkdf2::pbkdf2_hmac::<Sha256>(b"secret", &header.salt, 2, &mut key);
             let mut expected = plain.clone();
@@ -562,6 +675,29 @@ mod tests {
             assert_eq!(header.hash.as_slice(), Sha256::digest(&plain).as_slice());
             assert!(restore(&header, &stored, b"Secret").is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn argon2_passwords_are_checked_and_the_costs_are_limited() -> Result<()> {
+        let kdf = Kdf::Argon2 {
+            mebibytes: 1,
+            passes: 2,
+            lanes: 2,
+        };
+        let (header, stored) = round_trip(b"hello", Some((b"secret", kdf)))?;
+        assert!(restore(&header, &stored, b"Secret").is_err());
+        let bytes = header.bytes();
+        assert_eq!(bytes[8], 3);
+        let parsed = Header::parse(&bytes, 5)?;
+        assert_eq!(parsed.kdf, kdf);
+        assert_eq!(restore(&parsed, &stored, b"secret")?, b"hello");
+        for (at, value) in [(12, 255), (14, 0), (14, 99), (15, 0), (15, 99)] {
+            let mut wrong = bytes;
+            wrong[at] = value;
+            assert!(Header::parse(&wrong, 5).is_err());
+        }
+        assert!(Kdf::ARGON2.check().is_ok());
         Ok(())
     }
 

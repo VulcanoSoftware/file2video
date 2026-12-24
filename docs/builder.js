@@ -320,7 +320,7 @@
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Split the file, or leave out --online when no website has to compress the video.");
+      if (frames / fps > 12 * 3600 && !bVal("b-split")) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);
@@ -442,7 +442,15 @@
     return /\s/.test(value) ? '"' + value.replace(/"/g, '\\"') + '"' : value;
   }
 
+  const UNITS = { MB: 2 ** 20, GB: 2 ** 30 };
+  // How many videos --split makes; one when the size of the file is unknown.
+  function partCount(split) {
+    const each = parseInt(split, 10) * UNITS[split.slice(-2)];
+    return Math.max(1, Math.ceil((bNum("b-source-size") || 0) / each));
+  }
+
   function renderCommand() {
+    const split = bVal("b-split") === "youtube" && !bEl("b-online").checked ? "" : bVal("b-split");
     const parts = ["file2video", "encode"];
     const src = sourceFile ? sourceFile.name : (bVal("b-source-name") || "input.bin");
     let out = bVal("b-output");
@@ -475,6 +483,8 @@
     if (bNum("b-crf") !== null) parts.push("--crf " + bNum("b-crf"));
     if (bVal("b-preset")) parts.push("--preset " + bVal("b-preset"));
     if (bNum("b-ecc") !== null) parts.push("--ecc-symbols " + bNum("b-ecc"));
+    if (split) parts.push("--split " + split);
+    if (bEl("b-verify").checked) parts.push("--verify");
     if (bNum("b-pbkdf2") !== null) parts.push("--pbkdf2-iterations " + bNum("b-pbkdf2"));
     if (bVal("b-gpu")) parts.push("--gpu " + bVal("b-gpu"));
     if (bNum("b-threads") !== null) parts.push("--threads " + bNum("b-threads"));
@@ -487,8 +497,16 @@
     } else if (bVal("b-password")) {
       parts.push("--password", quoteArg(bVal("b-password")));
     }
-    const decode = "file2video decode " + quoteArg(out) + " " + quoteArg(src) +
-      (bEl("b-no-password").checked ? "" : "   # asks for the password");
+    // The other parts are found when they are next to the first one.
+    const count = split && split !== "youtube" ? partCount(split) : 1;
+    const dot = out.lastIndexOf(".");
+    const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
+    const number = "1".padStart(String(count).length, "0");
+    const video = count > 1 ? out.slice(0, end) + ".part" + number + "of" + count + out.slice(end) : out;
+    const decode = "file2video decode " + quoteArg(video) + " " + quoteArg(src) +
+      (bEl("b-no-password").checked ? "" : "   # asks for the password") +
+      (split === "youtube" ? "\n# in several videos: give the name of one, such as " +
+        out.slice(0, end) + ".part1of3" + out.slice(end) : "");
     bEl("b-command").value = parts.join(" ") + "\n\n# later, on any machine (decoding is blind \u2014 no flags needed):\n" + decode;
   }
 
@@ -505,7 +523,8 @@
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
     "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
-    "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log"];
+    "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log",
+    "b-split", "b-verify"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };
 

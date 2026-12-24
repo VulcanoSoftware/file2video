@@ -315,7 +315,58 @@ impl Layout {
     }
 }
 
-pub fn metadata(path: &Path, size: u64) -> Result<Vec<u8>> {
+/// Which piece of a file that was split over several videos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The same random number in all videos of the file.
+    pub set: [u8; 16],
+    /// Counts from zero.
+    pub index: u32,
+    pub count: u32,
+    /// Where this piece starts in the file.
+    pub offset: u64,
+    /// The size of the whole file.
+    pub total: u64,
+}
+
+/// Marks a payload that is only a part. Older versions refuse it, so that they
+/// never present a part as the whole file.
+const PARTIAL: u8 = 0x10;
+const PART_SIZE: usize = 40;
+pub const MAX_PARTS: u32 = 9999;
+
+impl Part {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.set);
+        out.extend_from_slice(&self.index.to_be_bytes());
+        out.extend_from_slice(&self.count.to_be_bytes());
+        out.extend_from_slice(&self.offset.to_be_bytes());
+        out.extend_from_slice(&self.total.to_be_bytes());
+    }
+
+    fn parse(data: &[u8], size: u64) -> Result<Self> {
+        ensure!(data.len() >= PART_SIZE, "invalid file metadata lengths");
+        let part = Self {
+            set: data[..16].try_into().unwrap(),
+            index: u32_at(data, 16),
+            count: u32_at(data, 20),
+            offset: u64_at(data, 24),
+            total: u64_at(data, 32),
+        };
+        ensure!(
+            part.index < part.count
+                && part.count <= MAX_PARTS
+                && part
+                    .offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= part.total),
+            "invalid numbers of a part"
+        );
+        Ok(part)
+    }
+}
+
+pub fn metadata(path: &Path, size: u64, part: Option<&Part>) -> Result<Vec<u8>> {
     let name = path
         .file_name()
         .and_then(|v| v.to_str())
@@ -333,6 +384,10 @@ pub fn metadata(path: &Path, size: u64) -> Result<Vec<u8>> {
     out[12..14].copy_from_slice(&(name.len() as u16).to_be_bytes());
     out[14..22].copy_from_slice(&size.to_be_bytes());
     out.extend_from_slice(name.as_bytes());
+    if let Some(part) = part {
+        out[8] |= PARTIAL;
+        part.write(&mut out);
+    }
     Ok(out)
 }
 
@@ -363,7 +418,7 @@ pub const SMALL: u64 = 32 << 20;
 
 /// Says how the contents of the file are compressed.
 pub fn mark_compressed(metadata: &mut [u8], method: Method) {
-    metadata[8] = method as u8;
+    metadata[8] = metadata[8] & PARTIAL | method as u8;
 }
 
 /// What is in front of the contents of a file.
@@ -374,8 +429,9 @@ pub struct Metadata<'a> {
     /// Where the contents start.
     pub offset: usize,
     pub method: Method,
-    /// The size of the file.
+    /// The size of the file, or of this part of it.
     pub original: u64,
+    pub part: Option<Part>,
 }
 
 /// Reads the start of a payload of `size` bytes. Called only on the first
@@ -387,9 +443,10 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
             offset: 0,
             method: Method::Stored,
             original: size,
+            part: None,
         });
     }
-    let method = match first[8] {
+    let method = match first[8] & !PARTIAL {
         1 => Method::Stored,
         2 => Method::Zstandard,
         3 => Method::Xz,
@@ -397,7 +454,9 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
         _ => anyhow::bail!("this video was made with a newer version of file2video"),
     };
     let n = usize::from(u16_at(first, 12));
-    let offset = META_SIZE + n;
+    let named = META_SIZE + n;
+    let partial = first[8] & PARTIAL != 0;
+    let offset = named + if partial { PART_SIZE } else { 0 };
     let original = u64_at(first, 14);
     ensure!(
         (1..=MAX_NAME).contains(&n)
@@ -406,16 +465,20 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
             && (!matches!(method, Method::Xz | Method::Ppmd) || original <= SMALL),
         "invalid file metadata lengths"
     );
-    let name = std::str::from_utf8(&first[META_SIZE..offset])?;
+    let name = std::str::from_utf8(&first[META_SIZE..named])?;
     ensure!(
         !name.contains(['/', '\\']),
         "invalid path in stored filename"
     );
+    let part = partial
+        .then(|| Part::parse(&first[named..offset], original))
+        .transpose()?;
     Ok(Metadata {
         name: Some(name),
         offset,
         method,
         original,
+        part,
     })
 }
 
@@ -446,6 +509,41 @@ mod tests {
         assert!(stealth.compact);
         let plain = parse_transport(&transport(grid, 64, 285, 4, false, false)).unwrap();
         assert_eq!(plain.symbol_bits, 0);
+    }
+
+    #[test]
+    fn parts_are_described_and_wrong_numbers_are_refused() {
+        let part = super::Part {
+            set: [7; 16],
+            index: 1,
+            count: 3,
+            offset: 100,
+            total: 250,
+        };
+        let read = |part: &super::Part| {
+            let mut data =
+                super::metadata(std::path::Path::new("a/name.bin"), 100, Some(part)).unwrap();
+            super::mark_compressed(&mut data, super::Method::Zstandard);
+            super::parse_metadata(&data, 5000).map(|read| {
+                assert_eq!((read.name, read.offset), (Some("name.bin"), data.len()));
+                assert_eq!(read.method, super::Method::Zstandard);
+                read.part.unwrap()
+            })
+        };
+        assert_eq!(read(&part).unwrap(), part);
+        for wrong in [
+            super::Part { index: 3, ..part },
+            super::Part {
+                offset: 151,
+                ..part
+            },
+            super::Part {
+                offset: u64::MAX,
+                ..part
+            },
+        ] {
+            assert!(read(&wrong).is_err());
+        }
     }
 
     #[test]

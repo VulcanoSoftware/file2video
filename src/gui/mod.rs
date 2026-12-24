@@ -2,19 +2,24 @@
 //! example with a double click. It only collects choices; the work happens in
 //! a separate process (see `job.rs`).
 
+mod forecast;
 mod job;
+mod secret;
 
 use crate::online::{self, Header};
+use crate::parts::{self, Split};
 use crate::video::{human_duration, size_text};
-use crate::{details, download};
+use crate::{details, download, preview};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
+use forecast::Facts;
 use job::{Detail, Job, Outcome, Stage};
+use secret::Strength;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const ACCENT: Color32 = Color32::from_rgb(79, 91, 213);
@@ -305,6 +310,41 @@ fn file_area(ui: &mut egui::Ui, path: Option<&Path>, empty: &str) -> bool {
         .clicked()
 }
 
+/// The files behind the first one, each with a button to leave it out.
+fn queue(ui: &mut egui::Ui, files: &mut Vec<PathBuf>, about: &str) {
+    if files.is_empty() {
+        return;
+    }
+    let mut remove = None;
+    egui::ScrollArea::vertical()
+        .id_salt("queue")
+        .max_height(140.0)
+        .show(ui, |ui| {
+            for (index, path) in files.iter().enumerate() {
+                line(ui, |ui| {
+                    if ui.button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(name_of(path)).truncate());
+                    });
+                });
+            }
+        });
+    if let Some(index) = remove {
+        files.remove(index);
+    }
+    hint(ui, about);
+}
+
+fn split_text(split: Option<Split>) -> String {
+    match split {
+        None => "one video".to_owned(),
+        Some(Split::YouTube) => "videos that YouTube accepts".to_owned(),
+        Some(Split::Size(size)) => format!("videos with {} each", size_text(size)),
+    }
+}
+
 fn password_field(ui: &mut egui::Ui, password: &mut String, visible: &mut bool, hint: &str) {
     line(ui, |ui| {
         ui.checkbox(visible, "Show");
@@ -398,7 +438,7 @@ fn time_text(left: Duration) -> String {
     }
 }
 
-fn is_video(path: &Path) -> bool {
+pub fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -452,10 +492,30 @@ enum Goal {
     Fastest,
 }
 
+/// What the worker is doing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Task {
+    Create,
+    Restore,
+    /// Restore without writing the file.
+    Check,
+    /// Tell what is in a video.
+    Describe,
+}
+
+/// How a file from the queue ended.
+struct Finished {
+    name: String,
+    problem: Option<String>,
+}
+
 /// The file a dialog is choosing.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     Input,
+    /// More files for the queue.
+    AddInput,
+    AddVideo,
     Background,
     Output,
     Video,
@@ -464,6 +524,8 @@ enum Field {
 
 struct Create {
     input: Option<PathBuf>,
+    /// The files after this one.
+    waiting: Vec<PathBuf>,
     style: Style,
     background: Option<PathBuf>,
     intensity: u8,
@@ -478,7 +540,16 @@ struct Create {
     goal: Goal,
     password: Zeroizing<String>,
     show_password: bool,
+    /// The last password that was judged, because that takes a while.
+    judged: Option<(Zeroizing<String>, Strength)>,
+    split: Option<Split>,
+    /// Read the video back afterwards.
+    verify: bool,
+    /// Show what the hidden pattern looks like.
+    example: bool,
     output: Option<PathBuf>,
+    /// An earlier job for this file: parts that are ready, and all parts.
+    unfinished: Option<(usize, u64)>,
 }
 
 /// What becomes of a file of `size` bytes in a video for websites, and whether
@@ -507,6 +578,62 @@ fn online_estimate(size: u64, plain: bool, h264: bool) -> Option<(String, bool)>
 }
 
 impl Create {
+    /// The kinds of videos that take about the same time per byte.
+    fn kind(&self) -> String {
+        let mut kind = match (self.style, self.online, self.robust) {
+            (Style::Compact, true, _) => "online-grey",
+            (Style::Compact, false, _) => "compact",
+            (Style::Stealth, true, _) => "online-stealth",
+            (Style::Stealth, false, true) => "stealth-robust",
+            (Style::Stealth, false, false) => "stealth",
+        }
+        .to_owned();
+        if self.h264 && kind != "compact" {
+            kind.push_str("-h264");
+        }
+        if self.verify {
+            kind.push_str("-verify");
+        }
+        kind
+    }
+
+    /// Chooses a name that is free, and looks for an earlier job.
+    fn find_output(&mut self) {
+        self.unfinished = None;
+        let Some(output) = &self.output else { return };
+        if let Some(input) = &self.input
+            && let Some((split, done, count)) = parts::unfinished(input, output)
+        {
+            self.split = Some(split);
+            self.unfinished = Some((done, count));
+            return;
+        }
+        self.output = Some(match self.split {
+            Some(_) => parts::free_output(output),
+            None => crate::free_path(output),
+        });
+    }
+
+    /// What the worker needs to draw an example.
+    fn example_arguments(&self, output: &Path, calibration: &Path) -> Option<Vec<OsString>> {
+        let background = self.background.as_ref()?;
+        let example = Create {
+            // Not used, but there has to be one.
+            input: Some(self.input.as_ref().unwrap_or(background).clone()),
+            waiting: Vec::new(),
+            background: Some(background.clone()),
+            password: Zeroizing::default(),
+            judged: None,
+            split: None,
+            verify: false,
+            output: Some(output.to_owned()),
+            ..*self
+        };
+        let mut arguments = example.arguments(calibration)?;
+        arguments.push("--preview".into());
+        Some(arguments)
+    }
+
     /// What still has to be chosen, or `None` when the video can be made.
     fn missing(&self) -> Option<&'static str> {
         if self.input.is_none() {
@@ -537,6 +664,12 @@ impl Create {
         if self.password.is_empty() {
             arguments.push("--no-password".into());
         }
+        if let Some(split) = &self.split {
+            arguments.extend(["--split".into(), split.to_string().into()]);
+        }
+        if self.verify {
+            arguments.push("--verify".into());
+        }
         if self.online {
             arguments.push("--online".into());
         }
@@ -565,19 +698,139 @@ impl Create {
 
 struct Restore {
     video: Option<PathBuf>,
+    /// More videos: parts of the same file, or of others.
+    more: Vec<PathBuf>,
     folder: Option<PathBuf>,
     password: Zeroizing<String>,
     show_password: bool,
 }
 
 impl Restore {
-    fn arguments(&self) -> Option<Vec<OsString>> {
-        Some(vec![
-            "decode".into(),
-            self.video.as_ref()?.into(),
-            self.folder.as_ref()?.into(),
-            "--restore-name".into(),
-        ])
+    fn arguments(&self, task: Task) -> Option<Vec<OsString>> {
+        let command = match task {
+            Task::Check => "verify",
+            Task::Describe => "info",
+            _ => "decode",
+        };
+        let mut arguments: Vec<OsString> = vec![command.into()];
+        arguments.push(self.video.as_ref()?.into());
+        if task != Task::Describe {
+            arguments.extend(self.more.iter().map(OsString::from));
+        }
+        if task == Task::Restore {
+            arguments.push(self.folder.as_ref()?.into());
+            arguments.push("--restore-name".into());
+        }
+        Some(arguments)
+    }
+}
+
+/// A picture of the hidden pattern, which follows the choices.
+#[derive(Default)]
+struct Example {
+    /// The choices of the user, and since when.
+    wanted: Option<(Vec<OsString>, Instant)>,
+    /// The choices of the picture that is there or being made.
+    started: Vec<OsString>,
+    job: Option<(Job, PathBuf)>,
+    folder: Option<tempfile::TempDir>,
+    count: u32,
+    picture: Option<egui::TextureHandle>,
+    problem: Option<String>,
+}
+
+impl Example {
+    /// Makes a new picture some time after the last change.
+    fn follow(&mut self, program: &Path, create: &Create, ctx: &egui::Context) {
+        const PATIENCE: Duration = Duration::from_millis(250);
+        let calibration = download::cache_dir().join(crate::calibrate::FILE_NAME);
+        // The place of the picture is different every time.
+        let Some(choices) = create.example_arguments(Path::new("example"), &calibration) else {
+            return;
+        };
+        let since = match &self.wanted {
+            Some((wanted, since)) if *wanted == choices => *since,
+            _ => {
+                let now = Instant::now();
+                self.wanted = Some((choices.clone(), now));
+                now
+            }
+        };
+        if self.started != choices {
+            if since.elapsed() < PATIENCE {
+                ctx.request_repaint_after(PATIENCE);
+            } else {
+                self.started = choices;
+                self.problem = self.start(program, create, &calibration, ctx).err();
+            }
+        }
+        if let Some((job, path)) = &mut self.job {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            let Some(outcome) = job.poll() else { return };
+            let path = std::mem::take(path);
+            self.job = None;
+            let data = std::fs::read(&path).unwrap_or_default();
+            let _ = std::fs::remove_file(path);
+            match (outcome, preview::read(&data)) {
+                (Outcome::Done { .. }, Some((width, height, pixels))) => {
+                    let image = egui::ColorImage::from_rgb([width, height], pixels);
+                    let options = egui::TextureOptions::NEAREST;
+                    self.picture = Some(ctx.load_texture("example", image, options));
+                }
+                (Outcome::Failed { message, .. }, _) => self.problem = Some(message),
+                _ => self.problem = Some("there is no picture".to_owned()),
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        program: &Path,
+        create: &Create,
+        calibration: &Path,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        // An older one stops when its pipe closes.
+        self.job = None;
+        let folder = match &self.folder {
+            Some(folder) => folder,
+            None => {
+                let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+                self.folder.insert(folder)
+            }
+        };
+        self.count += 1;
+        let path = folder.path().join(format!("{}.ppm", self.count));
+        let arguments = create
+            .example_arguments(&path, calibration)
+            .unwrap_or_default();
+        let job = Job::start(program, &arguments, "", ctx).map_err(|error| error.to_string())?;
+        self.job = Some((job, path));
+        Ok(())
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        if let Some(problem) = &self.problem {
+            ui.label(RichText::new(problem).small().color(DANGER));
+        } else if let Some(picture) = &self.picture {
+            let size = picture.resolution_vec2();
+            let scale = (ui.available_width() / size.x).min(1.0);
+            let image = egui::Image::new(picture).fit_to_exact_size(size * scale);
+            let image = match self.job.is_some() {
+                true => image.tint(Color32::GRAY),
+                false => image,
+            };
+            ui.add(image);
+            hint(
+                ui,
+                "A piece of the background at its real size: left without your file, right with it.",
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                hint(ui, "Making an example...");
+            });
+        }
     }
 }
 
@@ -586,11 +839,16 @@ struct App {
     tab: Tab,
     create: Create,
     restore: Restore,
-    dialog: Option<(Field, Receiver<Option<PathBuf>>)>,
+    dialog: Option<(Field, Receiver<Option<Vec<PathBuf>>>)>,
     /// A problem with the last chosen file.
     notice: Option<String>,
     job: Option<Job>,
+    task: Task,
     outcome: Option<Outcome>,
+    /// The files from the queue that were handled.
+    finished: Vec<Finished>,
+    facts: Facts,
+    example: Example,
     /// Write a log file next to the result.
     log: bool,
     log_file: Option<PathBuf>,
@@ -605,6 +863,7 @@ impl App {
             tab: Tab::Create,
             create: Create {
                 input: None,
+                waiting: Vec::new(),
                 style: Style::Compact,
                 background: None,
                 intensity: 40,
@@ -616,10 +875,16 @@ impl App {
                 goal: Goal::Balanced,
                 password: Zeroizing::default(),
                 show_password: false,
+                judged: None,
+                split: None,
+                verify: false,
+                example: false,
                 output: None,
+                unfinished: None,
             },
             restore: Restore {
                 video: None,
+                more: Vec::new(),
                 folder: None,
                 password: Zeroizing::default(),
                 show_password: false,
@@ -627,7 +892,11 @@ impl App {
             dialog: None,
             notice: None,
             job: None,
+            task: Task::Create,
             outcome: None,
+            finished: Vec::new(),
+            facts: Facts::new(&download::cache_dir()),
+            example: Example::default(),
             log: false,
             log_file: None,
             confirm_close: false,
@@ -653,8 +922,27 @@ impl App {
         }
         match field {
             Field::Input => {
-                self.create.output = Some(crate::free_path(&path.with_extension("mp4")));
+                self.create.output = Some(path.with_extension("mp4"));
                 self.create.input = Some(path);
+                // The split of another file that was not finished.
+                if self.create.unfinished.take().is_some() {
+                    self.create.split = None;
+                }
+                self.create.find_output();
+            }
+            Field::AddInput if self.create.input.is_none() => self.choose(Field::Input, path),
+            Field::AddInput => {
+                let create = &mut self.create;
+                if create.input.as_ref() != Some(&path) && !create.waiting.contains(&path) {
+                    create.waiting.push(path);
+                }
+            }
+            Field::AddVideo if self.restore.video.is_none() => self.choose(Field::Video, path),
+            Field::AddVideo => {
+                let restore = &mut self.restore;
+                if restore.video.as_ref() != Some(&path) && !restore.more.contains(&path) {
+                    restore.more.push(path);
+                }
             }
             Field::Background => self.create.background = Some(path),
             Field::Output => {
@@ -668,13 +956,50 @@ impl App {
                     name.push(".mp4");
                     name.into()
                 };
-                self.create.output = Some(crate::free_path(&path));
+                self.create.output = Some(path);
+                self.create.find_output();
             }
             Field::Video => {
                 self.restore.folder = path.parent().map(Path::to_owned);
                 self.restore.video = Some(path);
             }
             Field::Folder => self.restore.folder = Some(path),
+        }
+    }
+
+    /// Handles files that were dropped or chosen together. The first one takes
+    /// the place of what was there.
+    fn choose_all(&mut self, field: Field, paths: Vec<PathBuf>) {
+        let more = match field {
+            Field::Input => {
+                self.create.waiting.clear();
+                Field::AddInput
+            }
+            Field::Video => {
+                self.restore.more.clear();
+                Field::AddVideo
+            }
+            field => field,
+        };
+        let mut notice = None;
+        for (index, path) in paths.into_iter().enumerate() {
+            self.choose(if index == 0 { field } else { more }, path);
+            notice = notice.or(self.notice.take());
+        }
+        self.notice = notice;
+    }
+
+    fn dropped_all(&mut self, mut paths: Vec<PathBuf>) {
+        match paths.len() {
+            0 => {}
+            1 => self.dropped(paths.remove(0)),
+            _ => self.choose_all(
+                match self.tab {
+                    Tab::Create => Field::Input,
+                    Tab::Restore => Field::Video,
+                },
+                paths,
+            ),
         }
     }
 
@@ -692,7 +1017,7 @@ impl App {
             }
             Tab::Create => Field::Input,
         };
-        self.choose(field, path);
+        self.choose_all(field, vec![path]);
     }
 
     fn open_dialog(&mut self, field: Field, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -700,10 +1025,10 @@ impl App {
             return;
         }
         let near = match field {
-            Field::Input => self.create.input.as_deref(),
+            Field::Input | Field::AddInput => self.create.input.as_deref(),
             Field::Background => self.create.background.as_deref(),
             Field::Output => self.create.output.as_deref(),
-            Field::Video => self.restore.video.as_deref(),
+            Field::Video | Field::AddVideo => self.restore.video.as_deref(),
             Field::Folder => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
@@ -719,28 +1044,40 @@ impl App {
         // Created on this thread, as macOS demands, but awaited elsewhere so
         // that the window keeps responding.
         macro_rules! wait_for {
-            ($choice:expr) => {{
+            ($choice:expr) => {
+                wait_for!($choice, |file: rfd::FileHandle| vec![
+                    file.path().to_owned()
+                ])
+            };
+            ($choice:expr, $paths:expr) => {{
                 let choice = $choice;
                 std::thread::spawn(move || {
                     let chosen = pollster::block_on(choice);
-                    let _ = sender.send(chosen.map(|file| file.path().to_owned()));
+                    let _ = sender.send(chosen.map($paths));
                     ctx.request_repaint();
                 });
             }};
         }
+        let all = |files: Vec<rfd::FileHandle>| {
+            let paths = files.iter().map(|file| file.path().to_owned());
+            paths.collect::<Vec<_>>()
+        };
         match field {
-            Field::Input => wait_for!(dialog.set_title("Choose a file").pick_file()),
+            Field::Input | Field::AddInput => {
+                wait_for!(dialog.set_title("Choose files").pick_files(), all)
+            }
             Field::Background => wait_for!(
                 dialog
                     .set_title("Choose a background video")
                     .add_filter("Videos", &VIDEO_EXTENSIONS)
                     .pick_file()
             ),
-            Field::Video => wait_for!(
+            Field::Video | Field::AddVideo => wait_for!(
                 dialog
-                    .set_title("Choose a video")
-                    .add_filter("Videos", &["mp4"])
-                    .pick_file()
+                    .set_title("Choose videos")
+                    .add_filter("Videos", &["mp4", "mkv", "webm"])
+                    .pick_files(),
+                all
             ),
             Field::Folder => wait_for!(dialog.set_title("Choose a folder").pick_folder()),
             Field::Output => {
@@ -756,17 +1093,62 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    /// Handles the end of a job, and starts with the next file of the queue.
+    fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
+        let create = &mut self.create;
+        if let Outcome::Cancelled = outcome {
+            // Parts that are ready stay.
+            create.find_output();
+            return;
+        }
+        if self.task != Task::Create {
+            self.outcome = Some(outcome);
+            return;
+        }
+        let input = create.input.clone().unwrap_or_default();
+        if let (Outcome::Done { .. }, Some(took), None) = (&outcome, took, create.unfinished) {
+            let size = input.metadata().map_or(0, |file| file.len());
+            self.facts.learn(&create.kind(), size, took);
+        }
+        self.finished.push(Finished {
+            name: name_of(&input),
+            problem: match &outcome {
+                Outcome::Failed { message, .. } => Some(explain(message).1),
+                _ => None,
+            },
+        });
+        if create.waiting.is_empty() || self.closing {
+            self.outcome = Some(outcome);
+            return;
+        }
+        let next = create.waiting.remove(0);
+        self.choose(Field::Input, next.clone());
+        match self.notice.take() {
+            // The file disappeared in the meantime.
+            Some(problem) => {
+                self.create.input = Some(next);
+                let failed = Outcome::Failed {
+                    message: problem,
+                    paths: Vec::new(),
+                    log: String::new(),
+                    details: Vec::new(),
+                };
+                self.ended(failed, None, ctx);
+            }
+            None => self.start(Task::Create, ctx),
+        }
+    }
+
+    fn start(&mut self, task: Task, ctx: &egui::Context) {
+        self.task = task;
         let (arguments, password) = match self.tab {
             Tab::Create => {
                 // Another program may have taken the name in the meantime.
-                if let Some(output) = &self.create.output {
-                    self.create.output = Some(crate::free_path(output));
-                }
+                self.create.find_output();
                 let calibration = download::cache_dir().join(crate::calibrate::FILE_NAME);
                 (self.create.arguments(&calibration), &self.create.password)
             }
-            Tab::Restore => (self.restore.arguments(), &self.restore.password),
+            Tab::Restore => (self.restore.arguments(task), &self.restore.password),
         };
         let Some(mut arguments) = arguments else {
             return;
@@ -776,17 +1158,14 @@ impl App {
             Tab::Restore => self.restore.folder.as_deref(),
         };
         self.log_file = folder.filter(|_| self.log).map(|folder| {
-            let read = match self.tab {
-                Tab::Create => [&self.create.input, &self.create.background],
-                Tab::Restore => [&self.restore.video, &None],
+            let (create, restore) = (&self.create, &self.restore);
+            let read: Vec<&PathBuf> = match self.tab {
+                Tab::Create => create.input.iter().chain(&create.background).collect(),
+                Tab::Restore => restore.video.iter().chain(&restore.more).collect(),
             };
             // The log must not end up in one of the files of this job.
             let file = folder.join(crate::log::FILE_NAME);
-            if read
-                .into_iter()
-                .flatten()
-                .any(|path| crate::same_file(path, &file))
-            {
+            if read.into_iter().any(|path| crate::same_file(path, &file)) {
                 crate::free_path(&file)
             } else {
                 file
@@ -803,6 +1182,7 @@ impl App {
             Err(error) => {
                 self.outcome = Some(Outcome::Failed {
                     message: format!("could not start: {error}"),
+                    paths: Vec::new(),
                     log: String::new(),
                     details: Vec::new(),
                 });
@@ -813,9 +1193,19 @@ impl App {
     fn create_form(&mut self, ui: &mut egui::Ui) -> Option<Field> {
         let create = &mut self.create;
         let mut open = None;
-        card(ui, "File to store", |ui| {
-            if file_area(ui, create.input.as_deref(), "Drop any file here") {
+        card(ui, "Files to store", |ui| {
+            if file_area(ui, create.input.as_deref(), "Drop any files here") {
                 open = Some(Field::Input);
+            }
+            if create.input.is_some() {
+                queue(
+                    ui,
+                    &mut create.waiting,
+                    "Every file becomes its own video, with the same choices.",
+                );
+                if ui.button("Add files...").clicked() {
+                    open = Some(Field::AddInput);
+                }
             }
         });
         card(ui, "Kind of video", |ui| {
@@ -848,10 +1238,22 @@ impl App {
                         &mut create.intensity,
                         &[(25, "Subtle"), (40, "Medium"), (50, "Strong")],
                     );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 260.0;
+                        ui.add(egui::Slider::new(&mut create.intensity, 5..=50));
+                        ui.label("strength");
+                    });
                     hint(
                         ui,
                         "A stronger pattern is easier to see. A subtle one makes the video a little larger.",
                     );
+                    if create.background.is_some() {
+                        ui.checkbox(&mut create.example, "Show an example");
+                        if create.example {
+                            self.example.follow(&self.program, create, ui.ctx());
+                            self.example.show(ui);
+                        }
+                    }
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
                     ui.add_enabled(
                         !create.online,
@@ -901,11 +1303,11 @@ impl App {
                 let estimate =
                     size.and_then(|size| online_estimate(size.len(), plain, create.h264));
                 match estimate {
-                    Some((text, true)) => {
+                    Some((text, true)) if create.split.is_none() => {
                         ui.label(RichText::new(text).small().color(DANGER));
                     }
-                    Some((text, false)) => hint(ui, &text),
-                    None => {}
+                    // The card below has the numbers.
+                    _ => {}
                 }
             }
         });
@@ -938,18 +1340,120 @@ impl App {
                 &mut create.show_password,
                 "No password",
             );
+            if !create.password.is_empty() {
+                let known = create
+                    .judged
+                    .as_ref()
+                    .filter(|(password, _)| *password == create.password);
+                let strength = match known {
+                    Some((_, strength)) => *strength,
+                    None => {
+                        let strength = Strength::of(&create.password);
+                        create.judged = Some((create.password.clone(), strength));
+                        strength
+                    }
+                };
+                let (text, part) = strength.show();
+                let color = match strength {
+                    Strength::VeryWeak | Strength::Weak => DANGER,
+                    Strength::Fair => Color32::from_rgb(201, 138, 28),
+                    _ => SUCCESS,
+                };
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(part)
+                            .fill(color)
+                            .desired_width(160.0)
+                            .desired_height(8.0),
+                    );
+                    ui.label(RichText::new(text).small().color(color));
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Make a strong one").clicked()
+                    && let Ok(password) = secret::generate()
+                {
+                    create.password = password;
+                    create.show_password = true;
+                }
+                if !create.password.is_empty() && ui.button("Copy password").clicked() {
+                    ui.ctx().copy_text(create.password.to_string());
+                }
+            });
             hint(
                 ui,
                 if create.password.is_empty() {
                     "Without a password, anyone with the video can restore your file."
                 } else {
-                    "Your file is encrypted. It cannot be restored without this password."
+                    "Your file is encrypted. It cannot be restored without this password, so keep it somewhere safe."
                 },
             );
         });
+        card(ui, "Extra", |ui| {
+            ui.checkbox(
+                &mut create.verify,
+                "Check the video afterwards, by reading it back",
+            )
+            .on_hover_text("After that you can delete the file safely. It takes extra time.");
+            if create.split == Some(Split::YouTube) && !create.online {
+                create.split = None;
+            }
+            let before = create.split;
+            ui.horizontal(|ui| {
+                ui.label("Spread a large file over");
+                egui::ComboBox::from_id_salt("split")
+                    .width(230.0)
+                    .selected_text(split_text(create.split))
+                    .show_ui(ui, |ui| {
+                        let sizes = [500 << 20, 1 << 30, 2 << 30, 4 << 30, 10 << 30];
+                        let options = std::iter::once(None)
+                            .chain(create.online.then_some(Some(Split::YouTube)))
+                            .chain(sizes.map(|size| Some(Split::Size(size))));
+                        for option in options {
+                            ui.selectable_value(&mut create.split, option, split_text(option));
+                        }
+                    });
+            });
+            if create.split.is_some() {
+                hint(
+                    ui,
+                    "When a job stops halfway, the parts that are ready stay. Choose the same file again to continue.",
+                );
+            }
+            if create.split != before {
+                create.find_output();
+            }
+            if let Some((done, count)) = create.unfinished {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Continues an earlier job: {done} of {count} videos are ready."
+                        ))
+                        .color(SUCCESS),
+                    );
+                    if ui.button("Start over").clicked()
+                        && let Some(output) = &create.output
+                    {
+                        let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+                        create.output = Some(output.with_file_name(format!("{stem} (new).mp4")));
+                        create.find_output();
+                    }
+                });
+            }
+        });
         if create.input.is_some() {
+            let forecast = self.facts.forecast(create, ui.ctx());
+            card(ui, "What to expect", |ui| match forecast {
+                Some(forecast) => {
+                    let rows = forecast.rows();
+                    table(ui, rows.iter().map(|(name, value)| (*name, value.as_str())));
+                }
+                None => hint(ui, "Known when everything is chosen."),
+            });
             card(ui, "Save as", |ui| {
-                if location(ui, create.output.as_deref(), "") {
+                if !create.waiting.is_empty() {
+                    hint(ui, "Every video goes next to its file, with the same name.");
+                } else if location(ui, create.output.as_deref(), "") {
                     open = Some(Field::Output);
                 }
             });
@@ -957,12 +1461,39 @@ impl App {
         open
     }
 
-    fn restore_form(&mut self, ui: &mut egui::Ui) -> Option<Field> {
+    fn restore_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
+        let mut task = None;
         let restore = &mut self.restore;
         let mut open = None;
-        card(ui, "Video made with file2video", |ui| {
-            if file_area(ui, restore.video.as_deref(), "Drop the video here") {
+        card(ui, "Videos made with file2video", |ui| {
+            if file_area(
+                ui,
+                restore.video.as_deref(),
+                "Drop the video or videos here",
+            ) {
                 open = Some(Field::Video);
+            }
+            if restore.video.is_some() {
+                queue(
+                    ui,
+                    &mut restore.more,
+                    "The parts of a file are put together, in any order.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Add videos...").clicked() {
+                        open = Some(Field::AddVideo);
+                    }
+                    if restore.more.is_empty() && ui.button("What is in it?").clicked() {
+                        task = Some(Task::Describe);
+                    }
+                    if ui
+                        .button("Only check it")
+                        .on_hover_text("Reads the whole video, but does not write the file.")
+                        .clicked()
+                    {
+                        task = Some(Task::Check);
+                    }
+                });
             }
             hint(
                 ui,
@@ -985,16 +1516,36 @@ impl App {
                 hint(ui, "The file gets its original name back.");
             });
         }
-        open
+        (open, task)
     }
 
     fn progress(&mut self, ui: &mut egui::Ui) {
         let Some(job) = &mut self.job else { return };
-        let title = match self.tab {
-            Tab::Create => "Creating your video",
-            Tab::Restore => "Restoring your file",
-        };
-        card(ui, title, |ui| {
+        let mut title = match self.task {
+            Task::Create => "Creating your video",
+            Task::Restore => "Restoring your file",
+            Task::Check => "Checking your video",
+            Task::Describe => "Looking into your video",
+        }
+        .to_owned();
+        let files = self.finished.len() + 1 + self.create.waiting.len();
+        if self.task == Task::Create && files > 1 {
+            let input = self.create.input.as_deref().map(name_of);
+            title = format!(
+                "File {} of {files}: {}",
+                self.finished.len() + 1,
+                input.unwrap_or_default()
+            );
+        }
+        card(ui, &title, |ui| {
+            if let Some(item) = job.item() {
+                ui.label(format!(
+                    "Video {} of {}: {}",
+                    item.number,
+                    item.count,
+                    name_of(&item.path)
+                ));
+            }
             let (fraction, text) = match job.stage() {
                 Stage::Preparing(what) => (None, format!("{what}...")),
                 Stage::Downloading { bytes } => (
@@ -1055,14 +1606,41 @@ impl App {
             return false;
         };
         let mut close = false;
+        let failed = self.finished.iter().filter(|file| file.problem.is_some());
+        let failed = failed.count();
+        if self.finished.len() > 1 {
+            let title = match failed {
+                0 => format!("All {} files are ready", self.finished.len()),
+                _ => format!("{failed} of {} files did not work", self.finished.len()),
+            };
+            card(ui, &title, |ui| {
+                for file in &self.finished {
+                    match &file.problem {
+                        None => ui.label(RichText::new(&file.name).color(SUCCESS)),
+                        Some(problem) => {
+                            let text = format!("{}: {problem}", file.name);
+                            ui.label(RichText::new(text).color(DANGER))
+                        }
+                    };
+                }
+            });
+        }
         match outcome {
-            Outcome::Done { path, .. } => card(ui, "", |ui| {
+            Outcome::Done { paths, .. } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Done!").heading().color(SUCCESS));
-                    ui.strong(name_of(path));
-                    if let Ok(file) = std::fs::metadata(path) {
-                        hint(ui, &crate::video::size_text(file.len()));
+                    let title = match self.task {
+                        Task::Create | Task::Restore => "Done!",
+                        Task::Check => "The video is healthy",
+                        Task::Describe => "Inside this video",
+                    };
+                    ui.label(RichText::new(title).heading().color(SUCCESS));
+                    for path in paths {
+                        ui.strong(name_of(path));
+                        if let Ok(file) = std::fs::metadata(path) {
+                            hint(ui, &crate::video::size_text(file.len()));
+                        }
                     }
+                    let Some(path) = paths.first() else { return };
                     ui.add_space(6.0);
                     if ui
                         .add(primary("Show in folder").min_size(Vec2::new(200.0, 40.0)))
@@ -1071,19 +1649,31 @@ impl App {
                         show_in_folder(path);
                     }
                     close = ui
-                        .button(match self.tab {
-                            Tab::Create => "Create another video",
-                            Tab::Restore => "Restore another file",
+                        .button(match self.task {
+                            Task::Create => "Create another video",
+                            Task::Restore => "Restore another file",
+                            Task::Check | Task::Describe => "Back",
                         })
                         .clicked();
                 });
             }),
             Outcome::Cancelled => return true,
-            Outcome::Failed { message, log, .. } => {
+            Outcome::Failed {
+                message,
+                log,
+                paths,
+                ..
+            } => {
                 let (title, text) = explain(message);
                 card(ui, "", |ui| {
                     ui.label(RichText::new(title).heading().color(DANGER));
                     ui.label(text);
+                    if !paths.is_empty() {
+                        ui.label("These are ready:");
+                        for path in paths {
+                            ui.strong(name_of(path));
+                        }
+                    }
                     if !log.is_empty() {
                         ui.collapsing("Details", |ui| {
                             if ui.button("Copy").clicked() {
@@ -1201,20 +1791,18 @@ impl eframe::App for App {
         {
             let field = *field;
             self.dialog = None;
-            if let Some(path) = chosen {
-                self.choose(field, path);
+            if let Some(paths) = chosen {
+                self.choose_all(field, paths);
             }
         }
         if let Some(job) = &mut self.job {
             // Also wakes up to stop a worker that ignores a cancellation.
             ctx.request_repaint_after(Duration::from_millis(500));
             if let Some(outcome) = job.poll() {
+                let took = job.typical();
                 self.job = None;
                 self.confirm_close = false;
-                self.outcome = match outcome {
-                    Outcome::Cancelled => None,
-                    outcome => Some(outcome),
-                };
+                self.ended(outcome, took, &ctx);
                 if self.closing {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1225,12 +1813,12 @@ impl eframe::App for App {
             self.confirm_close = !self.closing;
         }
         let idle = self.job.is_none() && self.outcome.is_none();
-        let dropped = ctx.input(|input| {
-            let files = &input.raw.dropped_files;
-            files.first().map(|file| file.path().to_owned())
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            let files = input.raw.dropped_files.iter();
+            files.map(|file| file.path().to_owned()).collect()
         });
-        if let Some(path) = dropped.filter(|_| idle) {
-            self.dropped(path);
+        if idle {
+            self.dropped_all(dropped);
         }
 
         let margin = Margin::symmetric(20, 14);
@@ -1260,6 +1848,7 @@ impl eframe::App for App {
                     self.notice = None;
                 }
             });
+        let mut task = None;
         if idle {
             egui::Panel::bottom("action").frame(panel).show(ui, |ui| {
                 if let Some(notice) = &self.notice {
@@ -1271,9 +1860,20 @@ impl eframe::App for App {
                         crate::log::FILE_NAME
                     ));
                 let (label, missing) = match self.tab {
-                    Tab::Create => ("Create video", self.create.missing()),
+                    Tab::Create => (
+                        match (self.create.unfinished, self.create.waiting.len()) {
+                            (Some(_), 0) => "Continue",
+                            (_, 0) => "Create video",
+                            _ => "Create all videos",
+                        },
+                        self.create.missing(),
+                    ),
                     Tab::Restore => (
-                        "Restore file",
+                        if self.restore.more.is_empty() {
+                            "Restore file"
+                        } else {
+                            "Restore all"
+                        },
                         self.restore
                             .video
                             .is_none()
@@ -1282,7 +1882,10 @@ impl eframe::App for App {
                 };
                 let button = primary(missing.unwrap_or(label));
                 if wide(ui, 46.0, missing.is_none(), button).clicked() {
-                    self.start(&ctx);
+                    task = Some(match self.tab {
+                        Tab::Create => Task::Create,
+                        Tab::Restore => Task::Restore,
+                    });
                 }
             });
         }
@@ -1297,26 +1900,43 @@ impl eframe::App for App {
                     } else if self.outcome.is_some() {
                         if self.result(ui) {
                             let done = matches!(self.outcome.take(), Some(Outcome::Done { .. }));
-                            if done {
+                            self.finished.clear();
+                            self.facts.forget();
+                            if self.tab == Tab::Create && !done {
+                                self.create.find_output();
+                            }
+                            if done && matches!(self.task, Task::Create | Task::Restore) {
                                 match self.tab {
                                     Tab::Create => {
+                                        self.create.unfinished = None;
                                         self.create.input = None;
                                         self.create.output = None;
                                     }
-                                    Tab::Restore => self.restore.video = None,
+                                    Tab::Restore => {
+                                        self.restore.video = None;
+                                        self.restore.more.clear();
+                                    }
                                 }
                             }
                         }
                     } else {
                         open = match self.tab {
                             Tab::Create => self.create_form(ui),
-                            Tab::Restore => self.restore_form(ui),
+                            Tab::Restore => {
+                                let (open, chosen) = self.restore_form(ui);
+                                task = task.or(chosen);
+                                open
+                            }
                         };
                     }
                 });
         });
         if let Some(field) = open {
             self.open_dialog(field, &ctx, frame);
+        }
+        if let Some(task) = task {
+            self.finished.clear();
+            self.start(task, &ctx);
         }
         if self.confirm_close {
             self.close_question(&ctx);
@@ -1406,9 +2026,97 @@ mod tests {
             }
         }
         app.choose(Field::Video, dir.join("game.mp4"));
-        let arguments = app.restore.arguments().unwrap();
+        let arguments = app.restore.arguments(Task::Restore).unwrap();
         let program = OsString::from("file2video");
         crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
+    }
+
+    #[test]
+    fn several_files_wait_for_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        let files = ["notes.txt", "game.mp4"].map(|name| dir.join(name));
+        app.dropped_all(files.to_vec());
+        assert_eq!(app.create.input.as_ref(), Some(&files[0]));
+        assert_eq!(app.create.waiting, [files[1].clone()]);
+        // The same file does not come twice, and a folder is refused.
+        app.choose_all(
+            Field::AddInput,
+            vec![files[0].clone(), files[1].clone(), dir.to_owned()],
+        );
+        assert_eq!(app.create.waiting.len(), 1);
+        assert!(app.notice.is_some());
+        app.dropped_all(vec![files[1].clone()]);
+        assert!(app.create.waiting.is_empty());
+
+        app.tab = Tab::Restore;
+        app.dropped_all(files.to_vec());
+        for (task, words) in [(Task::Restore, 5), (Task::Check, 3), (Task::Describe, 2)] {
+            use clap::Parser;
+            let arguments = app.restore.arguments(task).unwrap();
+            assert_eq!(arguments.len(), words);
+            let program = OsString::from("file2video");
+            crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unfinished_job_is_found_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        let (input, output) = (dir.join("notes.txt"), dir.join("notes.mp4"));
+        fs::write(&input, vec![1; 5000]).unwrap();
+        let split = Split::Size(2048);
+        let mut plan = parts::Plan::new(&input, &output, Some((split, 2048)), None).unwrap();
+        plan.done(0).unwrap();
+        app.dropped(input);
+        assert_eq!(app.create.unfinished, Some((1, 3)));
+        assert_eq!(app.create.split, Some(split));
+        assert_eq!(app.create.output, Some(output));
+        let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
+        assert!(arguments.contains(&"2KB".into()));
+        // Another file is not split because of that.
+        app.dropped(dir.join("game.mp4"));
+        assert_eq!((app.create.unfinished, app.create.split), (None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_queue_continues_after_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        // Fails for one of the files, like a worker would.
+        let program = dir.join("worker");
+        let script = r#"#!/bin/sh
+case "$2" in *notes.txt) echo "Error: broken" >&2; exit 1;; esac
+printf '@done\t%s\n' "$3" >&2"#;
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        app.program = program;
+        let files = ["notes.txt", "game.mp4"].map(|name| dir.join(name));
+        app.dropped_all(files.to_vec());
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        for _ in 0..500 {
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(outcome) = app.job.as_mut().and_then(Job::poll) {
+                app.job = None;
+                app.ended(outcome, None, &ctx);
+            }
+            if app.outcome.is_some() {
+                break;
+            }
+        }
+        let problems: Vec<_> = app.finished.iter().map(|file| &file.problem).collect();
+        assert_eq!(problems, [&Some("broken".to_owned()), &None]);
+        let Some(Outcome::Done { paths, .. }) = &app.outcome else {
+            panic!("the second file did not work");
+        };
+        assert_eq!(paths, &[dir.join("game (2).mp4")]);
     }
 
     /// Draws the window and clicks on a label, as soon as it is there.

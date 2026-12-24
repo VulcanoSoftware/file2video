@@ -4,6 +4,7 @@
 use crate::video::{Gpu, Stream, human_duration, size_text};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -345,6 +346,13 @@ pub fn step(text: &str) {
     }
 }
 
+static TO_STDOUT: AtomicBool = AtomicBool::new(false);
+
+/// The properties are what somebody asked for, so they go to the output.
+pub fn to_stdout() {
+    TO_STDOUT.store(true, Ordering::Relaxed);
+}
+
 /// Shows one property of the job, but not of trial encodes.
 pub fn fact(group: Group, name: &str, value: &str) {
     static LAST: Mutex<Option<Group>> = Mutex::new(None);
@@ -356,10 +364,18 @@ pub fn fact(group: Group, name: &str, value: &str) {
         crate::worker::send("detail", &[&title, &name, &value]);
     } else {
         let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
-        if last.replace(group) != Some(group) {
-            eprintln!("{title}:");
+        let title = (last.replace(group) != Some(group)).then_some(title);
+        if TO_STDOUT.load(Ordering::Relaxed) {
+            if let Some(title) = title {
+                println!("{title}:");
+            }
+            println!("  {name}: {value}");
+        } else {
+            if let Some(title) = title {
+                eprintln!("{title}:");
+            }
+            eprintln!("  {name}: {value}");
         }
-        eprintln!("  {name}: {value}");
     }
 }
 

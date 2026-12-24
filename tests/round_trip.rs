@@ -1667,3 +1667,270 @@ fn every_file_size_and_kind_restores() {
         );
     }
 }
+
+fn failure(output: Output) -> String {
+    assert!(!output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_file_in_several_videos_comes_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(250_000);
+    fs::write(dir.join("data.bin"), &data).unwrap();
+    fs::write(dir.join("password.txt"), "secret").unwrap();
+    let encode = [
+        "encode",
+        "data.bin",
+        "video.mp4",
+        "--split",
+        "100KB",
+        "--verify",
+        "--password-file",
+        "password.txt",
+        "--pbkdf2-iterations",
+        "1000",
+    ];
+    success(cli(dir, &encode));
+    let part = |number: u32| dir.join(format!("video.part{number}of3.mp4"));
+    assert!((1..=3).all(|number| part(number).exists()));
+    assert!(!dir.join("video.mp4.file2video-resume").exists());
+    // Existing videos are never replaced.
+    assert!(failure(cli(dir, &encode)).contains("already exists"));
+
+    // Without the second part. It has another name now, as after a download.
+    fs::rename(part(2), dir.join("abc.mp4")).unwrap();
+    fs::create_dir(dir.join("out")).unwrap();
+    let password = ["--password-file", "password.txt"];
+    let decode = |videos: &[&str]| {
+        let mut arguments = vec!["decode"];
+        arguments.extend(videos);
+        arguments.push("out");
+        arguments.extend(password);
+        cli(dir, &arguments)
+    };
+    let text = failure(decode(&["video.part3of3.mp4"]));
+    assert!(text.contains("the video of part 2 (of 3)"), "{text}");
+    assert!(!dir.join("out/data.bin").exists());
+    // The other parts do not have to be restored again.
+    success(decode(&["abc.mp4"]));
+    assert_eq!(fs::read(dir.join("out/data.bin")).unwrap(), data);
+    assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 1);
+
+    // All at once, in any order, and to a file with another name.
+    let output = cli(
+        dir,
+        &[
+            "decode",
+            "video.part3of3.mp4",
+            "abc.mp4",
+            "again.bin",
+            password[0],
+            password[1],
+        ],
+    );
+    success(output);
+    assert_eq!(fs::read(dir.join("again.bin")).unwrap(), data);
+}
+
+#[test]
+fn a_split_job_continues_where_it_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(300_000);
+    fs::write(dir.join("data.bin"), &data).unwrap();
+    let encode = |split: &str| {
+        cli(
+            dir,
+            &[
+                "encode",
+                "data.bin",
+                "v.mp4",
+                "--no-password",
+                "--split",
+                split,
+            ],
+        )
+    };
+    let resume = dir.join("v.mp4.file2video-resume");
+    success(encode("100000"));
+    let first = fs::read(dir.join("v.part1of3.mp4")).unwrap();
+    for number in 1..=3 {
+        fs::remove_file(dir.join(format!("v.part{number}of3.mp4"))).unwrap();
+    }
+
+    // Stop the job as soon as the first part is there.
+    let mut child = worker(
+        dir,
+        &[
+            "encode",
+            "data.bin",
+            "v.mp4",
+            "--no-password",
+            "--split",
+            "100000",
+        ],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    for _ in 0..2000 {
+        if dir.join("v.part1of3.mp4").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // It may have been faster than this test.
+    if resume.exists() {
+        let made = fs::metadata(dir.join("v.part1of3.mp4")).unwrap();
+        assert!(failure(encode("200000")).contains("--split 100000"));
+        success(encode("100000"));
+        let kept = fs::metadata(dir.join("v.part1of3.mp4")).unwrap();
+        assert_eq!(made.modified().unwrap(), kept.modified().unwrap());
+        assert!(!resume.exists());
+    }
+    // Every job has its own number, so parts of two jobs never mix.
+    assert_ne!(fs::read(dir.join("v.part1of3.mp4")).unwrap(), first);
+    success(cli(dir, &["decode", "v.part2of3.mp4", "back.bin"]));
+    assert_eq!(fs::read(dir.join("back.bin")).unwrap(), data);
+}
+
+#[test]
+fn a_video_is_checked_and_described_without_restoring_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut data = noise(200_000);
+    fs::write(dir.join("data.bin"), &data).unwrap();
+    // Two ways to protect the password; older versions know the second.
+    success(cli(
+        dir,
+        &["encode", "data.bin", "a.mp4", "--password", "secret"],
+    ));
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "data.bin",
+            "b.mp4",
+            "--cells",
+            "--password",
+            "secret",
+        ],
+    ));
+    let info = |arguments: &[&str]| {
+        let output = cli(dir, arguments);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = info(&["info", "a.mp4"]);
+    assert!(text.contains("Argon2id") && !text.contains("data.bin"));
+    assert!(info(&["info", "b.mp4"]).contains("600,000 rounds of PBKDF2"));
+    let text = info(&["info", "a.mp4", "--password", "secret"]);
+    assert!(
+        text.contains("data.bin") && text.contains("200,000 bytes"),
+        "{text}"
+    );
+    let text = failure(cli(dir, &["info", "a.mp4", "--password", "wrong"]));
+    assert!(text.contains("authentication failed"), "{text}");
+
+    let check = |more: &[&str]| {
+        let mut arguments = vec!["verify", "a.mp4", "b.mp4", "--password", "secret"];
+        arguments.extend(more);
+        cli(dir, &arguments)
+    };
+    success(check(&[]));
+    success(check(&["--original", "data.bin"]));
+    data[150_000] ^= 1;
+    fs::write(dir.join("other.bin"), &data).unwrap();
+    let text = failure(check(&["--original", "other.bin"]));
+    assert!(text.contains("the same bytes"), "{text}");
+    let count = fs::read_dir(dir).unwrap().count();
+    assert_eq!(count, 4, "checking leaves no files");
+}
+
+#[test]
+fn stealth_and_online_videos_are_split_and_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    let data = noise(40_000);
+    fs::write(dir.join("data.bin"), &data).unwrap();
+    for (name, options) in [
+        ("grey", &["--online"][..]),
+        ("web", &["--online", "--stealth", "bg.mp4"]),
+        ("dense", &["--stealth", "bg.mp4", "--stealth-dense"]),
+    ] {
+        let video = format!("{name}.mp4");
+        let mut arguments = vec!["encode", "data.bin", &video, "--no-password"];
+        arguments.extend(["--split", "25000", "--verify"]);
+        arguments.extend(options);
+        success(cli(dir, &arguments));
+        let restored = format!("{name}.bin");
+        success(cli(
+            dir,
+            &["decode", &format!("{name}.part1of2.mp4"), &restored],
+        ));
+        assert_eq!(fs::read(dir.join(restored)).unwrap(), data);
+    }
+    // A small file needs no parts, also with this option.
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "data.bin",
+            "tube.mp4",
+            "--no-password",
+            "--online",
+            "--split",
+            "youtube",
+        ],
+    ));
+    assert!(dir.join("tube.mp4").exists());
+    let text = failure(cli(
+        dir,
+        &[
+            "encode",
+            "data.bin",
+            "x.mp4",
+            "--no-password",
+            "--split",
+            "youtube",
+        ],
+    ));
+    assert!(text.contains("--online"), "{text}");
+}
+
+#[test]
+fn an_example_shows_the_pattern() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    let difference = |strength: &str, more: &[&str]| {
+        let name = format!("{strength}{}.ppm", more.len());
+        let mut arguments = vec!["encode", "bg.mp4", &name, "--no-password", "--preview"];
+        arguments.extend(["--stealth", "bg.mp4", "--stealth-intensity", strength]);
+        arguments.extend(more);
+        success(cli(dir, &arguments));
+        let data = fs::read(dir.join(name)).unwrap();
+        let start = b"P6\n528 220\n255\n";
+        assert!(data.starts_with(start));
+        let rows = data[start.len()..].chunks(528 * 3);
+        let sum: u64 = rows
+            .map(|row| {
+                let (left, right) = row.split_at(264 * 3);
+                left.iter()
+                    .zip(right)
+                    .map(|(left, right)| u64::from(left.abs_diff(*right)))
+                    .sum::<u64>()
+            })
+            .sum();
+        sum as f64 / (264.0 * 220.0 * 3.0)
+    };
+    for more in [&["--stealth-dense"][..], &[], &["--online"]] {
+        let (weak, strong) = (difference("10", more), difference("50", more));
+        assert!(weak > 0.3 && strong > 1.5 * weak, "{weak} {strong}");
+        assert!(strong < 60.0, "{strong}");
+    }
+}
