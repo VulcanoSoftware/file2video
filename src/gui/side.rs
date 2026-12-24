@@ -201,7 +201,7 @@ impl App {
         let Some(arguments) = other.arguments(&calibration) else {
             return false;
         };
-        let Ok(job) = Job::start(&self.program, &arguments, &other.password, ctx) else {
+        let Ok(job) = Job::start(&self.program, &arguments, Some(&other.password), ctx) else {
             return false;
         };
         self.crowded = true;

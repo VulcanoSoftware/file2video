@@ -1204,7 +1204,7 @@ impl Example {
         let arguments = create
             .example_arguments(&path, calibration)
             .unwrap_or_default();
-        let job = Job::start(program, &arguments, "", ctx).map_err(|error| error.to_string())?;
+        let job = Job::start(program, &arguments, None, ctx).map_err(|error| error.to_string())?;
         self.job = Some((job, path));
         Ok(())
     }
@@ -1727,7 +1727,7 @@ impl App {
             arguments.push(argument);
         }
         self.notice = None;
-        match Job::start(&self.program, &arguments, password, ctx) {
+        match Job::start(&self.program, &arguments, Some(password), ctx) {
             Ok(job) => self.job = Some(job),
             Err(error) => {
                 self.shut_down = false;
@@ -3164,7 +3164,7 @@ mod tests {
         let ctx = egui::Context::default();
         let script = r#"read password; read a; read b; echo "Error: $a $b" >&2"#;
         let arguments = ["-c".into(), script.into()];
-        app.job = Some(Job::start(Path::new("sh"), &arguments, "", &ctx).unwrap());
+        app.job = Some(Job::start(Path::new("sh"), &arguments, None, &ctx).unwrap());
         click(&mut app, &ctx, "Pause");
         let job = app.job.as_mut().unwrap();
         assert!(job.is_paused());
@@ -3419,7 +3419,7 @@ while read -r line; do :; done"#;
             app.confirm_close = true;
             let ctx = egui::Context::default();
             // Like the real worker, `cat` waits until its input is closed.
-            app.job = Some(Job::start(Path::new("cat"), &[], "", &ctx).unwrap());
+            app.job = Some(Job::start(Path::new("cat"), &[], None, &ctx).unwrap());
             click(&mut app, &ctx, label);
             assert_eq!(
                 (app.confirm_close, app.closing),
@@ -3438,7 +3438,7 @@ while read -r line; do :; done"#;
             let mut app = app(temp.path());
             let ctx = egui::Context::default();
             let arguments = ["-c".into(), script.into()];
-            app.job = Some(Job::start(Path::new("sh"), &arguments, "", &ctx).unwrap());
+            app.job = Some(Job::start(Path::new("sh"), &arguments, None, &ctx).unwrap());
             click(&mut app, &ctx, label);
             let outcome = (0..500).find_map(|_| {
                 std::thread::sleep(Duration::from_millis(10));

@@ -41,14 +41,14 @@ pub enum Strength {
 }
 
 impl Strength {
-    pub fn of(password: &str) -> Self {
+    pub fn of(text: &str) -> Self {
         use zxcvbn::Score;
         // The rest hardly matters, and would take long.
-        let end = password
+        let end = text
             .char_indices()
             .nth(100)
-            .map_or(password.len(), |(end, _)| end);
-        match zxcvbn::zxcvbn(&password[..end], &["file2video"]).score() {
+            .map_or(text.len(), |(end, _)| end);
+        match zxcvbn::zxcvbn(&text[..end], &["file2video"]).score() {
             Score::Zero => Self::VeryWeak,
             Score::One => Self::Weak,
             Score::Two => Self::Fair,

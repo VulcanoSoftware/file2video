@@ -222,7 +222,7 @@ impl Job {
     pub fn start(
         program: &Path,
         arguments: &[OsString],
-        password: &str,
+        password: Option<&str>,
         ctx: &egui::Context,
     ) -> io::Result<Job> {
         Self::run(program, arguments, password, ctx, Stdio::null())
@@ -233,7 +233,7 @@ impl Job {
     pub fn start_reading(
         program: &Path,
         arguments: &[OsString],
-        password: &str,
+        password: Option<&str>,
         ctx: &egui::Context,
     ) -> io::Result<(Job, ChildStdout)> {
         let mut job = Self::run(program, arguments, password, ctx, Stdio::piped())?;
@@ -245,7 +245,7 @@ impl Job {
     fn run(
         program: &Path,
         arguments: &[OsString],
-        password: &str,
+        password: Option<&str>,
         ctx: &egui::Context,
         output: Stdio,
     ) -> io::Result<Job> {
@@ -259,7 +259,7 @@ impl Job {
         let mut stdin = child.stdin.take().expect("stdin is piped");
         // A worker that already stopped reports why on stderr.
         let _ = stdin
-            .write_all(password.as_bytes())
+            .write_all(password.unwrap_or_default().as_bytes())
             .and_then(|()| stdin.write_all(b"\n"))
             .and_then(|()| stdin.flush());
         let stderr = child.stderr.take().expect("stderr is piped");

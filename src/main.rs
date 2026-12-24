@@ -2450,8 +2450,8 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     details::fact(
         Group::Contents,
         "Encryption",
-        &if header.sealed {
-            format!("AES-256-GCM, the key takes {}", header.kdf)
+        &if let Some(lock) = &header.lock {
+            format!("AES-256-GCM, the key takes {}", lock.kdf)
         } else {
             "none, anyone with the video can restore the file".to_owned()
         },
@@ -2459,16 +2459,15 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     if matches!(job.goal, Goal::Describe) {
         let inside = describe_payload(&mut reader, &header, job.password)?;
         bail!(Enough(Restored {
-            sealed: header.sealed,
+            sealed: header.sealed(),
             ..inside
         }));
     }
     // Ask for a password only when the video actually carries ciphertext.
     let asked = Instant::now();
-    let password = if header.sealed {
-        job.password.get(false)?
-    } else {
-        Zeroizing::default()
+    let password = match header.sealed() {
+        true => Some(job.password.get(false)?),
+        false => None,
     };
     details::pause(asked);
     let dir = job.dir();
@@ -2492,7 +2491,7 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     // With a wrong password these bytes mean nothing, and that is the better
     // explanation.
     let mut refused = None;
-    let mut refuse = |error: anyhow::Error| match header.sealed {
+    let mut refuse = |error: anyhow::Error| match header.sealed() {
         true => {
             refused = Some(error);
             Ok(Some(Destination::Nothing))
@@ -2548,7 +2547,7 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     let mut restorer = Restorer::new(target, header.size, Box::new(inspect));
     crypto::unseal(
         &header,
-        &password,
+        password.as_ref().map(|password| password.as_slice()),
         |out| reader.read_exact(out),
         |data| restorer.write(data),
     )?;
@@ -2587,8 +2586,8 @@ fn describe_payload<R: ecc::Reread + Send>(
     password: &Password,
 ) -> Result<Restored> {
     let show = |name: &str, value: &str| details::fact(Group::Contents, name, value);
-    report::set("password", header.sealed);
-    if header.sealed && !password.is_given() {
+    report::set("password", header.sealed());
+    if header.sealed() && !password.is_given() {
         show(
             "File",
             &format!(
@@ -2598,22 +2597,24 @@ fn describe_payload<R: ecc::Reread + Send>(
         );
         return Ok(Restored::default());
     }
-    let password = if header.sealed {
-        password.get(false)?
-    } else {
-        Zeroizing::default()
+    let password = match header.sealed() {
+        true => Some(password.get(false)?),
+        false => None,
     };
     // Room for everything in front of the contents, and whole blocks.
     const LONGEST: u64 = 8192;
     const { assert!(format::META_SIZE + format::MAX_NAME + 64 <= LONGEST as usize) };
     let mut start = Zeroizing::new(vec![0; header.size.min(LONGEST) as usize]);
     reader.read_exact(&mut start)?;
-    let peek = crypto::Peek::new(header, &password)?;
+    let peek = crypto::Peek::new(
+        header,
+        password.as_ref().map(|password| password.as_slice()),
+    )?;
     peek.at(0, &mut start);
     let metadata = format::parse_metadata(&start, header.size)?;
     let Some(name) = metadata.name else {
         ensure!(
-            !header.sealed,
+            !header.sealed(),
             "authentication failed: wrong password, or a video from a very old version"
         );
         show("File", &details::exact_size(header.size));

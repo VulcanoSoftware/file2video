@@ -150,7 +150,7 @@ impl Viewer {
         let paths = batch(files, self.open.unwrap_or(0));
         let mut arguments = reading.arguments("view");
         arguments.extend(paths.iter().map(OsString::from));
-        match Job::start_reading(reading.program, &arguments, reading.password, ctx) {
+        match Job::start_reading(reading.program, &arguments, Some(reading.password), ctx) {
             Ok((job, mut out)) => {
                 let (sender, receiver) = channel();
                 std::thread::spawn(move || {
@@ -252,7 +252,7 @@ impl Finder {
         };
         let mut arguments = reading.arguments("search");
         arguments.push(needle.into());
-        match Job::start(reading.program, &arguments, reading.password, ctx) {
+        match Job::start(reading.program, &arguments, Some(reading.password), ctx) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.problem = Some(error.to_string()),
         }
@@ -385,7 +385,7 @@ impl Player {
         let (sender, receiver) = sync_channel(8);
         self.messages = receiver;
         self.job = None;
-        match Job::start_reading(&self.program, &arguments, "", ctx) {
+        match Job::start_reading(&self.program, &arguments, None, ctx) {
             Ok((job, out)) => {
                 self.job = Some(job);
                 let ctx = ctx.clone();
@@ -631,7 +631,7 @@ mod tests {
         let reading = Reading {
             program: &program,
             video: Path::new("x.mp4"),
-            password: "",
+            password: Default::default(),
         };
         let files = ["a.txt", "b.png"].map(|path| (path.to_owned(), 10));
         let mut viewer = Viewer::default();

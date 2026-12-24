@@ -2,7 +2,7 @@
 //! the file in memory. Crypto primitives are RustCrypto.
 use aes::Aes256;
 use aes::cipher::{BlockEncrypt, InnerIvInit, KeyInit, StreamCipher};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ghash::GHash;
 use ghash::universal_hash::UniversalHash;
 use rayon::prelude::*;
@@ -123,16 +123,19 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(out)
 }
 
-pub struct Header {
+/// What turns the password into the encryption of one video.
+pub struct Lock {
     pub kdf: Kdf,
-    pub salt: [u8; 16],
-    pub nonce: [u8; 12],
+    salt: [u8; 16],
+    nonce: [u8; 12],
+}
+
+pub struct Header {
+    /// Absent for `--no-password` videos, which only have a checksum.
+    pub lock: Option<Lock>,
     pub size: u64,
     pub tag: [u8; 16],
     pub hash: [u8; 32],
-    /// False for `--no-password` videos: the header carries a plaintext
-    /// SHA-256 instead of AES-GCM material.
-    pub sealed: bool,
     /// True when an unencrypted payload was turned into noise with a public
     /// key; false for the older videos that store it as is.
     pub scrambled: bool,
@@ -142,13 +145,14 @@ impl Header {
     pub fn new(kdf: Kdf, size: u64) -> Result<Self> {
         ensure!(size <= MAX_GCM, "file exceeds the AES-GCM size limit");
         Ok(Self {
-            kdf: kdf.check()?,
-            salt: random()?,
-            nonce: random()?,
+            lock: Some(Lock {
+                kdf: kdf.check()?,
+                salt: random()?,
+                nonce: random()?,
+            }),
             size,
             tag: [0; 16],
             hash: [0; 32],
-            sealed: true,
             scrambled: false,
         })
     }
@@ -159,28 +163,35 @@ impl Header {
     pub fn plain(size: u64) -> Result<Self> {
         ensure!(size <= MAX_GCM, "file exceeds the AES-GCM size limit");
         Ok(Self {
-            kdf: Kdf::Pbkdf2(0),
-            salt: [0; 16],
-            nonce: [0; 12],
+            lock: None,
             size,
             tag: [0; 16],
             hash: [0; 32],
-            sealed: false,
             scrambled: true,
         })
     }
 
+    /// Whether the video has a password.
+    pub fn sealed(&self) -> bool {
+        self.lock.is_some()
+    }
+
     pub fn bytes(&self) -> [u8; CRYPTO_SIZE] {
         let mut out = [0u8; CRYPTO_SIZE];
-        out[..9].copy_from_slice(match (self.sealed, self.scrambled, self.kdf) {
-            (true, _, Kdf::Pbkdf2(_)) => b"CFVLT001\x01",
-            (true, _, Kdf::Argon2 { .. }) => b"CFVLT001\x03",
-            (false, true, _) => b"CFVLT001\x02",
-            (false, false, _) => b"CFVLT001\x00",
-        });
-        out[12..16].copy_from_slice(&self.kdf.bytes());
-        out[16..32].copy_from_slice(&self.salt);
-        out[32..44].copy_from_slice(&self.nonce);
+        out[..9].copy_from_slice(
+            match (self.lock.as_ref().map(|lock| lock.kdf), self.scrambled) {
+                (Some(Kdf::Pbkdf2(_)), _) => b"CFVLT001\x01",
+                (Some(Kdf::Argon2 { .. }), _) => b"CFVLT001\x03",
+                (None, true) => b"CFVLT001\x02",
+                (None, false) => b"CFVLT001\x00",
+            },
+        );
+        // These stay zero without a password.
+        if let Some(lock) = &self.lock {
+            out[12..16].copy_from_slice(&lock.kdf.bytes());
+            out[16..32].copy_from_slice(&lock.salt);
+            out[32..44].copy_from_slice(&lock.nonce);
+        }
         out[44..60].copy_from_slice(&self.tag);
         out[60..68].copy_from_slice(&self.size.to_be_bytes());
         out[68..100].copy_from_slice(&self.hash);
@@ -194,7 +205,7 @@ impl Header {
             b"CFVLT001\x00" => (false, false),
             _ => bail!("invalid encryption header"),
         };
-        let kdf = match bytes[8] {
+        let kdf = || match bytes[8] {
             3 => Kdf::Argon2 {
                 mebibytes: u16_at(bytes, 12),
                 passes: bytes[14],
@@ -202,21 +213,23 @@ impl Header {
             },
             _ => Kdf::Pbkdf2(u32_at(bytes, 12)),
         };
-        if sealed {
-            kdf.check()?;
-        }
+        let lock = match sealed {
+            true => Some(Lock {
+                kdf: kdf().check()?,
+                salt: bytes[16..32].try_into().unwrap(),
+                nonce: bytes[32..44].try_into().unwrap(),
+            }),
+            false => None,
+        };
         ensure!(
             size <= MAX_GCM && u64_at(bytes, 60) == size,
             "invalid ciphertext length"
         );
         Ok(Self {
-            kdf,
-            salt: bytes[16..32].try_into().unwrap(),
-            nonce: bytes[32..44].try_into().unwrap(),
+            lock,
             size,
             tag: bytes[44..60].try_into().unwrap(),
             hash: bytes[68..100].try_into().unwrap(),
-            sealed,
             scrambled,
         })
     }
@@ -235,10 +248,10 @@ pub fn password_bytes(password: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-/// The public key that scrambles `--no-password` payloads. It hides nothing:
-/// video encoders damage flat areas between noise beyond repair, so runs of
+/// Not a secret: the seed of the noise over `--no-password` payloads. Video
+/// encoders damage flat areas between noise beyond repair, so runs of
 /// equal bytes (programs, disk images) must look like noise as well.
-const SCRAMBLE_KEY: &[u8; 32] = b"file2video: public scramble key.";
+const NOISE_SEED: &[u8; 32] = include_bytes!("noise.seed");
 /// Bytes that one thread encrypts at once.
 const PART: usize = 128 * 1024;
 /// Bytes that are processed at once. A multiple of the cipher's blocks.
@@ -298,14 +311,15 @@ struct Work {
 
 impl Work {
     /// `password` is only used when the header says that there is one.
-    fn new(header: &Header, password: &[u8]) -> Result<Self> {
-        if header.sealed {
-            let key = header.kdf.derive(password, &header.salt)?;
-            return Ok(Self::with_key(header.nonce, header.size, &key));
+    fn new(header: &Header, password: Option<&[u8]>) -> Result<Self> {
+        if let Some(lock) = &header.lock {
+            let password = password.context("this video needs a password")?;
+            let key = lock.kdf.derive(password, &lock.salt)?;
+            return Ok(Self::with_key(lock.nonce, header.size, &key));
         }
         Ok(Self {
             cipher: header.scrambled.then(|| Cipher {
-                aes: Aes256::new(SCRAMBLE_KEY.into()),
+                aes: Aes256::new(NOISE_SEED.into()),
                 start: [0; BLOCK],
             }),
             tag: None,
@@ -315,8 +329,9 @@ impl Work {
 
     fn with_key(nonce: [u8; 12], size: u64, key: &[u8; 32]) -> Self {
         let aes = Aes256::new(key.into());
-        let mut h = [0u8; BLOCK];
-        aes.encrypt_block((&mut h).into());
+        // The key of the tag is an encrypted block of zeros.
+        let mut hash_key = ghash::Key::default();
+        aes.encrypt_block(&mut hash_key);
         let mut start = [0u8; BLOCK];
         start[..12].copy_from_slice(&nonce);
         start[15] = 1; // J0 for the 96-bit nonce.
@@ -326,7 +341,7 @@ impl Work {
         Self {
             cipher: Some(Cipher { aes, start }),
             tag: Some(Tag {
-                ghash: GHash::new((&h).into()),
+                ghash: GHash::new(&hash_key),
                 mask,
                 size,
             }),
@@ -385,11 +400,11 @@ pub struct Sealer<R> {
 impl<R: Read + Send> Sealer<R> {
     /// `password` comes with the way to make a key of it.
     pub fn new(source: R, size: u64, password: Option<(&[u8], Kdf)>) -> Result<Self> {
-        let (header, password) = match password {
-            Some((password, kdf)) => (Header::new(kdf, size)?, password),
-            None => (Header::plain(size)?, &[][..]),
+        let header = match password {
+            Some((_, kdf)) => Header::new(kdf, size)?,
+            None => Header::plain(size)?,
         };
-        Self::with(source, header, password)
+        Self::with(source, header, password.map(|(password, _)| password))
     }
 
     /// Gives exactly the same bytes as an earlier job. This is only safe for
@@ -402,14 +417,18 @@ impl<R: Read + Send> Sealer<R> {
     ) -> Result<Self> {
         let header = Header::parse(bytes, size)?;
         ensure!(
-            header.sealed == password.is_some(),
+            header.sealed() == password.is_some(),
             "an earlier job for this video {} a password",
-            if header.sealed { "had" } else { "did not have" }
+            if header.sealed() {
+                "had"
+            } else {
+                "did not have"
+            }
         );
-        Self::with(source, header, password.unwrap_or_default())
+        Self::with(source, header, password)
     }
 
-    fn with(source: R, header: Header, password: &[u8]) -> Result<Self> {
+    fn with(source: R, header: Header, password: Option<&[u8]>) -> Result<Self> {
         let size = header.size;
         let work = Work::new(&header, password)?;
         let mut sealer = Self {
@@ -529,7 +548,7 @@ impl<R: Read + Send> Read for Sealer<R> {
 pub struct Peek(Work);
 
 impl Peek {
-    pub fn new(header: &Header, password: &[u8]) -> Result<Self> {
+    pub fn new(header: &Header, password: Option<&[u8]>) -> Result<Self> {
         Ok(Self(Work::new(header, password)?))
     }
 
@@ -545,7 +564,7 @@ impl Peek {
 /// this succeeds, the bytes can be trusted.
 pub fn unseal(
     header: &Header,
-    password: &[u8],
+    password: Option<&[u8]>,
     mut read: impl FnMut(&mut [u8]) -> Result<()> + Send,
     mut write: impl FnMut(&[u8]) -> Result<()> + Send,
 ) -> Result<()> {
@@ -588,7 +607,7 @@ pub fn unseal(
     }
     let (tag, hash) = work.finish();
     let genuine = bool::from(tag.ct_eq(&header.tag) & hash.ct_eq(&header.hash));
-    if header.sealed {
+    if header.sealed() {
         ensure!(
             genuine,
             "authentication failed: wrong password or damaged video"
@@ -613,11 +632,11 @@ mod tests {
         assert_eq!(&bytes[..8], b"CFVLT001");
         assert_eq!(bytes[8], 2);
         let parsed = Header::parse(&bytes, 12321)?;
-        assert!(!parsed.sealed && parsed.scrambled);
+        assert!(!parsed.sealed() && parsed.scrambled);
         // Videos from before the scrambling stay readable.
         header.scrambled = false;
         let old = Header::parse(&header.bytes(), 12321)?;
-        assert!(!old.sealed && !old.scrambled);
+        assert!(!old.sealed() && !old.scrambled);
         assert_eq!(parsed.size, 12321);
         assert_eq!(parsed.hash, [7; 32]);
         // The encrypted magic and any other lead-in stay valid only as-is.
@@ -630,6 +649,17 @@ mod tests {
         Ok(())
     }
 
+    /// A password, and another one.
+    fn passwords() -> Result<[[u8; 16]; 2]> {
+        Ok([random()?, random()?])
+    }
+
+    #[test]
+    fn the_noise_never_changes() {
+        // Older videos cannot be read with another seed.
+        assert_eq!(NOISE_SEED, b"file2video: public scramble key.");
+    }
+
     /// Seals and unseals, and gives the header with the stored bytes.
     fn round_trip(plain: &[u8], password: Option<(&[u8], Kdf)>) -> Result<(Header, Vec<u8>)> {
         let mut sealer = Sealer::new(plain, plain.len() as u64, password)?;
@@ -637,16 +667,12 @@ mod tests {
         sealer.read_to_end(&mut stored)?;
         let header = sealer.finish()?;
         let stored = stored.split_off(CRYPTO_SIZE);
-        let restored = restore(
-            &header,
-            &stored,
-            password.map_or(&[], |password| password.0),
-        )?;
+        let restored = restore(&header, &stored, password.map(|(password, _)| password))?;
         assert!(restored == plain);
         Ok((header, stored))
     }
 
-    fn restore(header: &Header, mut stored: &[u8], password: &[u8]) -> Result<Vec<u8>> {
+    fn restore(header: &Header, mut stored: &[u8], password: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut restored = Vec::new();
         let read = |out: &mut [u8]| Ok(stored.read_exact(out)?);
         unseal(header, password, read, |data| {
@@ -663,16 +689,16 @@ mod tests {
         assert!(stored.iter().filter(|&&byte| byte == 0).count() < 4000);
         // The same noise as one thread makes, which older videos contain.
         let mut expected = vec![0; 640_000];
-        let aes = Aes256::new(SCRAMBLE_KEY.into());
+        let aes = Aes256::new(NOISE_SEED.into());
         ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&[0; BLOCK]).into()))
             .apply_keystream(&mut expected);
         assert!(stored == expected);
         // One flipped byte must fail the integrity check.
         stored[123] ^= 1;
-        assert!(restore(&header, &stored, b"").is_err());
+        assert!(restore(&header, &stored, None).is_err());
         // The oldest videos contain the bytes as they are.
         header.scrambled = false;
-        assert!(restore(&header, &vec![0; 640_000], b"")? == vec![0; 640_000]);
+        assert!(restore(&header, &vec![0; 640_000], None)? == vec![0; 640_000]);
         Ok(())
     }
 
@@ -692,17 +718,19 @@ mod tests {
             2 * whole + 7,
         ] {
             let plain: Vec<u8> = (0..n).map(|i| (i * 113) as u8).collect();
-            let (header, stored) = round_trip(&plain, Some((b"secret", Kdf::Pbkdf2(2))))?;
-            let mut key = [0; 32];
-            pbkdf2::pbkdf2_hmac::<Sha256>(b"secret", &header.salt, 2, &mut key);
+            let [password, wrong] = passwords()?;
+            let (header, stored) = round_trip(&plain, Some((&password, Kdf::Pbkdf2(2))))?;
+            let lock = header.lock.as_ref().unwrap();
+            let key = pbkdf2::pbkdf2_hmac_array::<Sha256, 32>(&password, &lock.salt, 2);
             let mut expected = plain.clone();
             let tag = Aes256Gcm::new((&key).into())
-                .encrypt_in_place_detached((&header.nonce).into(), b"", &mut expected)
+                .encrypt_in_place_detached((&lock.nonce).into(), b"", &mut expected)
                 .unwrap();
             assert!(stored == expected);
             assert_eq!(header.tag.as_slice(), tag.as_slice());
             assert_eq!(header.hash.as_slice(), Sha256::digest(&plain).as_slice());
-            assert!(restore(&header, &stored, b"Secret").is_err());
+            assert!(restore(&header, &stored, Some(&wrong)).is_err());
+            assert!(restore(&header, &stored, None).is_err());
         }
         Ok(())
     }
@@ -714,13 +742,14 @@ mod tests {
             passes: 2,
             lanes: 2,
         };
-        let (header, stored) = round_trip(b"hello", Some((b"secret", kdf)))?;
-        assert!(restore(&header, &stored, b"Secret").is_err());
+        let [password, wrong] = passwords()?;
+        let (header, stored) = round_trip(b"hello", Some((&password, kdf)))?;
+        assert!(restore(&header, &stored, Some(&wrong)).is_err());
         let bytes = header.bytes();
         assert_eq!(bytes[8], 3);
         let parsed = Header::parse(&bytes, 5)?;
-        assert_eq!(parsed.kdf, kdf);
-        assert_eq!(restore(&parsed, &stored, b"secret")?, b"hello");
+        assert_eq!(parsed.lock.as_ref().unwrap().kdf, kdf);
+        assert_eq!(restore(&parsed, &stored, Some(&password))?, b"hello");
         for (at, value) in [(12, 255), (14, 0), (14, 99), (15, 0), (15, 99)] {
             let mut wrong = bytes;
             wrong[at] = value;
