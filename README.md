@@ -161,7 +161,7 @@ VP9 plays in VLC, mpv, Chrome, Edge, Firefox and on Android. It does **not** pla
 - Every frame carries data, so the noise is equally strong all the time.
 - Very dark and very bright parts of the background become a little lighter and darker. Without that room whole blocks have to move, which shows as spots and takes more bytes.
 - 4 parity symbols are enough by default, because the pixels are known exactly.
-- A lower intensity uses smaller steps and, below 15, fewer waves. That hides the layer better and makes the video larger: 1.10x the file at 25, 1.2x at 15 and 1.5x at 5.
+- A lower intensity uses smaller steps and, below 15, fewer waves. That hides the layer better and makes the video larger: 1.07x the file at 25, 1.16x at 15 and 1.7x at 5.
 - Backgrounds of hard black and white dots are the worst case: 2 to 3 times the file.
 - Any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means [block pairs](#block-pairs) with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
 
