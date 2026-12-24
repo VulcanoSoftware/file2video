@@ -52,7 +52,7 @@ pub fn free(folder: &Path) -> Option<u64> {
 }
 
 /// The memory that programs can still use. `None` when the system does not
-/// say; macOS only tells how much there is, so half of that counts.
+/// say.
 pub fn memory() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -65,19 +65,27 @@ pub fn memory() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut size = 0u64;
-        let mut length = size_of::<u64>();
-        // SAFETY: the name ends with a zero, and the answer fits in `size`.
+        unsafe extern "C" {
+            // The one of `libc` is deprecated.
+            fn mach_host_self() -> libc::mach_port_t;
+        }
+        // SAFETY: only numbers, so zeros are valid.
+        let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `pages` has the layout and the size that the system expects.
         let failed = unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut size).cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
+            libc::host_statistics64(
+                mach_host_self(),
+                libc::HOST_VM_INFO64,
+                (&raw mut pages).cast(),
+                &mut count,
             )
         };
-        (failed == 0).then_some(size / 2)
+        // SAFETY: this only asks for a number.
+        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        // What was not used for a while makes room for something else.
+        let free = u64::from(pages.free_count) + u64::from(pages.inactive_count);
+        (failed == 0).then_some(free * size)
     }
     #[cfg(windows)]
     {
