@@ -273,7 +273,7 @@ impl Saved {
             let mut file = crate::temporary(crate::parent(path))?;
             file.write_all(self.text().as_bytes())?;
             file.as_file().sync_all()?;
-            file.persist(path)?;
+            replace(file, path)?;
             Ok(())
         };
         write().with_context(|| format!("could not write {}", path.display()))
@@ -282,6 +282,23 @@ impl Saved {
     fn count(&self) -> u64 {
         self.total.div_ceil(self.each).max(1)
     }
+}
+
+/// Puts a new file in the place of an old one. A virus scanner on Windows can
+/// have the old one open for a moment, which makes this fail.
+fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    for _ in 0..20 {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::PermissionDenied => {
+                file = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    file.persist(path)?;
+    Ok(())
 }
 
 /// An earlier job for this file that can go on: how it was split, how many
@@ -732,6 +749,7 @@ mod tests {
         let resume = resume_path(&output);
         let mut file = OpenOptions::new().append(true).open(&resume)?;
         file.write_all(b"done")?;
+        drop(file);
         let mut again = start(1024, None)?;
         assert!(again.is_done(1) && again.is_checked(1) && !again.is_done(0));
         assert_eq!(again.part(0), plan.part(0));
@@ -770,6 +788,24 @@ mod tests {
         // An existing video is never replaced.
         fs::write(part_path(&output, 2, 3), "")?;
         assert!(start(1024, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_open_for_a_moment_can_be_replaced() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("file");
+        fs::write(&path, "old")?;
+        let open = File::open(&path)?;
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(open);
+        });
+        let mut file = crate::temporary(temp.path())?;
+        file.write_all(b"new")?;
+        replace(file, &path)?;
+        assert_eq!(fs::read(&path)?, b"new");
+        scanner.join().unwrap();
         Ok(())
     }
 
