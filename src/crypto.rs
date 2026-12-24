@@ -8,6 +8,7 @@ use ghash::universal_hash::UniversalHash;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
+use std::sync::LazyLock;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -251,7 +252,15 @@ pub fn password_bytes(password: &str) -> Result<Zeroizing<Vec<u8>>> {
 /// Not a secret: the seed of the noise over `--no-password` payloads. Video
 /// encoders damage flat areas between noise beyond repair, so runs of
 /// equal bytes (programs, disk images) must look like noise as well.
-const NOISE_SEED: &[u8; 32] = include_bytes!("noise.seed");
+static NOISE_SEED: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let text = include_str!("noise.hex").as_bytes();
+    let digit = |place: usize| {
+        let shown = char::from(text[place]);
+        let value = (0..16).position(|value| char::from_digit(value, 16) == Some(shown));
+        value.expect("noise.hex has 64 digits") as u8
+    };
+    std::array::from_fn(|index| digit(2 * index) << 4 | digit(2 * index + 1))
+});
 /// Bytes that one thread encrypts at once.
 const PART: usize = 128 * 1024;
 /// Bytes that are processed at once. A multiple of the cipher's blocks.
@@ -319,7 +328,7 @@ impl Work {
         }
         Ok(Self {
             cipher: header.scrambled.then(|| Cipher {
-                aes: Aes256::new(NOISE_SEED.into()),
+                aes: Aes256::new((&*NOISE_SEED).into()),
                 start: [0; BLOCK],
             }),
             tag: None,
@@ -657,7 +666,7 @@ mod tests {
     #[test]
     fn the_noise_never_changes() {
         // Older videos cannot be read with another seed.
-        assert_eq!(NOISE_SEED, b"file2video: public scramble key.");
+        assert_eq!(&*NOISE_SEED, b"file2video: public scramble key.");
     }
 
     /// Seals and unseals, and gives the header with the stored bytes.
@@ -689,7 +698,7 @@ mod tests {
         assert!(stored.iter().filter(|&&byte| byte == 0).count() < 4000);
         // The same noise as one thread makes, which older videos contain.
         let mut expected = vec![0; 640_000];
-        let aes = Aes256::new(NOISE_SEED.into());
+        let aes = Aes256::new((&*NOISE_SEED).into());
         ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, (&[0; BLOCK]).into()))
             .apply_keystream(&mut expected);
         assert!(stored == expected);
