@@ -491,6 +491,7 @@
     if (bVal("b-preset")) parts.push("--preset " + bVal("b-preset"));
     if (bNum("b-ecc") !== null) parts.push("--ecc-symbols " + bNum("b-ecc"));
     if (split) parts.push("--split " + split);
+    if (bEl("b-photos").checked) parts.push("--photos false");
     if (bEl("b-verify").checked) parts.push("--verify");
     if (bNum("b-pbkdf2") !== null) parts.push("--pbkdf2-iterations " + bNum("b-pbkdf2"));
     if (bVal("b-gpu")) parts.push("--gpu " + bVal("b-gpu"));
@@ -536,7 +537,7 @@
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
     "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
     "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log", "b-gentle",
-    "b-split", "b-verify"];
+    "b-split", "b-verify", "b-photos"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };
 

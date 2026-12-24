@@ -59,6 +59,8 @@ More that the window can do:
 
 - **Several files and folders:** drop them together, or click *Add files* or *Add a folder*. Each becomes its own video, one after the other, and one that fails does not stop the rest. Or tick *Put everything in one video*. A folder is always one video, and comes back as a folder.
 - **Only some files back:** click *What is in it?* on a video with several files, tick the ones you want and restore only those.
+- **Look before you restore:** *What is in it?* also shows photos and text files right in the window. *Search in the files* finds words in the names and in plain text (not in PDF or Word files). The video is checked first, and nothing of your files is written to the disk.
+- **Play it** plays a video in the window, without sound. *Open in your own player* gives the sound too.
 - **What to expect:** before you start, the window shows about how large and how long the video becomes. After the first larger video of a kind it also knows how long that takes on your computer; it keeps those speeds in its cache folder and sends them nowhere.
 - **An example of stealth:** tick *Show an example* to see a piece of the background without and with your file, and move the slider until you like it. It moves like the real video, because some patterns only show then.
 - **Passwords:** the window says how strong a password is, and *Make a strong one* makes a random one. Copy it to a safe place, because nobody can recover it.
@@ -68,6 +70,10 @@ More that the window can do:
 - **Pause** lets a job stand still until you click *Continue*, and *Keep the computer usable* makes it use half of the processor and wait for every other program.
 - **When it is ready** and you are in another window, you get a notification (on Windows the button in the taskbar flashes). While a job runs you can also tick *Shut the computer down when everything is ready*. That only happens when everything worked, and you have a minute to stop it.
 - **What is in it?** and **Only check it** look into a video without restoring it.
+- **The queue:** drag files by the dots in front of them to change the order, or select the dots and use the arrow keys.
+- **Speed:** while a job runs, a graph shows how fast it goes. Point at it to see the numbers.
+- **Colours:** choose light, dark, black, sand or your own background, and a colour for the buttons. The window remembers it.
+- **Tour:** the first time, a short tour shows where everything is. You can skip it and open it again with *Tour*.
 
 You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder; FFmpeg is downloaded when it is missing.
 
@@ -113,6 +119,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. 
 | `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or `youtube` for the longest video that YouTube accepts (with `--online`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
+| `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
 | `--verify` | off | Read the finished video back and compare every byte with the file, so that you can delete the file safely. A video that fails is removed. |
 | `--pbkdf2-iterations` | none | Protect the password with PBKDF2-HMAC-SHA256 and this many iterations (1–10,000,000) instead of with Argon2id. `--cells` always uses PBKDF2 (600,000 iterations by default), because older versions know nothing else. |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
@@ -143,6 +150,13 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. 
 - `--only` saves disk space but not time: the whole video is still read, because only that proves that nothing was changed.
 - All other options work too, such as `--split` and `verify --original <FOLDER>`.
 - Versions of file2video without this feature refuse these videos.
+
+#### Photos
+
+A JPEG photo is compressed already, so ordinary compression gains nothing. file2video replaces only the last step of that compression by a better one ([Lepton](https://github.com/microsoft/lepton_jpeg_rust)), which makes most photos 18 to 25% smaller. Before that is used, every photo is restored and compared, and a photo that does not come back exactly or does not become smaller is stored as it is.
+
+- It takes time: about 5 MB/s for every processor core while making the video, and 10 MB/s while restoring. With `--photos false` a regular video of many photos is ready much sooner.
+- It is only used when at least a tenth of the bytes are photos, and never with `--cells`, which older versions must be able to read. Versions of file2video without this feature refuse the video.
 
 #### Several videos, and continuing a job
 
@@ -399,6 +413,14 @@ Reads one or more videos completely, checks them like `decode` does, and writes 
 
 Shows what kind of video it is, how it is protected, and whether it has a password. The name and the size of the file, and the list of files when there are several, are visible when there is no password or when you give it. Only the start of the video is read, so this says nothing about damage; use `verify` for that.
 
+### `view <INPUT> [PATH]`
+
+Writes one file from a video to the standard output, without restoring it: `file2video view photos.mp4 notes/list.txt`. The path is only needed when the video has several files. Nothing comes out before the whole video was checked, so the file has to fit in memory and can be at most 64 MB.
+
+### `search <INPUT> <TEXT>`
+
+Finds text in the names and in the plain text files of a video, without restoring them, and prints `path:line: text`. Upper and lower case are the same. Binary files such as PDF and Word documents are only found by their name, and at most 1000 places are shown. With `--json` the answer has `matches` with `path`, `line` (0 for a name) and `text`.
+
 ### `estimate <INPUT>...`
 
 Prints the exact encrypted size, frame count and playback duration for a file, without writing any video. It accepts the same video options as `encode`, plus `--optimise`: with a fresh calibration it also prints which backend and frame mode an optimised encode would use on this machine. It never benchmarks and cannot predict the MP4 file size or the encoding time.
@@ -493,6 +515,7 @@ gpu = auto
 # stealth_dense = on
 # stealth_gaps = off
 # h264 = off
+# photos = off
 # stealth_no_audio = off
 ```
 
