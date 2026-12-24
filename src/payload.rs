@@ -111,7 +111,8 @@ impl Source<'_> {
             return Ok(part);
         }
         let bytes: u64 = photos.iter().map(|photo| photo.end - photo.start).sum();
-        Ok(part - (1.0 - photos::RATIO) * bytes as f64 / size as f64)
+        // A strange photo can also become smaller in the usual way.
+        Ok((part - (1.0 - photos::RATIO) * bytes as f64 / size as f64).max(0.0))
     }
 
     /// Where the whole photos are.
@@ -862,6 +863,21 @@ mod tests {
         file.rewind()?;
         file.read_to_end(&mut data)?;
         Ok((name, data))
+    }
+
+    #[test]
+    fn nothing_becomes_smaller_than_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.jpg");
+        let mut photo = vec![0; 1 << 20];
+        photo[..4].copy_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+        photo[(1 << 20) - 2..].copy_from_slice(&[0xff, 0xd9]);
+        fs::write(&path, photo)?;
+        let source = Source::from(path.as_path());
+        assert!(!source.photos()?.is_empty());
+        let part = source.estimate(true)?;
+        assert!((0.0..0.1).contains(&part), "{part}");
+        Ok(())
     }
 
     #[test]
