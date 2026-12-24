@@ -938,11 +938,16 @@ fn the_dense_layer_is_small_over_many_frames() {
     }
 
     // The noise is about as strong in every frame, so it does not blink.
-    let brightness = |name: &str| {
+    // FFmpeg repeats the background here too, because newer versions show its
+    // last frame twice.
+    let count = frames.to_string();
+    let brightness = |name: &str, repeat: &str| {
         let output = Command::new("ffmpeg")
             .current_dir(dir)
-            .args(["-hide_banner", "-loglevel", "error", "-i", name])
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(["-stream_loop", repeat, "-i", name])
             .args(["-map", "0:v", "-vf", "scale=240:144:flags=bicubic"])
+            .args(["-r", "30", "-fps_mode", "cfr", "-frames:v", &count])
             .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
             .output()
             .unwrap();
@@ -950,10 +955,13 @@ fn the_dense_layer_is_small_over_many_frames() {
         output.stdout
     };
     let frame = 240 * 144 * 3 / 2;
-    let (video, background) = (brightness("video.mp4"), brightness("background.mp4"));
+    let (video, background) = (
+        brightness("video.mp4", "0"),
+        brightness("background.mp4", "-1"),
+    );
     let noise: Vec<f64> = video
         .chunks_exact(frame)
-        .zip(background.chunks_exact(frame).cycle())
+        .zip(background.chunks_exact(frame))
         .map(|(a, b)| {
             let pixels = a.iter().zip(b).take(240 * 144);
             pixels.map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>()
