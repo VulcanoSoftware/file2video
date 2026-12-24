@@ -3443,6 +3443,16 @@ while read -r line; do :; done"#;
         }
         assert!(closed && app.outcome.is_none());
         assert_eq!(SHOWN.load(Ordering::Relaxed), 1);
+
+        // Somebody cancels just before the files are there.
+        let script = script.replace(r"\n@open\t/a folder\n' >&2", "\\n' >&2");
+        let script = format!("{script}\nprintf '@open\\t/a folder\\n' >&2; sleep 0.3");
+        fs::write(&app.program, script).unwrap();
+        app.start(Task::Open, &ctx);
+        frame(&mut app, &ctx, Vec::new());
+        app.job.as_mut().unwrap().cancel();
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert_eq!(SHOWN.load(Ordering::Relaxed), 1);
     }
 
     /// Draws the window and clicks on a label, as soon as it is there.

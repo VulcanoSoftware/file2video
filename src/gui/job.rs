@@ -353,7 +353,7 @@ impl Job {
     /// The same, but only once.
     pub fn newly_open(&mut self) -> Option<PathBuf> {
         let new = !std::mem::replace(&mut self.shown, true);
-        self.open.clone().filter(|_| new)
+        self.open().filter(|_| new).map(Path::to_owned)
     }
 
     pub fn take_graph(&mut self) -> Graph {
