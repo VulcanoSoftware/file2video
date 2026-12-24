@@ -1034,7 +1034,7 @@ pub(crate) fn overlay<R: Read + Send>(
         hold: 1,
         crf: overlay::QUALITY,
         limit: (size * 8) as u64 * u64::from(settings.fps) * 8 / 100,
-        level: (f32::from(grid.intensity) * 0.8) as u8,
+        level: grid.level(),
         interval: 250,
         pictures: total,
     };

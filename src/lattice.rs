@@ -827,6 +827,14 @@ impl Grid {
         slots
     }
 
+    /// The darkest that a background may be, and how far from white it stays.
+    /// Closer to the end of the range whole blocks would have to move, which
+    /// shows as spots and takes more bytes.
+    pub(crate) fn level(&self) -> u8 {
+        let share = if self.is_robust() { 2.4 } else { 1.6 };
+        (f32::from(self.intensity) * share).min(80.0) as u8
+    }
+
     /// How `overlay` draws this layer.
     pub(crate) fn shape(&self) -> Shape {
         // The robust layer is right in the middle of its intervals. The other

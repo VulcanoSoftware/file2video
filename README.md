@@ -148,18 +148,18 @@ VP9 plays in VLC, mpv, Chrome, Edge, Firefox and on Android. It does **not** pla
 
 ### The dense layer
 
-`--stealth-dense` is the choice for a small video. Measured with a 720p background at intensity 40 (40 MB file, four CPU cores at 2.1 GHz):
+`--stealth-dense` is the choice for a small video. Measured with a 720p background on four CPU cores at 2.1 GHz (the first row with 1 GB at the default intensity, the others with 40 MB at 40):
 
 | Layer | Video size | Encoding speed |
 | --- | --- | --- |
-| Dense layer, calm background | 1.07x the file | 15 MB/s |
-| Dense layer, very busy background | 1.13x the file | 9 MB/s |
+| Dense layer, talking and game recordings | 1.07x the file | 21 MB/s |
 | With `--h264` | 2.0x the file | 5.9 MB/s |
 | With `--h264 --stealth-gaps` | 1.5x the file | 6.8 MB/s |
 
 - VP9 stores a picture as 8×8 blocks of 64 waves. Every wave carries one of three meanings: whether its strength, counted in steps, leaves 0, 1 or 2 after division by three. Moving it to the right one takes a change of at most one step, and saying "one down, nothing or one up" takes just as many bits as the data itself.
 - **This is close to the limit.** Data that cannot be compressed can never take less than 1.0x its size. Of the 7% on top of that, 2% is error correction and block headers, 1% is lost where a value needs more than one step, and the rest is the background.
 - Every frame carries data, so the noise is equally strong all the time.
+- Very dark and very bright parts of the background become a little lighter and darker. Without that room whole blocks have to move, which shows as spots and takes more bytes.
 - 4 parity symbols are enough by default, because the pixels are known exactly.
 - A lower intensity uses smaller steps and, below 15, fewer waves. That hides the layer better and makes the video larger: 1.10x the file at 25, 1.2x at 15 and 1.5x at 5.
 - Backgrounds of hard black and white dots are the worst case: 2 to 3 times the file.
@@ -229,7 +229,7 @@ Documents and other files that can be compressed take less. The videos are long,
 
 A video that would take more than ten minutes gets pictures of up to 1920×1080, and one that would still take more than an hour up to 3840×2160, which hold four times as much. 1 GB over a background is then about 3.7 hours of video instead of 38 hours at 720p. Download such a video in its original size, 1440p or 1080p; the 720p version has lost the data. YouTube accepts 12 hours of video at most, and `encode` warns when it takes longer.
 
-**Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.1x with `--stealth-dense`, and is ready many times sooner.
+**Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.07x with `--stealth-dense`, and is ready many times sooner.
 
 **What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
 
