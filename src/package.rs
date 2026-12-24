@@ -54,7 +54,104 @@ pub struct Package {
     pub size: u64,
 }
 
+/// Files and folders with their names in a package.
+pub struct Files(Vec<(Item, PathBuf)>);
+
+impl Files {
+    /// Several files and folders with everything in them. `output` is the
+    /// video, which cannot be one of them.
+    pub fn collect(inputs: &[PathBuf], output: &Path) -> Result<Self> {
+        let mut found = Vec::new();
+        let mut skipped = 0;
+        for input in inputs {
+            let whole = fs::canonicalize(input)
+                .with_context(|| format!("could not read {}", input.display()))?;
+            let name = text(whole.file_name().unwrap_or("files".as_ref()))?;
+            add(input, name.to_owned(), &mut found, &mut skipped)?;
+        }
+        outside(inputs, &place_of(output))?;
+        warn_about(skipped);
+        ensure!(!found.is_empty(), "there is nothing to add");
+        Ok(Self(found))
+    }
+
+    /// Whether these names are still free next to `items`.
+    pub fn fit(&self, items: &[Item]) -> Result<()> {
+        let old: BTreeSet<_> = items.iter().map(|item| top(&item.path)).collect();
+        match self
+            .0
+            .iter()
+            .find(|(item, _)| old.contains(top(&item.path)))
+        {
+            Some((item, _)) => bail!(
+                "there is already something with the name {} in this video; give the new one another name",
+                top(&item.path)
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The first folder or the file of a path.
+fn top(path: &str) -> &str {
+    path.split('/').next().unwrap_or(path)
+}
+
+/// A video cannot contain itself.
+fn outside(inputs: &[PathBuf], output: &Path) -> Result<()> {
+    for input in inputs.iter().filter(|input| input.is_dir()) {
+        ensure!(
+            !fs::canonicalize(input).is_ok_and(|folder| output.starts_with(folder)),
+            "the video cannot go inside {}, because everything in there goes into the video",
+            input.display()
+        );
+    }
+    Ok(())
+}
+
+fn warn_about(skipped: u64) {
+    if skipped > 0 {
+        eprintln!(
+            "Warning: {skipped} links and special files are left out; only files and folders go into the video."
+        );
+    }
+}
+
 impl Package {
+    /// A package that was restored to `folder`, with more files. `items` is
+    /// what was in it.
+    pub fn extend(name: String, folder: &Path, items: &[Item], more: Files) -> Result<Self> {
+        let mut found = Vec::new();
+        walk(folder, "", &mut found, &mut 0)?;
+        found.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        let mut old: Vec<_> = items.iter().collect();
+        old.sort_by(|a, b| a.path.cmp(&b.path));
+        let same = found.len() == old.len()
+            && found.iter().zip(&old).all(|((new, _), old)| {
+                (&new.path, new.size, new.folder) == (&old.path, old.size, old.folder)
+            });
+        // Such a file would lose its name.
+        ensure!(
+            same,
+            "some names in this video cannot exist on this computer, so nothing can be added here; use the kind of computer that made the video"
+        );
+        // Not every system keeps everything about a file.
+        for ((new, _), old) in found.iter_mut().zip(old) {
+            new.clone_from(old);
+        }
+        found.extend(more.0);
+        Self::new(name, found)
+    }
+
+    /// The only file of a video, with the name that it had, and more files.
+    pub fn pair(name: String, file: &Path, called: String, more: Files) -> Result<Self> {
+        let mut found = Vec::new();
+        add(file, called, &mut found, &mut 0)?;
+        more.fit(&[found[0].0.clone()])?;
+        found.extend(more.0);
+        Self::new(name, found)
+    }
+
     /// Everything in a folder, or several files and folders together.
     /// `output` is the video, which gives several files their name.
     pub fn collect(inputs: &[PathBuf], output: &Path) -> Result<Self> {
@@ -75,18 +172,8 @@ impl Package {
             }
             text(output.file_stem().unwrap_or("files".as_ref()))?.to_owned()
         };
-        for input in inputs.iter().filter(|input| input.is_dir()) {
-            ensure!(
-                !fs::canonicalize(input).is_ok_and(|folder| output.starts_with(folder)),
-                "the video cannot go inside {}, because everything in there goes into the video",
-                input.display()
-            );
-        }
-        if skipped > 0 {
-            eprintln!(
-                "Warning: {skipped} links and special files are left out; only files and folders go into the video."
-            );
-        }
+        outside(inputs, &output)?;
+        warn_about(skipped);
         Self::new(name, found)
     }
 

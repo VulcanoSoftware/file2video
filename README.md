@@ -60,6 +60,7 @@ More that the window can do:
 - **Several files and folders:** drop them together, or click *Add files* or *Add a folder*. Each becomes its own video, one after the other, and one that fails does not stop the rest. Or tick *Put everything in one video*. A folder is always one video, and comes back as a folder.
 - **Only some files back:** click *What is in it?* on a video with several files, tick the ones you want and restore only those.
 - **Look before you restore:** *What is in it?* also shows photos and text files right in the window. *Search in the files* finds words in the names and in plain text (not in PDF or Word files). The video is checked first, and nothing of your files is written to the disk.
+- **Put more files in a video:** also under *What is in it?*. The old video only goes away after the new one was checked completely.
 - **Play it** plays a video in the window, without sound. *Open in your own player* gives the sound too.
 - **What to expect:** before you start, the window shows about how large and how long the video becomes. After the first larger video of a kind it also knows how long that takes on your computer; it keeps those speeds in its cache folder and sends them nowhere.
 - **An example of stealth:** tick *Show an example* to see a piece of the background without and with your file, and move the slider until you like it. It moves like the real video, because some patterns only show then.
@@ -104,7 +105,7 @@ Or let file2video do that: `encode --verify` reads the finished video back and c
 
 ### `encode <INPUT>... <OUTPUT>`
 
-Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. `INPUT` can also be a folder, or several files and folders: see [Folders and several files](#folders-and-several-files).
+Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, except with `--add`. `INPUT` can also be a folder, or several files and folders: see [Folders and several files](#folders-and-several-files).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -120,6 +121,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. 
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or `youtube` for the longest video that YouTube accepts (with `--online`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
 | `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
+| `--add` | off | `OUTPUT` is a video that exists: put the files in it too. See [Adding files to a video](#adding-files-to-a-video). |
 | `--verify` | off | Read the finished video back and compare every byte with the file, so that you can delete the file safely. A video that fails is removed. |
 | `--pbkdf2-iterations` | none | Protect the password with PBKDF2-HMAC-SHA256 and this many iterations (1–10,000,000) instead of with Argon2id. `--cells` always uses PBKDF2 (600,000 iterations by default), because older versions know nothing else. |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
@@ -150,6 +152,17 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. 
 - `--only` saves disk space but not time: the whole video is still read, because only that proves that nothing was changed.
 - All other options work too, such as `--split` and `verify --original <FOLDER>`.
 - Versions of file2video without this feature refuse these videos.
+
+#### Adding files to a video
+
+```sh
+./file2video encode more.pdf 2025 photos.mp4 --add        # puts them in photos.mp4 too
+```
+
+- The bytes in a video depend on each other, so it cannot simply grow. file2video restores the files to a private temporary folder next to the video, makes a new video with everything, and reads that back byte for byte. Only then the new video takes the place of the old one; whatever goes wrong before that, the old video stays as it is.
+- That takes as long as restoring and making the whole video, and free disk space for all files and the new video. When the computer stops halfway, a folder `.file2video-…` can stay behind next to the video; it has restored files in it, so delete it.
+- The password and the kind of video stay the same. A stealth video needs its background again (`--stealth background.mp4`), because that is not in the video. Other options, such as `--width` or `--ecc-symbols`, are not remembered: give them again.
+- A name that is in the video already is refused; nothing is ever replaced. A video with one file becomes a video with a folder. Nothing can be added to a file in several videos.
 
 #### Photos
 

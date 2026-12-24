@@ -1,0 +1,236 @@
+//! Adds files to a video that exists already (`encode --add`).
+//!
+//! The bytes in a video depend on each other, so a video cannot grow. A new
+//! one is made instead, with the old files and the new ones, in a private
+//! folder next to the old video. It only takes the place of the old video
+//! after it was read back completely; until then nothing happens to that one.
+
+use crate::package::{self, Package};
+use crate::payload::Source;
+use crate::video::Gpu;
+use crate::{Config, DecodeOptions, Found, Goal, Making, Restored, Restoring};
+use crate::{decode, describe, details, free_path, parent, report, same_file, worker};
+use anyhow::{Context, Result, bail, ensure};
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
+/// Changes when another program writes in the video.
+fn state(video: &Path) -> Result<(u64, Option<SystemTime>)> {
+    let about =
+        fs::metadata(video).with_context(|| format!("could not read {}", video.display()))?;
+    Ok((about.len(), about.modified().ok()))
+}
+
+/// Finds out what is in the video, with the password when it has one.
+fn look(job: &Making, video: &Path) -> Result<(Found, Restored)> {
+    let look = || {
+        let looking = Restoring {
+            password: job.password,
+            options: DecodeOptions::default(),
+            goal: Goal::Describe,
+            found: OnceLock::new(),
+        };
+        let inside = decode(job.tools, video, &looking)?;
+        let found = looking.found.get().copied();
+        Ok::<_, anyhow::Error>((found.context("this is another kind of video")?, inside))
+    };
+    let given = job.password.is_given();
+    let first = look()?;
+    if !first.1.sealed || given {
+        return Ok(first);
+    }
+    ensure!(
+        !job.no_password,
+        "{} has a password, so --no-password is impossible here",
+        video.display()
+    );
+    job.password.get(false)?;
+    look()
+}
+
+/// Puts the new video in the place of the old one. When that is impossible,
+/// both stay, and the new one gets another name.
+fn replace(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> Result<PathBuf> {
+    let file = OpenOptions::new().write(true).open(new)?;
+    // It must be on the disk before the old one goes away.
+    file.sync_all().context("could not save the new video")?;
+    drop(file);
+    let replaced = match state(old) {
+        Ok(now) if now == before => {
+            let rights = fs::metadata(old)?.permissions();
+            fs::rename(new, old).map(|()| {
+                let _ = fs::set_permissions(old, rights);
+            })
+        }
+        Ok(_) => Err(std::io::Error::other(
+            "another program changed it in the meantime",
+        )),
+        Err(error) => Err(std::io::Error::other(format!("{error:#}"))),
+    };
+    let place = match replaced {
+        Ok(()) => old.to_owned(),
+        Err(error) => {
+            let free = free_path(old);
+            fs::rename(new, &free).context("could not give the new video its place")?;
+            eprintln!(
+                "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}.",
+                old.display(),
+                free.display()
+            );
+            free
+        }
+    };
+    #[cfg(unix)]
+    if let Ok(folder) = fs::File::open(parent(&place)) {
+        let _ = folder.sync_all();
+    }
+    Ok(place)
+}
+
+impl Making<'_> {
+    /// The settings of a new video of the same kind as the old one.
+    fn like(&self, found: Found, video: &Path, sealed: bool) -> Result<Self> {
+        let mut settings = self.settings.clone();
+        let hidden = matches!(
+            found,
+            Found::Stealth { .. } | Found::Online { plain: false, .. }
+        );
+        ensure!(
+            !hidden || self.layer.is_some(),
+            "the files in {} are hidden in a background video; give that background again with --stealth",
+            video.display()
+        );
+        if settings.cells.is_none() {
+            match found {
+                Found::Cells => settings.cells = Some(true),
+                // Only options of this command change the kind, not the
+                // configuration file.
+                Found::Compact => {
+                    settings.cells = Some(settings.cells(&Config::default(), Gpu::Auto));
+                }
+                _ => {}
+            }
+        }
+        let modern = matches!(found, Found::Stealth { .. } | Found::Online { .. });
+        if settings.h264.is_none() && modern && describe(self.tools, video)?.codec == "h264" {
+            settings.h264 = Some(true);
+        }
+        let layer = self.layer.map(|mut layer| {
+            match found {
+                Found::Stealth { dense, intensity } if layer.block.is_none() => {
+                    layer.dense |= dense;
+                    layer.intensity = layer.intensity.or(intensity);
+                }
+                Found::Online {
+                    plain: false,
+                    intensity,
+                } => layer.intensity = layer.intensity.or(Some(intensity)),
+                _ => {}
+            }
+            layer
+        });
+        Ok(Making {
+            layer,
+            online: self.online || matches!(found, Found::Online { .. }),
+            no_password: !sealed && !self.password.is_given(),
+            settings,
+            ..*self
+        })
+    }
+
+    /// Adds files and folders to a video.
+    pub fn add(&self, inputs: &[PathBuf], video: &Path) -> Result<()> {
+        // A link stays a link.
+        let video = &fs::canonicalize(video)
+            .with_context(|| format!("could not find the video {}", video.display()))?;
+        ensure!(
+            !inputs.iter().any(|input| same_file(input, video)),
+            "a video cannot be added to itself"
+        );
+        let before = state(video)?;
+        details::step("Looking what is in the video");
+        let (found, inside) = look(self, video)?;
+        report::clear();
+        ensure!(
+            inside.part.is_none(),
+            "this is one part of a file in several videos; nothing can be added to that. Restore all of them, and make new videos with everything"
+        );
+        let job = self.like(found, video, inside.sealed)?;
+        // Before the long work starts.
+        let new = package::Files::collect(inputs, video)?;
+        new.fit(&inside.items)?;
+
+        let folder = tempfile::Builder::new()
+            .prefix(".file2video-")
+            .tempdir_in(parent(video))
+            .context("could not make a folder next to the video")?;
+        details::step("Taking the files out of the video");
+        eprintln!("Taking the files out of {}...", video.display());
+        let restoring = Restoring {
+            password: job.password,
+            options: DecodeOptions::default(),
+            goal: Goal::Restore {
+                output: folder.path(),
+                restore_name: false,
+                only: &[],
+            },
+            found: OnceLock::new(),
+        };
+        let restored = decode(job.tools, video, &restoring)?;
+        let (Some(old), Some(name)) = (restored.path, restored.name) else {
+            bail!("nothing can be added to this video, because it has no names in it");
+        };
+        worker::check()?;
+        let package = if restored.package {
+            Package::extend(name, &old, &inside.items, new)?
+        } else {
+            let stem = video.file_stem().unwrap_or("files".as_ref());
+            Package::pair(stem.to_string_lossy().into_owned(), &old, name, new)?
+        };
+        let package = Arc::new(package);
+        let source = Source {
+            path: &old,
+            package: Some(&package),
+            part: None,
+        };
+        report::set("input", source.total()?);
+        let made = tempfile::Builder::new()
+            .prefix("new-")
+            .tempdir_in(folder.path())?;
+        let made = made.path().join(video.file_name().unwrap_or_default());
+        let frames = job.report(source, &made)?;
+        job.read_back(source, &made)
+            .context("the old video is unchanged")?;
+        let place = replace(&made, video, before)?;
+        details::file(details::Group::Output, &place);
+        eprintln!("{} has {} now.", place.display(), package.count_text());
+        worker::send("done", &[&place.display()]);
+        self.tell(source, &place, Some(frames), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_video_that_changed_in_the_meantime_is_never_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, new) = (temp.path().join("v.mp4"), temp.path().join("new"));
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new one").unwrap();
+        let before = state(&old).unwrap();
+        fs::write(&old, "changed").unwrap();
+        let place = replace(&new, &old, before).unwrap();
+        assert_eq!(place, temp.path().join("v (2).mp4"));
+        assert_eq!(fs::read(&old).unwrap(), b"changed");
+        assert_eq!(fs::read(&place).unwrap(), b"new one");
+
+        fs::write(&new, "newer").unwrap();
+        assert_eq!(replace(&new, &old, state(&old).unwrap()).unwrap(), old);
+        assert_eq!(fs::read(&old).unwrap(), b"newer");
+        assert!(!new.exists());
+    }
+}

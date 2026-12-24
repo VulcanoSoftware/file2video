@@ -2562,3 +2562,121 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     success(cli(dir, &["decode", "a.part01of29.mp4", "back.bin"]));
     assert!(fs::read(dir.join("back.bin")).unwrap() == data);
 }
+
+/// The names in a folder, also of hidden files.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn files_are_added_to_a_video() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    album(dir);
+    let mut original = tree(&dir.join("album"));
+    success(cli(dir, &["encode", "album", "v.mp4", "--password", "p"]));
+    fs::write(dir.join("new.bin"), noise(300_000)).unwrap();
+    fs::create_dir(dir.join("more")).unwrap();
+    fs::write(dir.join("more/b.txt"), "more words").unwrap();
+    let before = fs::read(dir.join("v.mp4")).unwrap();
+    let there = names(dir);
+
+    // Nothing happens to the video when something is wrong.
+    fs::create_dir(dir.join("other")).unwrap();
+    let clash = names(&dir.join("album"))[0].clone();
+    fs::write(dir.join("other").join(&clash), "x").unwrap();
+    let taken = format!("other/{clash}");
+    for (arguments, problem) in [
+        (vec!["new.bin", "v.mp4", "--password", "q"], "password"),
+        (vec!["new.bin", "v.mp4", "--no-password"], "has a password"),
+        (vec![taken.as_str(), "v.mp4", "--password", "p"], "already"),
+        (vec!["v.mp4", "v.mp4", "--password", "p"], "itself"),
+        (vec![".", "v.mp4", "--password", "p"], "cannot go inside"),
+        (vec!["new.bin", "none.mp4", "--no-password"], "find"),
+    ] {
+        let arguments = [&["encode", "--add"], &arguments[..]].concat();
+        let text = failure(cli(dir, &arguments));
+        assert!(text.contains(problem), "{arguments:?}: {text}");
+        assert!(fs::read(dir.join("v.mp4")).unwrap() == before);
+    }
+    fs::remove_dir_all(dir.join("other")).unwrap();
+
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "new.bin",
+            "more",
+            "v.mp4",
+            "--add",
+            "--password",
+            "p",
+        ],
+    ));
+    assert_eq!(names(dir), there);
+    fs::create_dir(dir.join("out")).unwrap();
+    success(cli(dir, &["decode", "v.mp4", "out", "--password", "p"]));
+    let mut all = tree(&dir.join("out/album"));
+    original.push(("new.bin".to_owned(), Some(noise(300_000))));
+    original.push(("more".to_owned(), None));
+    original.push(("more/b.txt".to_owned(), Some(b"more words".to_vec())));
+    original.sort();
+    all.sort();
+    assert!(all == original);
+}
+
+#[test]
+fn every_kind_of_video_stays_the_same_kind_after_adding() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    fs::write(dir.join("a.txt"), "first").unwrap();
+    fs::write(dir.join("b.txt"), "second").unwrap();
+    let kind = |name: &str| {
+        let text = stdout(cli(dir, &["info", name]));
+        let line = text.lines().find(|line| line.contains("Kind"));
+        line.unwrap_or_else(|| panic!("{text}")).to_owned()
+    };
+    let stealth = ["--stealth", "bg.mp4"];
+    let kinds: [(&str, &[&str], bool); 5] = [
+        ("cells.mp4", &["--cells"], false),
+        ("online.mp4", &["--online"], false),
+        ("dense.mp4", &["--stealth-dense"], true),
+        ("robust.mp4", &["--stealth-intensity", "30"], true),
+        ("both.mp4", &["--online"], true),
+    ];
+    std::thread::scope(|scope| {
+        for (name, options, hidden) in kinds {
+            let kind = &kind;
+            scope.spawn(move || {
+                let background: &[&str] = if hidden { &stealth } else { &[] };
+                let make = [&["encode", "a.txt", name, "--no-password"], background];
+                success(cli(dir, &[&make.concat()[..], options].concat()));
+                let before = kind(name);
+                let add = ["encode", "b.txt", name, "--add"];
+                if hidden {
+                    let old = fs::read(dir.join(name)).unwrap();
+                    let text = failure(cli(dir, &add));
+                    assert!(text.contains("--stealth"), "{text}");
+                    assert!(fs::read(dir.join(name)).unwrap() == old);
+                }
+                success(cli(dir, &[&add[..], background].concat()));
+                assert_eq!(kind(name), before);
+                let out = name.trim_end_matches(".mp4");
+                fs::create_dir(dir.join(out)).unwrap();
+                success(cli(dir, &["decode", name, out]));
+                let back = dir.join(out).join(out);
+                assert_eq!(fs::read(back.join("a.txt")).unwrap(), b"first");
+                assert_eq!(fs::read(back.join("b.txt")).unwrap(), b"second");
+            });
+        }
+    });
+    let left = names(dir);
+    let hidden = left.iter().filter(|name| name.starts_with('.')).count();
+    assert_eq!(hidden, 0, "{left:?}");
+}

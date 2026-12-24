@@ -1,0 +1,92 @@
+"""The command builder of the website, in a page that is only pretended."""
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import unittest
+
+DOCS = Path(__file__).resolve().parent.parent / "docs"
+
+PAGE = """
+const fs = require("fs");
+const [script, ids, steps] = JSON.parse(fs.readFileSync(0, "utf8"));
+const node = () => {
+  const events = {};
+  const own = {
+    value: "", checked: false, files: [], style: {}, dataset: {}, options: [],
+    addEventListener: (name, run) => (events[name] ||= []).push(run),
+    fire: (name) => (events[name] || []).forEach((run) => run({ target: self, preventDefault() {} })),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    querySelectorAll: () => [], querySelector: () => null,
+  };
+  const self = new Proxy(own, {
+    get: (own, name) => (name in own ? own[name] : () => {}),
+    set: (own, name, value) => { own[name] = value; return true; },
+  });
+  return self;
+};
+const nodes = Object.fromEntries(ids.map((id) => [id, node()]));
+globalThis.document = {
+  getElementById: (id) => nodes[id] || null, createElement: node, createTextNode: node,
+  querySelectorAll: () => [], querySelector: () => null, addEventListener() {},
+};
+globalThis.window = globalThis;
+(0, eval)(script);
+const answers = steps.map(({ file, ...fields }) => {
+  for (const [id, value] of Object.entries(fields)) {
+    nodes[id][typeof value === "boolean" ? "checked" : "value"] = value;
+    nodes[id].fire("input");
+  }
+  if (file !== undefined) {
+    nodes["b-source-file"].files = file ? [file] : [];
+    nodes["b-source-file"].fire("change");
+  }
+  return nodes["b-command"].value;
+});
+console.log(JSON.stringify(answers));
+process.exit(0);
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js runs the page")
+class BuilderTests(unittest.TestCase):
+    def commands(self, *steps):
+        page = (DOCS / "index.html").read_text(encoding="utf-8")
+        script = (DOCS / "builder.js").read_text(encoding="utf-8")
+        ids = re.findall(r'id="([^"]+)"', page)
+        done = subprocess.run(
+            ["node", "-e", PAGE],
+            input=json.dumps([script, ids, steps]),
+            capture_output=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_only_a_chosen_file_has_a_known_number_of_videos(self):
+        gibibyte = 1 << 30
+        size = {"b-source-size": str(2 * gibibyte), "b-split": "1GB"}
+        names = ["photos", "photos.2026", "a/photos/", "movie.mkv"]
+        typed = self.commands(*({**size, "b-source-name": name} for name in names))
+        for name, command in zip(names, typed):
+            with self.subTest(name):
+                self.assertIn("--split 1GB", command)
+                self.assertRegex(command, r"# file2video decode \S*part1of<N>")
+        chosen, changed = self.commands(
+            {**size, "file": {"name": "LICENSE", "size": 2 * gibibyte + 1}},
+            {"b-source-name": "photos"},
+        )
+        self.assertIn("\nfile2video decode LICENSE.part1of3.mp4", chosen)
+        self.assertIn("encode photos photos.mp4", changed)
+        self.assertIn("photos.part1of<N>", changed)
+
+    def test_photos_can_stay_as_they_are(self):
+        plain, off = self.commands({"b-photos": False}, {"b-photos": True})
+        self.assertNotIn("--photos", plain)
+        self.assertIn("--photos false", off)
+
+
+if __name__ == "__main__":
+    unittest.main()

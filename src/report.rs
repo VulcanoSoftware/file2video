@@ -136,6 +136,11 @@ pub fn add(name: &'static str, object: Vec<(&'static str, Value)>) {
     }
 }
 
+/// Forgets what was said so far.
+pub fn clear() {
+    fields().clear();
+}
+
 /// Writes the answer.
 pub fn finish(error: Option<&str>) {
     if !active() {

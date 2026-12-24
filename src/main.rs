@@ -18,6 +18,7 @@ mod direct;
 mod download;
 mod driver;
 mod ecc;
+mod extend;
 mod format;
 mod gentle;
 mod gui;
@@ -193,6 +194,11 @@ enum Operation {
         /// the file can be deleted safely.
         #[arg(long)]
         verify: bool,
+        /// OUTPUT is a video that exists: put these files in it too. A new
+        /// video with everything is made and read back, and only then it takes
+        /// the place of the old one.
+        #[arg(long, conflicts_with_all = ["split", "preview"])]
+        add: bool,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
         #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
@@ -1744,6 +1750,7 @@ fn measure_stealth(
                     ..DecodeOptions::default()
                 },
                 goal: Goal::file(&restored),
+                found: OnceLock::new(),
             },
             width,
             height,
@@ -1983,6 +1990,24 @@ struct Restoring<'a> {
     password: &'a Password,
     options: DecodeOptions,
     goal: Goal<'a>,
+    /// The kind of video, as soon as it is known.
+    found: OnceLock<Found>,
+}
+
+/// A kind of video.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Found {
+    Compact,
+    Cells,
+    /// With its options, as far as the video shows them.
+    Stealth {
+        dense: bool,
+        intensity: Option<u16>,
+    },
+    Online {
+        plain: bool,
+        intensity: u16,
+    },
 }
 
 /// What came out of a video.
@@ -1995,6 +2020,8 @@ struct Restored {
     part: Option<format::Part>,
     /// Whether there are several files in it.
     package: bool,
+    /// Whether it has a password.
+    sealed: bool,
     /// The files, before they have their place.
     folder: Option<Unpacked>,
     /// What is in a package, when only that was the question.
@@ -2228,6 +2255,7 @@ fn decode_direct(
 
 fn restore_direct(mut reader: direct::Reader, job: &Restoring) -> Result<Restored> {
     let (parity, words) = (reader.parity(), reader.words());
+    let _ = job.found.set(Found::Compact);
     show_contents("compact, the bytes are the pixels", parity);
     let codec = ecc::Codec::new(parity);
     let mut stream = codec.reader(&mut reader, words * (255 - parity) as u64);
@@ -2257,6 +2285,7 @@ fn decode_regular(
     let chroma = frames.chroma();
     let grid = frames.grid();
     let cell_bits = frames.cell_bits();
+    let _ = job.found.set(Found::Cells);
     show_contents(&cells_text(cell_bits, chroma), parity);
     let codec = ecc::Codec::new(parity);
     let mut ecc_header = [0; ECC_SIZE];
@@ -2299,6 +2328,7 @@ fn decode_stealth(
     reader.set_strict(job.options.strict);
     let parity = reader.parity();
     let protected = reader.protected();
+    let _ = job.found.set(reader.found());
     show_contents("stealth", parity);
     let codec = ecc::Codec::new(parity);
     // Plain allowance for the codewords: words carry 255 - parity data
@@ -2327,6 +2357,10 @@ fn decode_online(
         "Found a video for websites, made at {}x{}.",
         header.width, header.height
     );
+    let _ = job.found.set(Found::Online {
+        plain: header.plain,
+        intensity: header.intensity.into(),
+    });
     show_contents(
         &format!(
             "{}, made at {}x{}, a new pattern every {} frames",
@@ -2410,10 +2444,10 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         },
     );
     if matches!(job.goal, Goal::Describe) {
-        let items = describe_payload(&mut reader, &header, job.password)?;
+        let inside = describe_payload(&mut reader, &header, job.password)?;
         bail!(Enough(Restored {
-            items,
-            ..Restored::default()
+            sealed: header.sealed,
+            ..inside
         }));
     }
     // Ask for a password only when the video actually carries ciphertext.
@@ -2538,7 +2572,7 @@ fn describe_payload<R: ecc::Reread + Send>(
     reader: &mut ecc::Reader<'_, R>,
     header: &crypto::Header,
     password: &Password,
-) -> Result<Vec<package::Item>> {
+) -> Result<Restored> {
     let show = |name: &str, value: &str| details::fact(Group::Contents, name, value);
     report::set("password", header.sealed);
     if header.sealed && !password.is_given() {
@@ -2549,7 +2583,7 @@ fn describe_payload<R: ecc::Reread + Send>(
                 details::exact_size(header.size)
             ),
         );
-        return Ok(Vec::new());
+        return Ok(Restored::default());
     }
     let password = if header.sealed {
         password.get(false)?
@@ -2571,7 +2605,7 @@ fn describe_payload<R: ecc::Reread + Send>(
         );
         show("File", &details::exact_size(header.size));
         report::set("size", header.size);
-        return Ok(Vec::new());
+        return Ok(Restored::default());
     };
     show("File name", name);
     show("File", &details::exact_size(metadata.original));
@@ -2592,15 +2626,21 @@ fn describe_payload<R: ecc::Reread + Send>(
             metadata.photos.is_some(),
         ),
     );
+    let inside = Restored {
+        name: Some(name.to_owned()),
+        part: metadata.part,
+        package: metadata.package,
+        ..Restored::default()
+    };
     if !metadata.package {
         if metadata.part.is_none() {
             worker::send("single", &[&name, &metadata.original]);
         }
-        return Ok(Vec::new());
+        return Ok(inside);
     }
     if metadata.part.is_some_and(|part| part.index > 0) {
         show("Contents", "several files; the first part has the list");
-        return Ok(Vec::new());
+        return Ok(inside);
     }
     // Read on until the whole list is there.
     let list = package::Unpacker::new(None, &[]);
@@ -2628,7 +2668,7 @@ fn describe_payload<R: ecc::Reread + Send>(
         at += count as u64;
     };
     show("Contents", &package::count_text(&items));
-    Ok(items)
+    Ok(Restored { items, ..inside })
 }
 
 fn destination_for(
@@ -2930,6 +2970,7 @@ fn run_matrix(
                         password: &password_for("file2video benchmark"),
                         options: DecodeOptions::default(),
                         goal: Goal::file(&restored),
+                        found: OnceLock::new(),
                     },
                 )
                 .map(|_| {
@@ -3103,9 +3144,15 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
             settings,
             verify,
             split,
+            add,
+            output,
             ..
         } => {
-            if *online || config.online == Some(true) {
+            if *add {
+                !online
+                    && !settings.cells(&Config::default(), gpu)
+                    && direct::Reader::open_file(output)?.is_some()
+            } else if *online || config.online == Some(true) {
                 // Reading it back is work for FFmpeg.
                 !verify && split.is_none() && settings.online_without_encoder(config, gpu)
             } else {
@@ -3424,6 +3471,7 @@ fn run(cli: Cli) -> Result<()> {
             stealth_no_audio,
             split,
             verify,
+            add,
             preview,
         } => {
             let job = Making {
@@ -3436,7 +3484,8 @@ fn run(cli: Cli) -> Result<()> {
                     gaps: stealth_gaps,
                     no_audio: stealth_no_audio,
                 }),
-                online: online || config.online == Some(true),
+                // An existing video already has a kind.
+                online: online || !add && config.online == Some(true),
                 password: &password,
                 no_password,
                 settings,
@@ -3445,6 +3494,8 @@ fn run(cli: Cli) -> Result<()> {
             if preview {
                 preview::make(&job, &output)?;
                 worker::send("done", &[&output.display()]);
+            } else if add {
+                job.add(&inputs, &output)?;
             } else {
                 let package = package::from(&inputs, &output)?;
                 let source = Source {
@@ -3485,6 +3536,7 @@ fn run(cli: Cli) -> Result<()> {
                     restore_name,
                     only: &only,
                 },
+                found: OnceLock::new(),
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job)?;
         }
@@ -3507,6 +3559,7 @@ fn run(cli: Cli) -> Result<()> {
                 password: &password,
                 options: DecodeOptions::default(),
                 goal: Goal::Check(original),
+                found: OnceLock::new(),
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job)?;
         }
@@ -3518,6 +3571,7 @@ fn run(cli: Cli) -> Result<()> {
                 password: &password,
                 options: DecodeOptions::default(),
                 goal: Goal::Describe,
+                found: OnceLock::new(),
             };
             let items = restore_one(&tools, &input, &job)?.items;
             if worker::active() {
@@ -3800,6 +3854,7 @@ impl Making<'_> {
             password: self.password,
             options: DecodeOptions::default(),
             goal: Goal::Check(Some(source)),
+            found: OnceLock::new(),
         };
         let restored = decode(self.tools, video, &job)?;
         ensure!(
@@ -3860,6 +3915,7 @@ fn look_at(
         password,
         options: DecodeOptions::default(),
         goal: Goal::Look { eye, only },
+        found: OnceLock::new(),
     };
     restore_one(tools, input, &job)?;
     Ok(())

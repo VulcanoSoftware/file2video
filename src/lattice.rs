@@ -1127,6 +1127,12 @@ fn find_scaled(image: &[u8], build: impl Fn(i16) -> Result<Grid>) -> Option<(Gri
 }
 
 impl<R: Read> Reader<R> {
+    /// Whether the layer is dense, and how visible it is.
+    pub(crate) fn look(&self) -> (bool, Option<u16>) {
+        let dense = matches!(self.grid.kind, Kind::Pairs | Kind::Thirds);
+        (dense, u16::try_from(self.grid.intensity).ok())
+    }
+
     /// Continues behind `image` when that frame carries this layer; otherwise
     /// hands the pipe back. It is the first frame, or the second with `gaps`.
     pub(crate) fn open(

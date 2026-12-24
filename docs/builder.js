@@ -449,13 +449,6 @@
     return Math.max(1, Math.ceil((bNum("b-source-size") || 0) / each));
   }
 
-  // The list of files in a folder counts too, and only the encoder knows how
-  // long that is. A name without an ending is a folder, except when the file
-  // was chosen.
-  function isFolder() {
-    return !sourceFile && /^[^.]+$/.test(bVal("b-source-name").replace(/[\\/]+$/, "").replace(/^.*[\\/]/, "") || "a.b");
-  }
-
   function renderCommand() {
     const split = bVal("b-split") === "youtube" && !bEl("b-online").checked ? "" : bVal("b-split");
     const parts = ["file2video", "encode"];
@@ -507,7 +500,9 @@
       parts.push("--password", quoteArg(bVal("b-password")));
     }
     // The other parts are found when they are next to the first one.
-    const unknown = split && (split === "youtube" || isFolder());
+    // A name that somebody typed can be a folder. The list of its files counts
+    // too, and only the encoder knows how long that is.
+    const unknown = split && (split === "youtube" || !sourceFile);
     const count = split && !unknown ? partCount(split) : 1;
     const dot = out.lastIndexOf(".");
     const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
@@ -545,6 +540,8 @@
     const node = bEl(id);
     if (!node) return;
     const onChange = () => {
+      // Somebody types something else than the file that was chosen.
+      if (id === "b-source-name" || id === "b-source-size") sourceFile = null;
       if (CLAMPS[id]) clampField(id, CLAMPS[id][0], CLAMPS[id][1]);
       resolveConflicts(id);
       applyAvailability();

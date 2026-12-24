@@ -594,6 +594,8 @@ enum Task {
     Check,
     /// Tell what is in a video.
     Describe,
+    /// Put more files in a video.
+    Add,
 }
 
 /// How a file from the queue ended.
@@ -612,6 +614,11 @@ enum Field {
     AddInput,
     AddFolder,
     AddVideo,
+    /// More files for a video that exists.
+    PackFiles,
+    PackFolder,
+    /// The background of that video.
+    PackBackground,
     Background,
     Output,
     Video,
@@ -857,6 +864,10 @@ struct Restore {
     more: Vec<PathBuf>,
     /// The files to restore, for the next job; empty means all.
     only: Vec<String>,
+    /// The files to put in the video, for the next job.
+    extra: Vec<PathBuf>,
+    /// What a stealth video hides its files in.
+    background: Option<PathBuf>,
     folder: Option<PathBuf>,
     password: Zeroizing<String>,
     show_password: bool,
@@ -864,6 +875,19 @@ struct Restore {
 
 impl Restore {
     fn arguments(&self, task: Task) -> Option<Vec<OsString>> {
+        if task == Task::Add {
+            let mut arguments: Vec<OsString> = vec!["encode".into(), "--add".into()];
+            if self.password.is_empty() {
+                arguments.push("--no-password".into());
+            }
+            if let Some(background) = &self.background {
+                arguments.push("--stealth".into());
+                arguments.push(background.into());
+            }
+            arguments.extend(self.extra.iter().map(OsString::from));
+            arguments.push(self.video.as_ref()?.into());
+            return Some(arguments);
+        }
         let command = match task {
             Task::Check => "verify",
             Task::Describe => "info",
@@ -893,6 +917,32 @@ struct Contents {
     single: Option<(String, u64)>,
     viewer: Viewer,
     finder: Finder,
+}
+
+/// Buttons to put more files in the video.
+fn more_files(ui: &mut egui::Ui, background: Option<&Path>, hidden: bool) -> Option<Field> {
+    let mut open = None;
+    card(ui, "Put more files in this video", |ui| {
+        if hidden && location(ui, background, "Choose the background video again") {
+            open = Some(Field::PackBackground);
+        }
+        ui.horizontal(|ui| {
+            let ready = !hidden || background.is_some();
+            for (text, field) in [
+                ("Add files to it...", Field::PackFiles),
+                ("Add a folder to it...", Field::PackFolder),
+            ] {
+                if ui.add_enabled(ready, egui::Button::new(text)).clicked() {
+                    open = Some(field);
+                }
+            }
+        });
+        hint(
+            ui,
+            "This makes the video again with everything in it, and checks that. Only then the old video goes away.",
+        );
+    });
+    open
 }
 
 /// A command cannot be longer than this on Windows.
@@ -1188,6 +1238,8 @@ struct App {
     contents: Contents,
     /// Somebody chose files from `contents` to restore.
     restore_picked: bool,
+    /// What somebody wants to choose to put in the video.
+    pack: Option<Field>,
     /// Leave most of the computer to other programs.
     gentle: bool,
     /// Turn the computer off when everything worked.
@@ -1244,6 +1296,8 @@ impl App {
                 video: None,
                 more: Vec::new(),
                 only: Vec::new(),
+                extra: Vec::new(),
+                background: None,
                 folder: None,
                 password: Zeroizing::default(),
                 show_password: false,
@@ -1257,6 +1311,7 @@ impl App {
             size: None,
             contents: Contents::default(),
             restore_picked: false,
+            pack: None,
             gentle: false,
             shut_down: false,
             shut_down_at: None,
@@ -1282,8 +1337,14 @@ impl App {
         self.notice = None;
         let fits = match field {
             Field::Output | Field::Folder => true,
-            Field::Input | Field::AddInput | Field::AddFolder => path.is_file() || path.is_dir(),
-            Field::AddVideo | Field::Background | Field::Video => path.is_file(),
+            Field::Input
+            | Field::AddInput
+            | Field::AddFolder
+            | Field::PackFiles
+            | Field::PackFolder => path.is_file() || path.is_dir(),
+            Field::AddVideo | Field::Background | Field::PackBackground | Field::Video => {
+                path.is_file()
+            }
         };
         if !fits {
             self.notice = Some(format!("\"{}\" is not a file.", name_of(&path)));
@@ -1313,6 +1374,8 @@ impl App {
                     restore.more.push(path);
                 }
             }
+            Field::PackFiles | Field::PackFolder => self.restore.extra.push(path),
+            Field::PackBackground => self.restore.background = Some(path),
             Field::Background => self.create.background = Some(path),
             Field::Output => {
                 let named = path
@@ -1331,6 +1394,7 @@ impl App {
             Field::Video => {
                 self.restore.folder = path.parent().map(Path::to_owned);
                 self.restore.video = Some(path);
+                self.restore.background = None;
             }
             Field::Folder => self.restore.folder = Some(path),
         }
@@ -1397,7 +1461,14 @@ impl App {
             Field::Input | Field::AddInput | Field::AddFolder => self.create.input.as_deref(),
             Field::Background => self.create.background.as_deref(),
             Field::Output => self.create.output.as_deref(),
-            Field::Video | Field::AddVideo => self.restore.video.as_deref(),
+            Field::Video | Field::AddVideo | Field::PackFiles | Field::PackFolder => {
+                self.restore.video.as_deref()
+            }
+            Field::PackBackground => self
+                .restore
+                .background
+                .as_deref()
+                .or(self.create.background.as_deref()),
             Field::Folder => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
@@ -1432,10 +1503,10 @@ impl App {
             paths.collect::<Vec<_>>()
         };
         match field {
-            Field::Input | Field::AddInput => {
+            Field::Input | Field::AddInput | Field::PackFiles => {
                 wait_for!(dialog.set_title("Choose files").pick_files(), all)
             }
-            Field::Background => wait_for!(
+            Field::Background | Field::PackBackground => wait_for!(
                 dialog
                     .set_title("Choose a background video")
                     .add_filter("Videos", &VIDEO_EXTENSIONS)
@@ -1448,7 +1519,7 @@ impl App {
                     .pick_files(),
                 all
             ),
-            Field::Folder | Field::AddFolder => {
+            Field::Folder | Field::AddFolder | Field::PackFolder => {
                 wait_for!(dialog.set_title("Choose a folder").pick_folder())
             }
             Field::Output => {
@@ -1478,7 +1549,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
             finish::notify(match (worked, self.task) {
                 (false, _) => "Something did not work. Open the window to see what.",
-                (true, Task::Create) => "Your video is ready.",
+                (true, Task::Create | Task::Add) => "Your video is ready.",
                 (true, Task::Check) => "The video is healthy.",
                 (true, _) => "Your file is restored.",
             });
@@ -1559,6 +1630,7 @@ impl App {
             return;
         };
         self.restore.only.clear();
+        let added = std::mem::take(&mut self.restore.extra);
         if self.gentle {
             arguments.push("--gentle".into());
         }
@@ -1575,7 +1647,10 @@ impl App {
                     let files = create.input.iter().chain(&create.waiting);
                     files.chain(&create.background).chain(ready).collect()
                 }
-                Tab::Restore => restore.video.iter().chain(&restore.more).collect(),
+                Tab::Restore => {
+                    let videos = restore.video.iter().chain(&restore.more);
+                    videos.chain(&added).chain(&restore.background).collect()
+                }
             };
             // The log must not end up in one of the files of this job.
             let file = folder.join(crate::log::FILE_NAME);
@@ -1977,6 +2052,7 @@ impl App {
             Task::Create => "Creating your video",
             Task::Restore => "Restoring your file",
             Task::Check => "Checking your video",
+            Task::Add => "Adding the files",
             Task::Describe => "Looking into your video",
         }
         .to_owned();
@@ -2114,7 +2190,7 @@ impl App {
             Outcome::Done { paths, .. } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
                     let title = match self.task {
-                        Task::Create | Task::Restore => "Done!",
+                        Task::Create | Task::Restore | Task::Add => "Done!",
                         Task::Check => "The video is healthy",
                         Task::Describe => "Inside this video",
                     };
@@ -2142,7 +2218,7 @@ impl App {
                         .button(match self.task {
                             Task::Create => "Create another video",
                             Task::Restore => "Restore another file",
-                            Task::Check | Task::Describe => "Back",
+                            Task::Check | Task::Describe | Task::Add => "Back",
                         })
                         .clicked();
                 });
@@ -2177,7 +2253,8 @@ impl App {
                 });
             }
         }
-        if let (Outcome::Done { files, .. }, Some(video)) = (outcome, &self.restore.video) {
+        if let (Outcome::Done { files, details, .. }, Some(video)) = (outcome, &self.restore.video)
+        {
             let reading = Reading {
                 program: &self.program,
                 video,
@@ -2188,6 +2265,12 @@ impl App {
             } else if let Some(only) = self.contents.show(ui, files, &reading) {
                 self.restore.only = only;
                 self.restore_picked = true;
+            }
+            if !files.is_empty() || self.contents.single.is_some() {
+                let hidden = details
+                    .iter()
+                    .any(|detail| detail.name == "Kind" && detail.value.starts_with("stealth"));
+                self.pack = more_files(ui, self.restore.background.as_deref(), hidden);
             }
         }
         if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome
@@ -2384,6 +2467,14 @@ impl eframe::App for App {
             if let Some(paths) = chosen {
                 self.choose_all(field, paths);
             }
+            if matches!(field, Field::PackFiles | Field::PackFolder) {
+                if self.notice.is_some() {
+                    self.restore.extra.clear();
+                } else if !self.restore.extra.is_empty() {
+                    self.outcome = None;
+                    self.start(Task::Add, &ctx);
+                }
+            }
         }
         if let Some(job) = &mut self.job {
             // Also wakes up to stop a worker that ignores a cancellation.
@@ -2391,7 +2482,10 @@ impl eframe::App for App {
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
                 self.graph = Some(job.take_graph());
-                self.contents.single = job.single().cloned();
+                self.contents.single = job
+                    .single()
+                    .filter(|_| self.task == Task::Describe)
+                    .cloned();
                 self.job = None;
                 self.confirm_close = false;
                 self.ended(outcome, took, &ctx);
@@ -2553,7 +2647,7 @@ impl eframe::App for App {
                     }
                 });
         });
-        if let Some(field) = open {
+        if let Some(field) = open.or(self.pack.take()) {
             self.open_dialog(field, &ctx, frame);
         }
         if std::mem::take(&mut self.restore_picked) {
@@ -2665,9 +2759,33 @@ mod tests {
             }
         }
         app.choose(Field::Video, dir.join("game.mp4"));
-        let arguments = app.restore.arguments(Task::Restore).unwrap();
-        let program = OsString::from("file2video");
-        crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
+        app.choose(Field::PackFiles, dir.join("notes.txt"));
+        for background in [None, Some(dir.join("game.mp4"))] {
+            app.restore.background = background;
+            for task in [Task::Restore, Task::Check, Task::Describe, Task::Add] {
+                let arguments = app.restore.arguments(task).unwrap();
+                let program = OsString::from("file2video");
+                crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn files_that_were_chosen_for_a_video_are_added_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        app.choose(Field::Video, dir.join("game.mp4"));
+        for (path, starts) in [("missing.txt", false), ("notes.txt", true)] {
+            let (sender, receiver) = channel();
+            app.tab = Tab::Restore;
+            app.task = Task::Describe;
+            app.dialog = Some((Field::PackFiles, receiver));
+            sender.send(Some(vec![dir.join(path)])).unwrap();
+            frame(&mut app, &egui::Context::default(), Vec::new());
+            assert_eq!(app.task == Task::Add, starts, "{path}");
+            assert!(app.restore.extra.is_empty());
+        }
     }
 
     #[test]
