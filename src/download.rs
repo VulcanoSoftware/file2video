@@ -117,7 +117,8 @@ fn knows_the_gpus(ffmpeg: &Path) -> bool {
 pub fn install() -> Result<PathBuf> {
     let cache = cache_dir();
     let ffmpeg = cache.join(executable("ffmpeg"));
-    if fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg) {
+    let ffprobe = cache.join(executable("ffprobe"));
+    if is_installed(&ffmpeg, &ffprobe) {
         return Ok(ffmpeg);
     }
     eprintln!(
@@ -155,17 +156,25 @@ pub fn install() -> Result<PathBuf> {
         unpack(&archive, &extract)?;
         let _ = fs::remove_file(&archive);
     }
-    publish(&find_binary(&extract, &executable("ffmpeg"))?, &ffmpeg)?;
-    publish(
-        &find_binary(&extract, &executable("ffprobe"))?,
-        &cache.join(executable("ffprobe")),
-    )?;
+    let found = ["ffmpeg", "ffprobe"].map(|name| find_binary(&extract, &executable(name)));
+    let [new_ffmpeg, new_ffprobe] = found;
+    let (new_ffmpeg, new_ffprobe) = (new_ffmpeg?, new_ffprobe?);
+    // Other commands look for ffmpeg, so that one comes last.
+    publish(&new_ffprobe, &ffprobe)?;
+    publish(&new_ffmpeg, &ffmpeg)?;
     ensure!(
-        ffmpeg_works(&ffmpeg),
+        is_installed(&ffmpeg, &ffprobe),
         "the downloaded FFmpeg binary does not run"
     );
     eprintln!("Installed FFmpeg in {}.", cache.display());
     Ok(ffmpeg)
+}
+
+/// An installation that was stopped halfway does not count.
+fn is_installed(ffmpeg: &Path, ffprobe: &Path) -> bool {
+    [ffmpeg, ffprobe]
+        .iter()
+        .all(|path| fs::metadata(path).is_ok() && ffmpeg_works(path))
 }
 
 fn fetch(url: &str, destination: &Path) -> Result<()> {
@@ -312,6 +321,19 @@ mod tests {
             assert!(url.contains("ffmpeg"), "{url}");
             assert!(!name.is_empty() && !name.starts_with('.'), "{name}");
             assert!(!list.iter().any(|(u, n)| n == name && *u != *url));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn half_an_installation_does_not_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ["ffmpeg", "ffprobe"].map(|name| temp.path().join(name));
+        for (path, complete) in paths.iter().zip([false, true]) {
+            std::fs::write(path, "#!/bin/sh\necho version\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(super::is_installed(&paths[0], &paths[1]), complete);
         }
     }
 
