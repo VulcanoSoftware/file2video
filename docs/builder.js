@@ -300,7 +300,7 @@
         return;
       }
       frames = layout.frames;
-      est = size * (usesVp9() ? (stealth ? 13 : 2.5) : (stealth ? 25 : 4.2));
+      est = size * (usesVp9() ? (stealth ? 9 : 2.4) : (stealth ? 25 : 4.2));
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
@@ -312,7 +312,7 @@
       // Measured 720p and 1080p round trips on calm and busy backgrounds.
       const [strong, faint] = bEl("b-stealth-gaps").checked ? [1.65, 2.4] : [2, 3.6];
       if (grid.vp9) {
-        const low = 1.04 + 0.6 * Math.max(0, 25 - intensity) / 20;
+        const low = 1.03 + 0.4 * Math.pow(Math.max(0, 25 - intensity) / 20, 2);
         est = grid.robust ? size * 1.8 * 207 / (255 - parity) : size * low * 1.06 * 251 / (255 - parity);
       } else {
         est = grid.robust

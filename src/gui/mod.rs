@@ -819,7 +819,7 @@ impl App {
                             "For small files: every MB takes about half a minute of video and 2.5 MB."
                         }
                         Style::Stealth => {
-                            "For small files: every MB takes about 50 seconds of 1080p video and 12 MB. The background moves about 4 times per second."
+                            "For small files: every MB takes about 50 seconds of 1080p video and 9 MB. The background moves about 4 times per second."
                         }
                     },
                 );

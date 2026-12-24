@@ -1,9 +1,13 @@
 //! What goes into the video: the name of the file and its contents, made
 //! smaller when that helps.
 
-use crate::format;
+use crate::format::{self, Method, SMALL};
 use crate::video::size_text;
 use anyhow::{Context, Result, ensure};
+use liblzma::read::XzDecoder;
+use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+use liblzma::write::XzEncoder;
+use ppmd_rust::{Ppmd7Decoder, Ppmd7Encoder};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -29,7 +33,6 @@ impl Effort {
     fn level(self, size: u64) -> i32 {
         match self {
             Self::None | Self::Fast => 3,
-            Self::Thorough if size <= 32 << 20 => 19,
             Self::Thorough if size <= 512 << 20 => 12,
             Self::Thorough => 6,
         }
@@ -84,7 +87,12 @@ impl Payload {
         let mut metadata = format::metadata(path, original)?;
         let mut stored = original;
         if effort != Effort::None && estimate(&mut contents, original)? < WORTH {
-            let packed = compress(&mut contents, original, effort, dir)?;
+            let (packed, method) = if effort == Effort::Thorough && original <= SMALL {
+                squeeze(&mut contents, original, dir)?
+            } else {
+                let packed = compress(&mut contents, original, effort, dir)?;
+                (packed, Method::Zstandard)
+            };
             let size = packed.metadata()?.len();
             if (size as f64) < original as f64 * WORTH {
                 eprintln!(
@@ -94,7 +102,7 @@ impl Payload {
                 );
                 contents = packed;
                 stored = size;
-                format::mark_compressed(&mut metadata);
+                format::mark_compressed(&mut metadata, method);
             }
             contents.rewind()?;
         }
@@ -142,6 +150,89 @@ fn compress(file: &mut File, size: u64, effort: Effort, dir: &Path) -> Result<Fi
         .context("could not compress the file (check free disk space)")
 }
 
+/// How much of the past the Ppmd method looks at, and its memory.
+const ORDER: u32 = 8;
+fn memory(size: u64) -> u32 {
+    (12 * size).clamp(1 << 20, 256 << 20) as u32
+}
+
+/// Sends `data` in pieces, so that the user can stop it.
+fn feed(data: &[u8], mut out: impl Write) -> Result<()> {
+    for piece in data.chunks(1 << 18) {
+        crate::worker::check()?;
+        out.write_all(piece)?;
+    }
+    Ok(())
+}
+
+/// Finds the smallest form of a small file. One method is best for text, the
+/// other one for programs and most other files.
+fn squeeze(file: &mut File, size: u64, dir: &Path) -> Result<(File, Method)> {
+    let mut data = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut data)
+        .context("could not read input file")?;
+    ensure!(
+        data.len() as u64 == size,
+        "input file changed while encoding"
+    );
+    let (xz, ppmd) = rayon::join(
+        || -> Result<Vec<u8>> {
+            let mut options = LzmaOptions::new_preset(9)?;
+            options.dict_size(data.len().max(1 << 16) as u32);
+            let mut filters = Filters::new();
+            // Windows and Linux programs.
+            if data.starts_with(b"MZ") || data.starts_with(b"\x7fELF") {
+                filters.x86();
+            }
+            filters.lzma2(&options);
+            // The contents have a better check of their own.
+            let stream = Stream::new_stream_encoder(&filters, Check::None)?;
+            let mut encoder = XzEncoder::new_stream(Vec::new(), stream);
+            feed(&data, &mut encoder)?;
+            Ok(encoder.finish()?)
+        },
+        || -> Result<Vec<u8>> {
+            let mut encoder = Ppmd7Encoder::new(Vec::new(), ORDER, memory(size))
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            feed(&data, &mut encoder)?;
+            Ok(encoder.finish(true)?)
+        },
+    );
+    let (xz, ppmd) = (xz?, ppmd?);
+    let (best, method) = if ppmd.len() < xz.len() {
+        (ppmd, Method::Ppmd)
+    } else {
+        (xz, Method::Xz)
+    };
+    let mut packed = tempfile::tempfile_in(dir)
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+    packed
+        .write_all(&best)
+        .context("could not compress the file (check free disk space)")?;
+    Ok((packed, method))
+}
+
+/// The opposite of `squeeze`.
+fn expand(packed: &[u8], method: Method, size: u64, file: &mut File) -> Result<()> {
+    let failed = "could not decompress the file";
+    let mut packed = packed;
+    let written = if method == Method::Ppmd {
+        let decoder = Ppmd7Decoder::new(&mut packed, ORDER, memory(size))
+            .map_err(|error| anyhow::anyhow!("{failed}: {error:?}"))?;
+        // One more than there should be, to notice where it really ends.
+        io::copy(&mut decoder.take(size + 1), file)
+    } else {
+        let stream = Stream::new_stream_decoder(2 * SMALL, 0)?;
+        let mut decoder = XzDecoder::new_stream(&mut packed, stream).take(size + 1);
+        io::copy(&mut decoder, file)
+    };
+    ensure!(
+        written.context(failed)? == size && packed.is_empty(),
+        "the file in the video is not complete"
+    );
+    Ok(())
+}
+
 /// Accepts no more than the promised number of bytes, so that a small video
 /// cannot fill the disk.
 struct Limited {
@@ -167,6 +258,13 @@ impl Write for Limited {
 enum Output {
     Plain(File),
     Compressed(Box<zstd::stream::write::Decoder<'static, Limited>>),
+    /// Waits until everything is there.
+    Small {
+        file: File,
+        packed: Vec<u8>,
+        method: Method,
+        size: u64,
+    },
 }
 
 /// Writes the file again from what was in the video.
@@ -204,12 +302,20 @@ impl Restorer {
                     data = &data[metadata.offset..];
                     self.name = metadata.name.map(str::to_owned);
                     crate::details::set_bytes(metadata.original);
-                    self.output = Some(if metadata.compressed {
-                        let left = metadata.original;
-                        let decoder = zstd::stream::write::Decoder::new(Limited { file, left })?;
-                        Output::Compressed(Box::new(decoder))
-                    } else {
-                        Output::Plain(file)
+                    let size = metadata.original;
+                    self.output = Some(match metadata.method {
+                        Method::Stored => Output::Plain(file),
+                        Method::Zstandard => {
+                            let limited = Limited { file, left: size };
+                            let decoder = zstd::stream::write::Decoder::new(limited)?;
+                            Output::Compressed(Box::new(decoder))
+                        }
+                        method => Output::Small {
+                            file,
+                            packed: Vec::new(),
+                            method,
+                            size,
+                        },
                     });
                 }
                 Err(error) => {
@@ -228,6 +334,13 @@ impl Restorer {
                         Some(anyhow::Error::new(error).context("could not decompress the file"));
                 }
             }
+            Some(Output::Small { packed, size, .. }) => {
+                if (packed.len() + data.len()) as u64 > *size {
+                    self.problem = Some(anyhow::anyhow!("the file in the video is too long"));
+                } else {
+                    packed.extend_from_slice(data);
+                }
+            }
             None => {}
         }
         Ok(())
@@ -238,12 +351,21 @@ impl Restorer {
         if let Some(problem) = self.problem {
             return Err(problem);
         }
-        if let Some(Output::Compressed(mut decoder)) = self.output {
-            decoder.flush().context("could not decompress the file")?;
-            ensure!(
-                decoder.get_ref().left == 0,
-                "the file in the video is not complete"
-            );
+        match self.output {
+            Some(Output::Compressed(mut decoder)) => {
+                decoder.flush().context("could not decompress the file")?;
+                ensure!(
+                    decoder.get_ref().left == 0,
+                    "the file in the video is not complete"
+                );
+            }
+            Some(Output::Small {
+                mut file,
+                packed,
+                method,
+                size,
+            }) => expand(&packed, method, size, &mut file)?,
+            _ => {}
         }
         Ok(self.name)
     }
@@ -277,11 +399,21 @@ mod tests {
         let mut random = crate::ldpc::Random::new(5);
         let noise: Vec<u8> = (0..700_000).map(|_| random.below(256) as u8).collect();
         let text = b"the same words again and again, ".repeat(300_000);
+        // One for each of the slow methods.
+        let program = [b"MZ", &noise[..20_000].repeat(9)[..]].concat();
+        let words: Vec<u8> = (0..60_000)
+            .flat_map(|_| {
+                let list = ["one ", "three ", "seven ", "eleven, ", "and "];
+                list[random.below(5)].bytes()
+            })
+            .collect();
         for (data, effort, smaller) in [
             (&noise[..], Effort::Thorough, false),
             (&text, Effort::Fast, true),
             (&text[..700_000], Effort::Thorough, true),
             (&text, Effort::None, false),
+            (&program, Effort::Thorough, true),
+            (&words, Effort::Thorough, true),
             (&[], Effort::Thorough, false),
             (b"x", Effort::Fast, false),
         ] {
@@ -301,17 +433,19 @@ mod tests {
 
     #[test]
     fn a_wrong_size_is_noticed() -> Result<()> {
-        let (payload, _dir) = store(&[7; 90_000], Effort::Fast)?;
-        let mut stored = Vec::new();
-        payload.into_reader().read_to_end(&mut stored)?;
-        assert!(restore(&stored).is_ok());
-        // The size is at the end of this field.
-        for change in [1, 255] {
-            let mut wrong = stored.clone();
-            wrong[21] = wrong[21].wrapping_add(change);
-            assert!(restore(&wrong).is_err());
+        for effort in [Effort::Fast, Effort::Thorough] {
+            let (payload, _dir) = store(&[7; 90_000], effort)?;
+            let mut stored = Vec::new();
+            payload.into_reader().read_to_end(&mut stored)?;
+            assert!(restore(&stored).is_ok());
+            // The size is at the end of this field.
+            for change in [1, 255] {
+                let mut wrong = stored.clone();
+                wrong[21] = wrong[21].wrapping_add(change);
+                assert!(restore(&wrong).is_err());
+            }
+            assert!(restore(&stored[..stored.len() - 3]).is_err());
         }
-        assert!(restore(&stored[..stored.len() - 3]).is_err());
         Ok(())
     }
 }

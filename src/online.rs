@@ -1049,8 +1049,8 @@ pub fn overlay<R: Read + Send>(
     let economy = Economy {
         rate: &format!("{}/{hold}", settings.fps),
         crf: overlay::QUALITY,
-        // About a third of what the data takes.
-        limit: (size.0 * size.1) as u64 / 6,
+        // Less than half of what the data takes. Websites keep even less.
+        limit: (size.0 * size.1) as u64 / 20,
         // Websites cut a video at its key frames, which are four seconds apart.
         interval: (u32::from(settings.fps) * 4).div_ceil(hold),
     };

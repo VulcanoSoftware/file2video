@@ -25,6 +25,8 @@ subtle = "2"
 tempfile = "3"
 zeroize = "1"
 zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
+ppmd-rust = "1.6"
+liblzma = { version = "0.4", features = ["static"] }
 
 # sha2 only uses the ARMv8 SHA instructions with its assembly feature.
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]

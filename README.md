@@ -7,7 +7,7 @@ tool that turns any file into an H.264 MP4 video and restores it byte for byte. 
 ## Requirements
 
 - A prebuilt binary from [GitHub Releases](https://github.com/VulcanoSoftware/file2video/releases) (no Rust or Python needed).
-- [FFmpeg](https://ffmpeg.org/download.html) with `libx264`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
+- [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and `libvpx-vp9`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
 
 | Platform | Manual install |
 | --- | --- |
@@ -100,13 +100,14 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
-| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode it measures the encoders on your own background. A regular video needs no encoder, so there it only has an effect with `--cells`. |
+| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode with `--h264` it measures the encoders on your own background; the VP9 video of the default is always written in the same way. A regular video needs no encoder, so there it only has an effect with `--cells`. |
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
-| `--stealth-dense` | off | Stealth mode only: store the data in the coefficients of the video encoder itself. The video is usually 1.5 to 2.5 times the size of the file instead of 3.5 to 5 times, and encodes several times faster, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
-| `--stealth-gaps` | off | With `--stealth-dense`: leave every eighth frame without data. Usually smaller over a calm background, but the noise flickers. See [The dense layer](#the-dense-layer). |
+| `--stealth-dense` | off | Stealth mode only: store as much data as possible. The video is usually 10 to 20% larger than the file instead of about twice as large, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
+| `--stealth-gaps` | off | With `--stealth-dense --h264`: leave every eighth frame without data. Usually smaller than without gaps over a calm background, but the noise flickers, and the VP9 video of the default is smaller still. See [The dense layer](#the-dense-layer). |
+| `--h264` | off | With `--stealth` or `--online`: make an H.264 video, which also plays on iPhones and in QuickTime. The VP9 video of the default is about half as large. `--crf`, `--preset` and an explicit GPU `--gpu` imply this. See [VP9 or H.264](#vp9-or-h264). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
 `--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
@@ -136,23 +137,35 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 | `--optimise balanced` | Pick the best combination of speed and size (both normalised against the other candidates). |
 | `--optimise off` | Default: always use exactly the flags and config values you passed. |
 
+### VP9 or H.264
+
+The robust and the dense layer, and `--online`, make a VP9 video in an MP4 file by default. Two properties of VP9 make that about half as large as H.264:
+
+- **Hidden pictures.** A VP9 video can contain pictures that are never shown. FFmpeg (`libvpx-vp9`) encodes a clean, small version of the background, and file2video turns each of its frames into a hidden one. The data lies on top of that, in a shown frame of its own. So the noise of one frame never disturbs the prediction of the next, and is paid for only once.
+- **Exact results.** VP9 defines every pixel down to the last bit. file2video writes the frames with data itself, calculates what every decoder will make of them, and changes the values of a block until all of them mean the right thing. An ordinary encoder does not know which differences matter, and needs a much higher quality to keep them.
+
+VP9 plays in VLC, mpv, Chrome, Edge, Firefox and on Android. It does **not** play on iPhones or in QuickTime; use `--h264` for those. That also happens when FFmpeg has no `libvpx-vp9`. `decode` reads both. Versions of file2video before VP9 cannot read the new videos.
+
 ### The dense layer
 
-`--stealth-dense` is the choice for a small video. Measured with a 720p background at intensity 40 (40 MB file, preset `medium`, four CPU cores):
+`--stealth-dense` is the choice for a small video. Measured with a 720p background at intensity 40 (40 MB file, four CPU cores at 2.1 GHz):
 
 | Layer | Video size | Encoding speed |
 | --- | --- | --- |
-| Dense layer | 2.0x the file | 5.9 MB/s |
-| Dense layer with `--stealth-gaps` | 1.5x the file | 6.8 MB/s |
-| The dense layer of earlier versions | 11x the file | 0.2 MB/s |
+| Dense layer, calm background | 1.07x the file | 15 MB/s |
+| Dense layer, very busy background | 1.13x the file | 9 MB/s |
+| With `--h264` | 2.0x the file | 5.9 MB/s |
+| With `--h264 --stealth-gaps` | 1.5x the file | 6.8 MB/s |
 
-- H.264 stores a picture as 8×8 blocks of 64 coefficients. This layer moves up to 28 of them per block to nearby values that spell the data, two coefficients per byte, so the encoder spends its bits on data instead of on a pattern it has to approximate.
-- Every frame carries data, so the noise is equally strong all the time. With `--stealth-gaps` every eighth frame is the plain background and the others are predicted from those only, so the noise of one frame is never stored again in the next. That saves space over calm backgrounds and little or nothing over busy ones, but the noise visibly flickers. `decode` recognises both.
-- The quality is fixed (`--crf` sets the QP), so an error stays smaller than the distance between two values, and 16 parity symbols are enough by default.
-- A lower intensity uses smaller steps and fewer coefficients. That hides the layer better and makes the video larger; below 25 the size grows quickly.
-- A detailed or noisy background costs extra: a plain one gives about 1.5x the file, a very busy one 2.5x or more. The size does not depend on the kind of file.
-- It needs FFmpeg with `libx264`, and any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means [block pairs](#block-pairs) with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
-- Older versions of file2video cannot read this layer. This version still reads all older videos.
+- VP9 stores a picture as 8×8 blocks of 64 waves. Every wave carries one of three meanings: whether its strength, counted in steps, leaves 0, 1 or 2 after division by three. Moving it to the right one takes a change of at most one step, and saying "one down, nothing or one up" takes just as many bits as the data itself.
+- **This is close to the limit.** Data that cannot be compressed can never take less than 1.0x its size. Of the 7% on top of that, 2% is error correction and block headers, 1% is lost where a value needs more than one step, and the rest is the background.
+- Every frame carries data, so the noise is equally strong all the time.
+- 4 parity symbols are enough by default, because the pixels are known exactly.
+- A lower intensity uses smaller steps and, below 15, fewer waves. That hides the layer better and makes the video larger: 1.10x the file at 25, 1.2x at 15 and 1.5x at 5.
+- Backgrounds of hard black and white dots are the worst case: 2 to 3 times the file.
+- Any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means [block pairs](#block-pairs) with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
+
+With `--h264` this layer moves up to 28 coefficients per block to nearby values that spell the data, two coefficients per byte, and x264 stores the result at a fixed quality (`--crf` sets the QP) with 16 parity symbols. With `--stealth-gaps` every eighth frame is the plain background and the others are predicted from those only, which saves space over calm backgrounds, but the noise visibly flickers.
 
 ### The robust layer
 
@@ -160,22 +173,24 @@ Without `--stealth-dense` the data can survive another video encoder. Measured w
 
 | Layer | Video size | Encoding | Decoding |
 | --- | --- | --- | --- |
-| Robust layer, preset `faster` (default) | 4.5x the file | 1.3 MB/s | 3.0 MB/s |
-| Robust layer, preset `medium` | 3.6x the file | 0.7 MB/s | 3.1 MB/s |
-| Block pairs of 4 pixels (the previous default) | 22x the file | 0.2 MB/s | 0.7 MB/s |
-| Block pairs of 6 pixels (the previous advice for robustness) | 59x the file | 0.1 MB/s | 0.3 MB/s |
+| Robust layer | 1.8x the file | 1.3 MB/s | 4.0 MB/s |
+| With `--h264`, preset `faster` | 4.5x the file | 1.3 MB/s | 3.4 MB/s |
+| With `--h264 --preset medium` | 3.6x the file | 0.7 MB/s | 3.1 MB/s |
+| Block pairs of 4 pixels (an earlier default) | 22x the file | 0.2 MB/s | 0.7 MB/s |
+| Block pairs of 6 pixels | 59x the file | 0.1 MB/s | 0.3 MB/s |
 
-- It stores one bit in each of the eight lowest frequencies of every 8×8 block: whether the coefficient lies in an even or an odd interval. The intervals are so wide (4.5 to 5 times the intensity) that a second, coarser encoder rarely moves a value into the next one. The average brightness of a block does not change.
-- Every frame is a key frame. Predicting one noisy frame from another made the video both larger and more fragile. The quality is fixed (`--crf` sets the QP), and 48 parity symbols are the default.
-- It needs FFmpeg with `libx264`. An explicit GPU encoder, `--stealth-block`, or a very small video (under 711 blocks of 8×8 pixels) gives [block pairs](#block-pairs) instead. Older versions of file2video cannot read this layer. This version still reads all older videos.
+- It stores one bit in each of the nine lowest frequencies of every 8×8 block (eight with `--h264`): whether the coefficient lies in an even or an odd interval. The intervals are so wide (4.5 to 5 times the intensity) that a second, coarser encoder rarely moves a value into the next one. The average brightness of a block does not change.
+- 48 parity symbols are the default. They take a quarter of the space, and are what makes this layer sturdy.
+- With `--h264` every frame is a key frame, and the quality is fixed (`--crf` sets the QP).
+- An explicit GPU encoder, `--stealth-block`, or a very small video (under 711 blocks of 8×8 pixels) gives [block pairs](#block-pairs) instead. Older versions of file2video cannot read this layer. This version still reads all older videos.
 
-**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 32 and at a fixed QP of 40, slightly beyond the old block pairs. It did **not** come back from CRF 34 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that; [`--online`](#videos-for-youtube-and-other-sites) is made for those. With this layer, what helps most is a lower frame rate, because it leaves more bits for every frame:
+**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 33, slightly more than with `--h264`. It did **not** come back from CRF 35 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that; [`--online`](#videos-for-youtube-and-other-sites) is made for those. With this layer, what helps most is a lower frame rate, because it leaves more bits for every frame:
 
 | Settings at 720p | H.264 at 8 Mbit/s | 5 Mbit/s | 2.5 Mbit/s | 1.5 Mbit/s | VP9 at 5 Mbit/s |
 | --- | --- | --- | --- | --- | --- |
 | `--stealth-intensity 50 --ecc-symbols 96` (30 fps) | lost | lost | lost | lost | lost |
-| `--stealth-intensity 50 --ecc-symbols 127 --fps 10` | restored | restored | lost | lost | lost |
-| `--stealth-intensity 50 --fps 5` | restored | restored | restored | lost | lost |
+| `--stealth-intensity 50 --ecc-symbols 127 --fps 10` | restored | restored | lost | lost | restored |
+| `--stealth-intensity 50 --fps 5` | restored | restored | restored | lost | restored |
 | `--stealth-intensity 50 --ecc-symbols 127 --fps 5` | restored | restored | restored | lost | restored |
 
 These are measurements with FFmpeg, not with the sites themselves. A site that also scales the picture destroys the data. Always try a small file first. The background moves less smoothly at a low frame rate, and the video takes longer to play.
@@ -186,7 +201,7 @@ This layer of earlier versions stores data in brightness differences between nei
 
 - `benchmark` always writes `file2video-calibration.conf` in the working directory (change the location with `--calibration <PATH>`). It contains one measurement line per backend × mode (frames, payload, encode/decode seconds, MP4 size) plus `failed` lines for the combinations that do not work (for example a GPU driver that is missing).
 - When you run `encode` with `--optimise` and no fresh calibration file exists yet, the tool first calibrates itself: it generates an 8 MiB pseudo-random payload, measures every backend × mode, saves the file, and continues with the winner.
-- With `--stealth`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder (only block pairs can use a GPU), and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
+- With `--stealth --h264`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder (only block pairs can use a GPU), and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
 - You do **not** have to benchmark again every time: the calibration file is reused as long as it is fresh. It records a **fingerprint** of your machine — OS and CPU architecture, CPU model, thread count, GPU names and driver versions, and the FFmpeg version. A hardware upgrade, a GPU driver update, or a different FFmpeg build changes the fingerprint, so the next `--optimise` encode automatically recalibrates once and saves the new results.
 - With `--gpu <backend>` set, `--optimise` only chooses the frame mode (`--intra`/`--chroma`) within that backend; with `--gpu auto` (default) it may also choose between GPU backends and the CPU.
 - Supported but overridden by explicit flags: `--chroma`/`--intra`, when passed, restrict the candidates to those that honour them.
@@ -207,8 +222,8 @@ Download the video at the highest quality you can get. **Always try a small file
 
 | At 1080p | Data per second | 1 MB takes | Video size |
 | --- | --- | --- | --- |
-| `--online` | 35 KB | 29 seconds | about 4.2x the file |
-| `--online --stealth` | 21 KB | 48 seconds | about 20 to 30x the file |
+| `--online` | 35 KB | 29 seconds | about 2.4x the file (4.2x with `--h264`) |
+| `--online --stealth` | 21 KB | 48 seconds | about 8 to 10x the file (18 to 28x with `--h264`) |
 
 Documents and other files that can be compressed take less. The videos are long, so this suits documents and small archives, not gigabytes. YouTube accepts 12 hours of video at most, which is about 1.5 GB or 0.9 GB.
 
@@ -230,8 +245,9 @@ At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested
 
 - `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
 - The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720; `--width` and `--height` choose another one. The smallest is 640×360.
-- Without a background, file2video writes the H.264 stream itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs about four times as many bits and far more time.
-- With a background, x264 encodes every picture once, and file2video adds the frames in which nothing changes. `--optimise fastest` saves some more time and makes the video about a third larger.
+- Without a background, file2video writes the whole video itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs several times as many bits and far more time.
+- With a background, the default is VP9 as well (see [VP9 or H.264](#vp9-or-h264)). With `--h264`, x264 encodes every picture once, and file2video adds the frames in which nothing changes; `--optimise fastest` saves some more time there and makes the video about a third larger.
+- A site that does not accept VP9 in an MP4 file may accept the video that `--h264` makes.
 - `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 
 ## Stealth mode
@@ -259,9 +275,9 @@ Speed: every block pair carries two bits, so the block size directly sets the th
 
 | Layer | Bytes/frame | Playback throughput | Video duration for 1 GiB |
 | --- | --- | --- | --- |
-| Robust layer (default) | 32,400 | 0.97 MB/s | ~18 minutes |
+| Robust layer (default) | 36,450 | 1.09 MB/s | ~16 minutes |
 | Block pairs, 4 | 15,892 | 0.48 MB/s | ~38 minutes |
-| `--stealth-dense` (intensity 25 and up) | 453,600 | 11 MB/s | ~2 minutes |
+| `--stealth-dense` (intensity 19 and up) | 409,050 | 12 MB/s | ~1.5 minutes |
 | Block pairs, 6 | 6,996 | 0.21 MB/s | ~1.4 hours |
 | Block pairs, 2 (does not survive re-encoding) | 64,186 | 1.93 MB/s | ~9 minutes |
 
@@ -304,7 +320,7 @@ Limitations:
 - A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply: see [Calibration and automatic optimisation](#calibration-and-automatic-optimisation).
 - `estimate` and `benchmark` have no stealth support; use them in normal mode only.
 - The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. The decoder tolerates damage there, because the first codeword repeats every length with error correction. Only when the anchors or that codeword are damaged beyond repair, decoding stops.
-- Capacity per frame is much lower than the cell format (a robust 1920×1080 frame holds ~32 KB instead of ~130 KB; the dense layer does not have this limit), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
+- Capacity per frame is much lower than the cell format (a robust 1920×1080 frame holds ~36 KB instead of ~130 KB; the dense layer does not have this limit), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
 
 ### `decode <INPUT> <OUTPUT>`
 
@@ -373,7 +389,8 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `stealth_dense` | `on`/`off` (off) | Stealth mode only: the [dense layer](#the-dense-layer). |
 | `cells` | `on`/`off` (off) | Store cells that a video encoder compresses, like `--cells`. |
 | `online` | `on`/`off` (off) | Make videos that survive YouTube and other sites, like `--online`. |
-| `stealth_gaps` | `on`/`off` (off) | With `stealth_dense`: leave every eighth frame without data, for a smaller video that flickers. |
+| `h264` | `on`/`off` (off) | With `online` or stealth mode: make H.264 instead of VP9, like `--h264`. |
+| `stealth_gaps` | `on`/`off` (off) | With `stealth_dense` and `h264`: leave every eighth frame without data, for a smaller video that flickers. |
 | `stealth_no_audio` | `on`/`off` (off) | Stealth mode only: leave the background's audio out of the output instead of muxing it as AAC. |
 
 Example:
@@ -390,6 +407,7 @@ pbkdf2_iterations = 600000
 # stealth_intensity = 40
 # stealth_dense = on
 # stealth_gaps = off
+# h264 = off
 # stealth_no_audio = off
 ```
 
@@ -419,10 +437,10 @@ The speed is that of your file, without error correction. Before and after the w
 
 ```text
 Runs on: CPU, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (needs no GPU driver)
-Encoder: libx264, preset faster, QP 43
-Average speed: 1.0 MB/s (8.5 Mbit/s), 91 fps, 3.0x real time
-Wrote 1027 frames in hidden.mp4 in 11.35s: 50.9 MB, 4.45x the file size.
-Video: 1280x720, 30 fps, 1027 frames, 34.2 s, 12.5 Mbit/s
+Encoder: libvpx-vp9 for the background, built in for the data
+Average speed: 1.2 MB/s (10.2 Mbit/s), 97 fps, 3.2x real time
+Wrote 913 frames in hidden.mp4 in 9.42s: 20.2 MB, 1.76x the file size.
+Video: 1280x720, 30 fps, 913 frames, 30.4 s, 5.6 Mbit/s
 ```
 
 With a GPU encoder there is also a `Driver:` line with the name and version of the driver. Restoring always uses FFmpeg's software decoder on the CPU, so it needs no GPU driver.
@@ -449,7 +467,7 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
   | Regular video | 1.02x the file | 400 MB/s | 460 MB/s |
   | `--cells` (earlier versions) | 1.65x the file | 10 MB/s | 14 MB/s |
 
-- **Compression:** when a sample shows that the file can become at least 3% smaller, it is compressed with Zstandard first. That takes a temporary file in the output directory. Archives, photos and videos are stored as they are. `--cells` never compresses, because older versions could not read that.
+- **Compression:** when a sample shows that the file can become at least 3% smaller, it is compressed first: with Zstandard, or for files up to 32 MB in stealth and online videos with the best of LZMA (XZ) and PPMd, which is 6 to 20% smaller. That takes a temporary file in the output directory. Archives, photos and videos are stored as they are. `--cells` never compresses, because older versions could not read that.
 - **Duration:** a frame is 256×256 pixels and carries about 96.7 KB of your file: 2.9 MB per second at 30 fps, so 1 GB takes 6 minutes. `estimate` tells the duration and the size.
 - **Cells:** with `--cells` each pixel stores 4 bits (one of 16 brightness levels), so a frame carries about 28,600 bytes of your file. With `--chroma` the color planes carry data too: +50% per frame.
 - **Older versions** of file2video cannot read a regular video of this version; use `--cells` for those. This version still reads all older videos.
@@ -503,7 +521,7 @@ On Linux it also notices when your account may not use the GPU, and offers to ad
 
 ## Build from source
 
-You need a recent stable Rust toolchain (the version used by CI is pinned in [`ci.yml`](.github/workflows/ci.yml)) and FFmpeg with `libx264` for the tests.
+You need a recent stable Rust toolchain (the version used by CI is pinned in [`ci.yml`](.github/workflows/ci.yml)) and FFmpeg with `libx264` and `libvpx-vp9` for the tests.
 
 ```sh
 cargo build --release --locked      # binary: target/release/file2video

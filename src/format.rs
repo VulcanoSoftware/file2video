@@ -336,9 +336,23 @@ pub fn metadata(path: &Path, size: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Says that the contents of the file are compressed with Zstandard.
-pub fn mark_compressed(metadata: &mut [u8]) {
-    metadata[8] = 2;
+/// How the contents of a file are compressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Method {
+    /// Not at all.
+    Stored = 1,
+    Zstandard = 2,
+    /// These are for files of at most `SMALL` bytes.
+    Xz = 3,
+    Ppmd = 4,
+}
+
+/// The largest file that the slow methods are for.
+pub const SMALL: u64 = 32 << 20;
+
+/// Says how the contents of the file are compressed.
+pub fn mark_compressed(metadata: &mut [u8], method: Method) {
+    metadata[8] = method as u8;
 }
 
 /// What is in front of the contents of a file.
@@ -348,7 +362,7 @@ pub struct Metadata<'a> {
     pub name: Option<&'a str>,
     /// Where the contents start.
     pub offset: usize,
-    pub compressed: bool,
+    pub method: Method,
     /// The size of the file.
     pub original: u64,
 }
@@ -360,22 +374,25 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
         return Ok(Metadata {
             name: None,
             offset: 0,
-            compressed: false,
+            method: Method::Stored,
             original: size,
         });
     }
-    ensure!(
-        matches!(first[8], 1 | 2),
-        "this video was made with a newer version of file2video"
-    );
-    let compressed = first[8] == 2;
+    let method = match first[8] {
+        1 => Method::Stored,
+        2 => Method::Zstandard,
+        3 => Method::Xz,
+        4 => Method::Ppmd,
+        _ => anyhow::bail!("this video was made with a newer version of file2video"),
+    };
     let n = usize::from(u16_at(first, 12));
     let offset = META_SIZE + n;
     let original = u64_at(first, 14);
     ensure!(
         (1..=MAX_NAME).contains(&n)
             && offset <= first.len()
-            && (compressed || size - offset as u64 == original),
+            && (method != Method::Stored || size - offset as u64 == original)
+            && (!matches!(method, Method::Xz | Method::Ppmd) || original <= SMALL),
         "invalid file metadata lengths"
     );
     let name = std::str::from_utf8(&first[META_SIZE..offset])?;
@@ -386,7 +403,7 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
     Ok(Metadata {
         name: Some(name),
         offset,
-        compressed,
+        method,
         original,
     })
 }
