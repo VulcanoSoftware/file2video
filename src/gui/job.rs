@@ -2,13 +2,14 @@
 //! See `worker.rs` for the other side.
 
 use super::graph::Graph;
+use crate::look::Match;
 use crate::worker;
 use crate::worker::unescape;
 use eframe::egui;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,10 @@ enum Event {
     Done(PathBuf),
     /// A file in a video, and its size.
     File(String, u64),
+    /// The only file in a video.
+    Single(String, u64),
+    /// A place with the text that somebody looks for.
+    Found(Match),
     Log(String),
     Closed,
 }
@@ -106,6 +111,12 @@ fn parse(line: &str) -> Event {
                 path: PathBuf::from(unescape(fields.next()?)),
             }),
             "file" => Event::File(unescape(fields.next()?), fields.next()?.parse().ok()?),
+            "single" => Event::Single(unescape(fields.next()?), fields.next()?.parse().ok()?),
+            "found" => Event::Found(Match {
+                path: unescape(fields.next()?),
+                line: fields.next()?.parse().ok()?,
+                text: unescape(fields.next()?),
+            }),
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
@@ -180,6 +191,8 @@ pub struct Job {
     live: Vec<(String, String)>,
     graph: Graph,
     files: Vec<(String, u64)>,
+    single: Option<(String, u64)>,
+    found: Vec<Match>,
     started: Instant,
     paused: Option<Instant>,
     /// How long the pauses were that are over.
@@ -206,11 +219,35 @@ impl Job {
         password: &str,
         ctx: &egui::Context,
     ) -> io::Result<Job> {
+        Self::run(program, arguments, password, ctx, Stdio::null())
+    }
+
+    /// Also gives what the worker writes on its standard output. Somebody has
+    /// to read that, or the worker waits.
+    pub fn start_reading(
+        program: &Path,
+        arguments: &[OsString],
+        password: &str,
+        ctx: &egui::Context,
+    ) -> io::Result<(Job, ChildStdout)> {
+        let mut job = Self::run(program, arguments, password, ctx, Stdio::piped())?;
+        let child = job.child.as_mut().expect("the worker just started");
+        let output = child.stdout.take().expect("stdout is piped");
+        Ok((job, output))
+    }
+
+    fn run(
+        program: &Path,
+        arguments: &[OsString],
+        password: &str,
+        ctx: &egui::Context,
+        output: Stdio,
+    ) -> io::Result<Job> {
         let mut child = hidden(&mut Command::new(program))
             .args(arguments)
             .env(worker::VARIABLE, "1")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(output)
             .stderr(Stdio::piped())
             .spawn()?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -254,6 +291,8 @@ impl Job {
             live: Vec::new(),
             graph: Graph::default(),
             files: Vec::new(),
+            single: None,
+            found: Vec::new(),
             started: Instant::now(),
             paused: None,
             rested: Duration::ZERO,
@@ -282,6 +321,15 @@ impl Job {
     /// Numbers that change all the time.
     pub fn live(&self) -> &[(String, String)] {
         &self.live
+    }
+
+    /// The name and the size, when there is one file in the video.
+    pub fn single(&self) -> Option<&(String, u64)> {
+        self.single.as_ref()
+    }
+
+    pub fn take_found(&mut self) -> Vec<Match> {
+        std::mem::take(&mut self.found)
     }
 
     pub fn graph(&self) -> &Graph {
@@ -360,6 +408,8 @@ impl Job {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
                 Event::File(name, size) => self.files.push((name, size)),
+                Event::Single(name, size) => self.single = Some((name, size)),
+                Event::Found(found) => self.found.push(found),
                 Event::Log(line) => self.log.push(line),
                 Event::Installing(active) => {
                     self.slowed = true;

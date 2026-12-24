@@ -2,6 +2,7 @@
 //! smaller when that helps.
 
 use crate::format::{self, Metadata, Method, Part, SMALL};
+use crate::look;
 use crate::package::{self, Package, Unpacker};
 use crate::video::size_text;
 use anyhow::{Context, Result, ensure};
@@ -451,6 +452,8 @@ pub enum Target {
     Compare(Original),
     /// Several files.
     Package(Box<Unpacker>),
+    /// Somebody looks at the file, and nothing is written.
+    Look(look::Shared),
 }
 
 /// The file that a video was made of.
@@ -550,6 +553,8 @@ impl Write for Target {
             }
             Self::Package(unpacker) => unpacker
                 .push(data)
+                .map_err(|error| io::Error::other(format!("{error:#}")))?,
+            Self::Look(eye) => look::with(eye, |eye| eye.data(data))
                 .map_err(|error| io::Error::other(format!("{error:#}")))?,
         }
         Ok(data.len())

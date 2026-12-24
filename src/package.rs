@@ -4,6 +4,7 @@
 //! behind it. It never exists as a file: the reader makes it while the video
 //! is written, and `Unpacker` writes the files while the video is read.
 
+use crate::look;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -382,8 +383,12 @@ pub type Seen = Arc<Mutex<Option<Vec<Item>>>>;
 
 /// Writes the files of a package while its bytes arrive.
 pub struct Unpacker {
-    /// Without a folder it only reads the list.
+    /// Without a folder and somebody who looks, it only reads the list.
     folder: Option<PathBuf>,
+    /// Sees the files that were asked for.
+    eye: Option<look::Shared>,
+    /// It sees the current file.
+    looking: bool,
     /// The files and folders to restore; empty means everything.
     only: Vec<String>,
     list: Vec<u8>,
@@ -405,6 +410,8 @@ impl Unpacker {
     pub fn new(folder: Option<PathBuf>, only: &[String]) -> Self {
         Self {
             folder,
+            eye: None,
+            looking: false,
             only: only.iter().map(|path| clean(path)).collect(),
             list: Vec::new(),
             items: Vec::new(),
@@ -416,6 +423,14 @@ impl Unpacker {
             folders: BTreeMap::new(),
             ready: false,
             renamed: 0,
+        }
+    }
+
+    /// Shows the files instead of writing them.
+    pub fn watched(eye: look::Shared, only: &[String]) -> Self {
+        Self {
+            eye: Some(eye),
+            ..Self::new(None, only)
         }
     }
 
@@ -460,8 +475,22 @@ impl Unpacker {
             if self.file.is_none() && self.wanted[self.number] && self.folder.is_some() {
                 self.create()?;
             }
+            let item = &self.items[self.number];
+            if let Some(eye) = &self.eye
+                && !self.looking
+                && self.wanted[self.number]
+                && !item.folder
+            {
+                look::with(eye, |eye| eye.start(&item.path, item.size))?;
+                self.looking = true;
+            }
             if self.left > 0 {
                 return Ok(());
+            }
+            if let Some(eye) = &self.eye
+                && std::mem::take(&mut self.looking)
+            {
+                look::with(eye, |eye| eye.end())?;
             }
             if let Some((file, path)) = self.file.take() {
                 let item = &self.items[self.number];
@@ -554,6 +583,9 @@ impl Unpacker {
                 file.write_all(&data[..count])
                     .context("could not write the files (check free disk space)")?;
             }
+            if let Some(eye) = self.eye.as_ref().filter(|_| self.looking) {
+                look::with(eye, |eye| eye.data(&data[..count]))?;
+            }
             data = &data[count..];
             self.left -= count as u64;
             if self.left == 0 {
@@ -566,7 +598,7 @@ impl Unpacker {
     /// Only call this after the last byte. Gives the one file that was asked
     /// for, if it was one.
     pub fn finish(self) -> Result<Option<PathBuf>> {
-        if self.folder.is_none() {
+        if self.folder.is_none() && self.eye.is_none() {
             return Ok(None);
         }
         ensure!(
@@ -588,7 +620,7 @@ impl Unpacker {
                 let _ = folder.set_modified(time(item.modified));
             }
         }
-        let [only] = &self.only[..] else {
+        let ([only], Some(folder)) = (&self.only[..], &self.folder) else {
             return Ok(None);
         };
         let single = self
@@ -598,7 +630,6 @@ impl Unpacker {
         if !single {
             return Ok(None);
         }
-        let folder = self.folder.as_deref().expect("checked above");
         Ok(Some(only_file(folder)?))
     }
 }

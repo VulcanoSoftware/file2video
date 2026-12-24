@@ -27,12 +27,14 @@ mod ldpc;
 #[cfg(target_os = "linux")]
 mod linux;
 mod log;
+mod look;
 mod mp4;
 mod online;
 mod overlay;
 mod package;
 mod parts;
 mod payload;
+mod play;
 mod preview;
 mod report;
 mod space;
@@ -57,7 +59,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -238,6 +240,36 @@ enum Operation {
         input: PathBuf,
         #[command(flatten)]
         password: Password,
+    },
+    /// Write one file from a video to the standard output, without restoring it.
+    /// It comes after the whole video was checked, and is at most 64 MB.
+    View {
+        input: PathBuf,
+        /// The file, when the video has several; the info command shows the names.
+        #[arg(value_name = "PATH")]
+        files: Vec<String>,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// Look for text in the names and the contents of the files in a video,
+    /// without restoring them. Only plain text is searched, not for example
+    /// PDF or Word documents.
+    Search {
+        input: PathBuf,
+        text: String,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// Write the pictures of a video to the standard output (used by the window).
+    #[command(hide = true)]
+    Play {
+        input: PathBuf,
+        /// Where to start, in seconds.
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How wide the pictures become.
+        #[arg(long, default_value_t = 560)]
+        wide: usize,
     },
     /// Calculate the exact frame count and playback duration without writing video.
     Estimate {
@@ -1919,6 +1951,12 @@ enum Goal<'a> {
     Check(Option<Source<'a>>),
     /// Stop as soon as it is known what is in the video.
     Describe,
+    /// Show the files to somebody, without writing them.
+    Look {
+        eye: look::Shared,
+        /// The files from a package; empty means all.
+        only: &'a [String],
+    },
 }
 
 impl<'a> Goal<'a> {
@@ -2043,7 +2081,7 @@ impl Restoring<'_> {
 
     fn only(&self) -> &[String] {
         match &self.goal {
-            Goal::Restore { only, .. } => only,
+            Goal::Restore { only, .. } | Goal::Look { only, .. } => only,
             _ => &[],
         }
     }
@@ -2371,9 +2409,15 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     };
     details::pause(asked.elapsed());
     let dir = job.dir();
+    let looking = match &job.goal {
+        Goal::Look { eye, .. } => Some(eye.clone()),
+        _ => None,
+    };
     let (tmp, target) = match job.goal {
         Goal::Check(None) | Goal::Describe => (None, Destination::Nothing),
         Goal::Check(Some(source)) => (None, Destination::Compare(Original::new(source))),
+        // Until it is known how many files there are.
+        Goal::Look { .. } => (None, Destination::Nothing),
         Goal::Restore { .. } => {
             let tmp = temporary(dir)?;
             let file = tmp.as_file().try_clone()?;
@@ -2382,6 +2426,16 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     };
     let restoring = tmp.is_some();
     let mut folder = None;
+    // With a wrong password these bytes mean nothing, and that is the better
+    // explanation.
+    let mut refused = None;
+    let mut refuse = |error: anyhow::Error| match header.sealed {
+        true => {
+            refused = Some(error);
+            Ok(Some(Destination::Nothing))
+        }
+        false => Err(error),
+    };
     // An earlier job may have restored this part already.
     let inspect = |metadata: &format::Metadata| {
         if let Some(part) = metadata.part {
@@ -2394,16 +2448,36 @@ fn decrypt_staged<R: ecc::Reread + Send>(
                     ..Restored::default()
                 }));
             }
+            ensure!(
+                looking.is_none(),
+                "this is one part of a file in several videos; restore all of them first"
+            );
+        } else if let Some(eye) = &looking {
+            if metadata.package {
+                let unpacker = package::Unpacker::watched(eye.clone(), job.only());
+                return Ok(Some(Destination::Package(Box::new(unpacker))));
+            }
+            let name = metadata.name.unwrap_or("file");
+            if job.only().iter().any(|only| only != name) {
+                return refuse(anyhow::anyhow!(
+                    "{} {} in this video; it has one file: {name}",
+                    package::NOT_THERE,
+                    job.only().join(", ")
+                ));
+            }
+            look::with(eye, |eye| eye.start(name, metadata.original))?;
+            return Ok(Some(Destination::Look(eye.clone())));
         } else if restoring && metadata.package {
             let (place, unpacker) = job.unpacker()?;
             folder = Some(place);
             return Ok(Some(Destination::Package(Box::new(unpacker))));
         }
         if restoring {
-            ensure!(
-                metadata.package || job.only().is_empty(),
-                "--only is for videos with several files, and this one has one file"
-            );
+            if !metadata.package && !job.only().is_empty() {
+                return refuse(anyhow::anyhow!(
+                    "--only is for videos with several files, and this one has one file"
+                ));
+            }
             space::ensure(dir, metadata.original, "the file")?;
         }
         Ok(None)
@@ -2415,7 +2489,14 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         |out| reader.read_exact(out),
         |data| restorer.write(data),
     )?;
-    let done = restorer.finish()?;
+    let done = restorer.finish();
+    if let Some(error) = refused {
+        return Err(error);
+    }
+    let done = done?;
+    if let Some(eye) = looking.as_ref().filter(|_| !done.package) {
+        look::with(eye, |eye| eye.end())?;
+    }
     let single = done.single;
     let restored = Restored {
         name: done.name,
@@ -2491,6 +2572,9 @@ fn describe_payload<R: ecc::Reread + Send>(
         &payload::stored_text(header.size, metadata.original, metadata.method),
     );
     if !metadata.package {
+        if metadata.part.is_none() {
+            worker::send("single", &[&name, &metadata.original]);
+        }
         return Ok(Vec::new());
     }
     if metadata.part.is_some_and(|part| part.index > 0) {
@@ -3001,7 +3085,10 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
         Operation::Decode { inputs, .. } | Operation::Verify { inputs, .. } => {
             all_direct(&parts::videos(inputs)?)?
         }
-        Operation::Info { input, .. } => direct::Reader::open_file(input)?.is_some(),
+        Operation::View { .. } if worker::active() => false,
+        Operation::Info { input, .. }
+        | Operation::View { input, .. }
+        | Operation::Search { input, .. } => direct::Reader::open_file(input)?.is_some(),
         _ => false,
     })
 }
@@ -3101,9 +3188,14 @@ fn files(cli: &Cli) -> Vec<&Path> {
             original,
             password,
         } => (inputs, None, original.as_ref(), Some(password)),
-        Operation::Info { input, password } => {
-            (std::slice::from_ref(input), None, None, Some(password))
+        Operation::Info { input, password }
+        | Operation::View {
+            input, password, ..
         }
+        | Operation::Search {
+            input, password, ..
+        } => (std::slice::from_ref(input), None, None, Some(password)),
+        Operation::Play { input, .. } => (std::slice::from_ref(input), None, None, None),
         Operation::Estimate { inputs, .. } => (inputs, None, None, None),
         Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
         Operation::Drivers => (&[], None, None, None),
@@ -3390,6 +3482,73 @@ fn run(cli: Cli) -> Result<()> {
             }
             worker::send("done", &[&input.display()]);
         }
+        Operation::View {
+            input,
+            files,
+            password,
+        } => {
+            let window = worker::active();
+            ensure!(
+                !report::active(),
+                "--json does not go together with view, which writes the file itself"
+            );
+            ensure!(
+                window || files.len() < 2,
+                "one file can be written to the standard output at a time"
+            );
+            let view = Arc::new(Mutex::new(look::View::default()));
+            look_at(&tools, &input, &password, view.clone(), &files)?;
+            let view = view.lock().unwrap_or_else(|error| error.into_inner());
+            if window {
+                look::send(&tools, &view, std::io::stdout().lock())?;
+            } else {
+                let [(_, data)] = &view.files[..] else {
+                    bail!(
+                        "this video has several files; name one of them. The info command shows the names"
+                    );
+                };
+                let mut out = std::io::stdout().lock();
+                out.write_all(data).and_then(|()| out.flush())?;
+            }
+            worker::send("done", &[&input.display()]);
+        }
+        Operation::Search {
+            input,
+            text,
+            password,
+        } => {
+            let search = Arc::new(Mutex::new(look::Search::new(&text)?));
+            look_at(&tools, &input, &password, search.clone(), &[])?;
+            let search = search.lock().unwrap_or_else(|error| error.into_inner());
+            for found in &search.found {
+                worker::send("found", &[&found.path, &found.line, &found.text]);
+                if !worker::active() && !report::active() {
+                    match found.line {
+                        0 => println!("{}", found.path),
+                        line => println!("{}:{line}: {}", found.path, found.text),
+                    }
+                }
+                report::add(
+                    "matches",
+                    vec![
+                        ("path", found.path.as_str().into()),
+                        ("line", found.line.into()),
+                        ("text", found.text.as_str().into()),
+                    ],
+                );
+            }
+            if search.found.is_empty() {
+                eprintln!("Nothing was found.");
+            } else if search.more {
+                eprintln!("There is more; only the start is shown.");
+            }
+            worker::send("done", &[&input.display()]);
+        }
+        Operation::Play { input, from, wide } => {
+            let video = describe(&tools, &input)?;
+            play::play(&tools, &input, &video, from, wide)?;
+            worker::send("done", &[&input.display()]);
+        }
         Operation::Drivers => unreachable!("handled above"),
         Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,
         Operation::Benchmark {
@@ -3622,6 +3781,24 @@ impl Making<'_> {
     }
 }
 
+/// Shows the files in a video to `eye`. It may only use them afterwards,
+/// because the bytes are checked at the end.
+fn look_at(
+    tools: &video::Tools,
+    input: &Path,
+    password: &Password,
+    eye: look::Shared,
+    only: &[String],
+) -> Result<()> {
+    let job = Restoring {
+        password,
+        options: DecodeOptions::default(),
+        goal: Goal::Look { eye, only },
+    };
+    restore_one(tools, input, &job)?;
+    Ok(())
+}
+
 /// Reads one video and tells about it.
 fn restore_one(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Restored> {
     let start = Instant::now();
@@ -3637,7 +3814,7 @@ fn restore_one(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Re
         details::plays(video.fps);
         details::video(Group::Source, video, fs::metadata(input)?.len());
     }
-    if matches!(job.goal, Goal::Describe) {
+    if matches!(job.goal, Goal::Describe | Goal::Look { .. }) {
         details::step("Looking for data in the video");
         return decode(tools, input, job);
     }

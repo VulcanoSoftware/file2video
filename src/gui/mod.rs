@@ -9,6 +9,7 @@ mod job;
 mod secret;
 mod theme;
 mod tour;
+mod viewer;
 
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
@@ -28,6 +29,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use theme::{Look, Settings};
 use tour::Tour;
+use viewer::{Finder, Player, Reading, Viewer};
 use zeroize::Zeroizing;
 
 const DANGER: Color32 = Color32::from_rgb(214, 69, 65);
@@ -179,6 +181,10 @@ fn line(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().weak());
+}
+
+fn danger(text: &str) -> RichText {
+    RichText::new(text).color(DANGER)
 }
 
 fn primary<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
@@ -524,24 +530,37 @@ pub fn is_video(path: &Path) -> bool {
 
 fn show_in_folder(path: &Path) {
     #[cfg(windows)]
-    let mut command = {
+    {
         use std::os::windows::process::CommandExt;
         let mut command = Command::new("explorer");
         command.raw_arg(format!("/select,\"{}\"", path.display()));
-        command
-    };
+        run_alone(command);
+    }
     #[cfg(target_os = "macos")]
-    let mut command = {
+    {
         let mut command = Command::new("open");
         command.arg("-R").arg(path);
-        command
-    };
+        run_alone(command);
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(path.parent().unwrap_or(path));
-        command
+    open_with_system(path.parent().unwrap_or(path));
+}
+
+/// Opens a file with the program that the user chose for it.
+fn open_with_system(path: &Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
     };
+    let mut command = Command::new(program);
+    command.arg(path);
+    run_alone(command);
+}
+
+fn run_alone(mut command: Command) {
     if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || child.wait());
     }
@@ -870,6 +889,10 @@ impl Restore {
 struct Contents {
     picked: BTreeSet<usize>,
     filter: String,
+    /// The file, when the video has only one.
+    single: Option<(String, u64)>,
+    viewer: Viewer,
+    finder: Finder,
 }
 
 /// A command cannot be longer than this on Windows.
@@ -909,17 +932,30 @@ fn choice(files: &[(String, u64)], picked: &BTreeSet<usize>) -> Vec<String> {
 
 impl Contents {
     /// Shows the files; returns what to restore after a click.
-    fn show(&mut self, ui: &mut egui::Ui, files: &[(String, u64)]) -> Option<Vec<String>> {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        files: &[(String, u64)],
+        reading: &Reading,
+    ) -> Option<Vec<String>> {
         let mut chosen = None;
         card(ui, "Files in this video", |ui| {
-            if files.len() > 10 {
-                ui.add(
+            line(ui, |ui| {
+                let ready = !self.filter.trim().is_empty();
+                let button = ui
+                    .add_enabled(ready, egui::Button::new("Search in the files"))
+                    .on_hover_text("Finds the text inside the files too, if they are plain text.");
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("Search")
                         .margin(Margin::symmetric(10, 7))
                         .desired_width(f32::INFINITY),
                 );
-            }
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if button.clicked() || ready && enter {
+                    self.finder.start(reading, self.filter.trim(), ui.ctx());
+                }
+            });
             let search = self.filter.to_lowercase();
             let shown: Vec<usize> = (0..files.len())
                 .filter(|&index| {
@@ -934,6 +970,9 @@ impl Contents {
                         let (path, size) = &files[index];
                         let mut picked = self.picked.contains(&index);
                         line(ui, |ui| {
+                            if ui.button("Look").clicked() {
+                                self.viewer.open(index);
+                            }
                             ui.weak(size_text(*size));
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.checkbox(&mut picked, "");
@@ -947,6 +986,10 @@ impl Contents {
                         }
                     }
                 });
+            if let Some(path) = self.finder.show(ui) {
+                let index = files.iter().position(|(name, _)| *name == path);
+                self.viewer.open(index.unwrap_or(0));
+            }
             let only = choice(files, &self.picked);
             let long = only.iter().map(|path| path.len() + 12).sum::<usize>() > LONGEST_CHOICE;
             let (text, ready) = match self.picked.len() {
@@ -966,7 +1009,26 @@ impl Contents {
                 },
             );
         });
+        self.viewer.show(reading, files, ui.ctx());
         chosen
+    }
+
+    /// For a video with one file.
+    fn show_single(&mut self, ui: &mut egui::Ui, reading: &Reading) {
+        let Some(file) = &self.single else { return };
+        card(ui, "File in this video", |ui| {
+            line(ui, |ui| {
+                if ui.button("Look").clicked() {
+                    self.viewer.open(0);
+                }
+                ui.weak(size_text(file.1));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(&file.0).truncate());
+                });
+            });
+        });
+        self.viewer
+            .show(reading, std::slice::from_ref(file), ui.ctx());
     }
 }
 
@@ -1105,6 +1167,7 @@ struct App {
     /// Tests remember nothing.
     settings_folder: Option<PathBuf>,
     tour: Option<Tour>,
+    player: Option<Player>,
     /// Choosing the colours.
     painting: bool,
     tab: Tab,
@@ -1151,6 +1214,7 @@ impl App {
             settings_folder: None,
             tour: None,
             painting: false,
+            player: None,
             graph: None,
             tab: Tab::Create,
             create: Create {
@@ -1866,6 +1930,11 @@ impl App {
                     if ui.button("Add videos...").clicked() {
                         open = Some(Field::AddVideo);
                     }
+                    if let Some(video) = &restore.video
+                        && ui.button("Play it").clicked()
+                    {
+                        self.player = Some(Player::new(&self.program, video, ui.ctx()));
+                    }
                     if restore.more.is_empty() && ui.button("What is in it?").clicked() {
                         task = Some(Task::Describe);
                     }
@@ -2066,6 +2135,9 @@ impl App {
                     {
                         show_in_folder(path);
                     }
+                    if is_video(path) && ui.button("Play it").clicked() {
+                        self.player = Some(Player::new(&self.program, path, ui.ctx()));
+                    }
                     close = ui
                         .button(match self.task {
                             Task::Create => "Create another video",
@@ -2105,12 +2177,18 @@ impl App {
                 });
             }
         }
-        if let Outcome::Done { files, .. } = outcome
-            && !files.is_empty()
-            && let Some(only) = self.contents.show(ui, files)
-        {
-            self.restore.only = only;
-            self.restore_picked = true;
+        if let (Outcome::Done { files, .. }, Some(video)) = (outcome, &self.restore.video) {
+            let reading = Reading {
+                program: &self.program,
+                video,
+                password: &self.restore.password,
+            };
+            if files.is_empty() {
+                self.contents.show_single(ui, &reading);
+            } else if let Some(only) = self.contents.show(ui, files, &reading) {
+                self.restore.only = only;
+                self.restore_picked = true;
+            }
         }
         if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome
             && !details.is_empty()
@@ -2313,6 +2391,7 @@ impl eframe::App for App {
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
                 self.graph = Some(job.take_graph());
+                self.contents.single = job.single().cloned();
                 self.job = None;
                 self.confirm_close = false;
                 self.ended(outcome, took, &ctx);
@@ -2489,6 +2568,10 @@ impl eframe::App for App {
             self.shut_down_question(&ctx);
         } else if self.confirm_close {
             self.close_question(&ctx);
+        } else if let Some(player) = &mut self.player {
+            if !player.show(&ctx) {
+                self.player = None;
+            }
         } else if self.painting {
             self.colours(&ctx);
         } else {

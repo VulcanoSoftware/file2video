@@ -2326,3 +2326,117 @@ fn a_job_can_pause() {
     assert!(child.wait().unwrap().success());
     success(cli(dir, &["verify", "v.mp4", "--original", "data.bin"]));
 }
+
+/// A picture of 32 by 20 pixels, in the format that the name asks for.
+fn picture(dir: &Path, name: &str) {
+    let source = ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=32x20"];
+    let made = Command::new("ffmpeg")
+        .current_dir(dir)
+        .args(source)
+        .args(["-frames:v", "1", name])
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+#[test]
+fn files_can_be_seen_and_searched_without_restoring_them() {
+    use std::io::{Read, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    album(dir);
+    picture(dir, "album/photo.jpg");
+    success(cli(
+        dir,
+        &["encode", "album", "locked.mp4", "--password", "secret"],
+    ));
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "album/a.txt",
+            "one.mp4",
+            "--no-password",
+            "--cells",
+        ],
+    ));
+    let before = tree(dir);
+    let secret = ["--password", "secret"];
+    let get = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(secret);
+        let output = cli(dir, &all);
+        assert!(output.status.success());
+        output.stdout
+    };
+    let noise = fs::read(dir.join("album/sub/deep/noise.bin")).unwrap();
+    assert!(get(&["view", "locked.mp4", "sub/deep/noise.bin"]) == noise);
+    assert_eq!(get(&["view", "locked.mp4", "zero"]), b"");
+    assert_eq!(get(&["view", "one.mp4"]), b"hello");
+    assert_eq!(get(&["search", "locked.mp4", "HELL"]), b"a.txt:1: hello\n");
+    assert_eq!(
+        get(&["search", "locked.mp4", "Deep"]),
+        b"sub/deep/noise.bin\n"
+    );
+    assert_eq!(get(&["search", "one.mp4", "zebra"]), b"");
+    // Nothing comes out of a video that is not good.
+    let wrong = cli(dir, &["view", "locked.mp4", "a.txt", "--password", "no"]);
+    assert!(wrong.stdout.is_empty());
+    assert!(failure(wrong).contains("authentication failed"));
+    let wrong = [
+        "decode",
+        "locked.mp4",
+        "out",
+        "--only",
+        "a",
+        "--password",
+        "no",
+    ];
+    assert!(failure(cli(dir, &wrong)).contains("authentication failed"));
+    let text = failure(cli(dir, &["view", "one.mp4", "b.txt"]));
+    assert!(text.contains("no file or folder b.txt"), "{text}");
+    let text = failure(cli(dir, &["view", "locked.mp4", "--password", "secret"]));
+    assert!(text.contains("several files"), "{text}");
+
+    // The window asks for more at once, and gets a picture it can draw.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .args(["view", "--", "locked.mp4", "photo.jpg", "a.txt"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"secret\n").unwrap();
+    let mut data = Vec::new();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_to_end(&mut data).unwrap();
+    assert!(child.wait().unwrap().success());
+    let has = |part: &[u8]| data.windows(part.len()).any(|bytes| bytes == part);
+    assert!(has(b"P6\n32 20\n255\n") && has(b"a.txt\0\0\0\x05hello"));
+    drop(stdin);
+    // And nothing stays behind.
+    assert!(tree(dir) == before);
+}
+
+#[test]
+fn the_window_gets_pictures_to_play_a_video() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    let output = cli(dir, &["play", "bg.mp4", "--from", "0.5", "--wide", "64"]);
+    let data = output.stdout.clone();
+    success(output);
+    let end = data.iter().position(|&byte| byte == b'\n').unwrap();
+    let head = std::str::from_utf8(&data[..end]).unwrap();
+    let mut numbers = head.split(' ').map(|word| word.parse::<f64>().unwrap());
+    let mut next = || numbers.next().unwrap();
+    let (width, height, fps, seconds) = (next(), next(), next(), next());
+    assert_eq!(width, 64.0);
+    let pictures = (data.len() - end - 1) as f64 / (width * height * 3.0);
+    assert_eq!(pictures.fract(), 0.0);
+    let expected = (seconds - 0.5) * fps;
+    assert!((pictures - expected).abs() <= 2.0, "{pictures} {expected}");
+}
