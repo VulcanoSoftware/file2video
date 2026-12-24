@@ -68,18 +68,20 @@ pub fn memory() -> Option<u64> {
         unsafe extern "C" {
             // The one of `libc` is deprecated.
             fn mach_host_self() -> libc::mach_port_t;
+            static mach_task_self_: libc::mach_port_t;
+            fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> i32;
         }
         // SAFETY: only numbers, so zeros are valid.
         let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
         let mut count = libc::HOST_VM_INFO64_COUNT;
-        // SAFETY: `pages` has the layout and the size that the system expects.
+        // SAFETY: `pages` has the layout and the size that the system expects,
+        // and the port is only released after its last use.
         let failed = unsafe {
-            libc::host_statistics64(
-                mach_host_self(),
-                libc::HOST_VM_INFO64,
-                (&raw mut pages).cast(),
-                &mut count,
-            )
+            let host = mach_host_self();
+            let answer = (&raw mut pages).cast();
+            let failed = libc::host_statistics64(host, libc::HOST_VM_INFO64, answer, &mut count);
+            mach_port_deallocate(mach_task_self_, host);
+            failed
         };
         // SAFETY: this only asks for a number.
         let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
