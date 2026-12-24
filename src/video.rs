@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -873,9 +873,24 @@ impl Process {
         String::new()
     }
 
-    pub fn finish(mut self) -> Result<()> {
-        let status = self.child.wait()?;
+    /// Waits for the end, but stops as soon as `check` fails.
+    fn wait(&mut self, check: impl Fn() -> io::Result<()>) -> io::Result<ExitStatus> {
+        // FFmpeg may wait for the end of its input.
+        drop(self.child.stdin.take());
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            check()?;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         self.waited = true;
+        Ok(status)
+    }
+
+    /// Waits until FFmpeg is ready, or stops it when the job is cancelled.
+    pub fn finish(mut self) -> Result<()> {
+        let status = self.wait(crate::worker::check)?;
         // Also collects the warnings of a successful run for the log.
         let tail = self.stderr_tail();
         if !status.success() {
@@ -1988,6 +2003,24 @@ mod tests {
     fn gpu_backends_have_expected_encoders() {
         assert_eq!(Gpu::Nvenc.encoder_name(), "h264_nvenc");
         assert_eq!(Gpu::Vaapi.encoder_name(), "h264_vaapi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_job_does_not_wait_for_ffmpeg() {
+        use super::{Command, Instant, Process, io};
+        let start = |name: &str, argument: &str| Process {
+            child: Command::new(name).arg(argument).spawn().unwrap(),
+            waited: false,
+            tail: None,
+        };
+        assert!(start("sleep", "0.05").wait(|| Ok(())).unwrap().success());
+        let started = Instant::now();
+        let mut process = start("sleep", "60");
+        let stopped = process.wait(|| Err(io::Error::other("cancelled")));
+        assert_eq!(stopped.unwrap_err().to_string(), "cancelled");
+        drop(process);
+        assert!(started.elapsed().as_secs() < 30);
     }
 
     #[test]

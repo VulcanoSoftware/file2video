@@ -96,7 +96,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 | `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. Encrypted cells are noise, so from `faster` upwards the CPU encoder skips x264's motion search and lookahead (they cost time without saving bits). `ultrafast` is roughly 2.5x faster than the default for a ~20% larger MP4. |
 | `--chroma` | off | Also store data in the U and V color planes: +50% capacity per frame with about the same compression, so roughly a third fewer frames and a third faster to encode and decode. Verify with `benchmark` or a round trip, since hardware encoders handle color planes differently. |
 | `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
-| `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. The default is 32 with `--cells`. |
+| `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
@@ -385,7 +385,7 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `preset` | `ultrafast` … `veryslow` (`faster`) | Speed/size preset. |
 | `chroma` | `on`/`off` (off) | Also store data in the color planes. Accepts `on`/`yes`/`true`/`1` and `off`/`no`/`false`/`0`. |
 | `intra` | `on`/`off` (off) | All-intra frames. |
-| `ecc_symbols` | 1–127 (4; 32 with `cells`, or set by `compress`) | Reed-Solomon parity per codeword. |
+| `ecc_symbols` | 1–127 (4; see [`--ecc-symbols`](#encode-input-output) for other kinds of video) | Reed-Solomon parity per codeword. |
 | `pbkdf2_iterations` | 1–10,000,000 (600000) | PBKDF2-HMAC-SHA256 work factor. |
 | `threads` | 0–256 (0) | Thread limit; 0 = automatic. |
 | `gpu` | `auto`, `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox` (auto) | Hardware encoder choice. |

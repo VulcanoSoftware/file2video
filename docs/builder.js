@@ -294,9 +294,11 @@
     const grid = stealth && !online ? latticeGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
       bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const direct = !online && !stealth && !usesCells();
-    const parity = bNum("b-ecc") ?? (online ? 16 : direct ? 4 : stealth
+    const usualParity = online ? 16 : direct ? 4 : stealth
       ? (grid ? (grid.robust ? 48 : grid.vp9 ? 4 : 16) : 64)
-      : { light: 64, medium: 32, high: 16 }[bEl("b-compress").value] || 32);
+      : { light: 64, medium: 32, high: 16 }[bEl("b-compress").value] || 32;
+    bEl("b-ecc").placeholder = usualParity;
+    const parity = bNum("b-ecc") ?? usualParity;
     const { words, protectedLen } = layoutFor(encrypted, parity);
     const fps = bNum("b-fps") ?? 30;
     const noPassword = bEl("b-no-password").checked;
@@ -409,11 +411,12 @@
         addRow("Background loops", Math.ceil((frames / fps) / bgMeta.duration) + "\u00d7 (background is " + fmtTime(bgMeta.duration) + ")");
       }
       if (stealth) {
-        const audioBytes = (frames / fps) * 24000; // AAC 192 kbit/s
+        const audioRate = online ? 64 : 192; // kbit/s
+        const audioBytes = (frames / fps) * audioRate * 125;
         if (bEl("b-stealth-no-audio").checked) {
           addRow("Background audio", "dropped with --stealth-no-audio (saved \u2248 " + fmtBytes(audioBytes) + ")");
         } else {
-          addRow("Background audio", "muxed as AAC 192 kbit/s (\u2248 " + fmtBytes(audioBytes) + ") \u2014 tick --stealth-no-audio to drop it");
+          addRow("Background audio", "muxed as AAC " + audioRate + " kbit/s (\u2248 " + fmtBytes(audioBytes) + ") \u2014 tick --stealth-no-audio to drop it");
         }
       }
       if (online) {
