@@ -102,6 +102,16 @@ impl App {
             .collect()
     }
 
+    /// Remembers how the job for a file ended.
+    fn settled(&mut self, side: &Side, problem: Option<String>) {
+        let input = side.create.input.as_deref();
+        self.finished.push(Finished {
+            name: input.map(name_of).unwrap_or_default(),
+            sources: side.create.inputs().cloned().collect(),
+            problem,
+        });
+    }
+
     /// Follows the other jobs, and starts more when there is room.
     pub fn follow_sides(&mut self, ctx: &egui::Context) {
         let mut index = 0;
@@ -111,24 +121,20 @@ impl App {
                 continue;
             };
             let side = self.sides.remove(index);
-            self.finished.push(Finished {
-                name: side
-                    .create
-                    .input
-                    .as_deref()
-                    .map(name_of)
-                    .unwrap_or_default(),
-                sources: side.create.inputs().cloned().collect(),
-                problem: match &outcome {
+            self.settled(
+                &side,
+                match outcome {
                     Outcome::Done { .. } => None,
-                    Outcome::Failed { message, .. } => Some(explain(message).1),
+                    Outcome::Failed { message, .. } => Some(explain(&message).1),
                     Outcome::Cancelled => Some("It was cancelled.".to_owned()),
                 },
-            });
+            );
         }
-        // Only the main job can ask something.
+        // Only the main job can ask something. One that is being cancelled must
+        // stay the main one, because its end stops the others too.
         let asks = |job: &Job| job.question().is_some();
-        if self.job.as_ref().is_some_and(|job| !asks(job))
+        let stays = |job: &Job| asks(job) || matches!(job.stage(), Stage::Cancelling);
+        if self.job.as_ref().is_some_and(|job| !stays(job))
             && let Some(index) = self.sides.iter().position(|side| asks(&side.job))
         {
             self.show_side(index);
@@ -184,7 +190,9 @@ impl App {
             None => return false,
         };
         let running = self.sides.len() + 1;
-        let Some(size) = self.facts.size(&other, ctx) else {
+        let sizes = [create, &other].map(|create| self.facts.size(create, ctx));
+        // A large file next to a small one also reads and writes all the time.
+        let Some(size) = sizes[0].zip(sizes[1]).map(|(a, b)| a.max(b)) else {
             return false;
         };
         if !self.computer.has_room(create, size, pixels, running) {
@@ -213,10 +221,20 @@ impl App {
 
     /// Stops the other jobs; their files wait again.
     pub fn stop_sides(&mut self) {
-        let sides = self.sides.drain(..);
-        let files: Vec<_> = sides
-            .filter_map(|mut side| side.create.input.take())
-            .collect();
+        let mut files = Vec::new();
+        for mut side in std::mem::take(&mut self.sides) {
+            // It can be ready since the last time that somebody looked.
+            let problem = match side.job.poll() {
+                Some(Outcome::Done { .. }) => None,
+                Some(Outcome::Failed { message, .. }) => Some(explain(&message).1),
+                _ if side.job.is_ready() => None,
+                _ => {
+                    files.extend(side.create.input.take());
+                    continue;
+                }
+            };
+            self.settled(&side, problem);
+        }
         self.create.waiting.splice(0..0, files);
     }
 

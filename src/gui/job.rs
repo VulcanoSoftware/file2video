@@ -412,6 +412,11 @@ impl Job {
         }
     }
 
+    /// Whether the worker told that a video is ready.
+    pub fn is_ready(&self) -> bool {
+        !self.done.is_empty()
+    }
+
     /// Handles everything the worker reported; returns the outcome once.
     pub fn poll(&mut self) -> Option<Outcome> {
         if self.installing && self.cancelled.is_some() {

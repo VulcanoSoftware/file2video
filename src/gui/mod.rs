@@ -3324,6 +3324,88 @@ printf '@done\t%s\n' "$3" >&2"#;
         assert!((2..=4).contains(&most), "{most} at the same time");
     }
 
+    /// An app with a worker that does this, and with files of these sizes.
+    #[cfg(unix)]
+    fn with_worker(dir: &Path, script: &str, sizes: &[u64]) -> App {
+        use std::os::unix::fs::PermissionsExt;
+        let mut app = app(dir);
+        app.computer = Computer {
+            threads: 4,
+            memory: None,
+        };
+        let program = dir.join("worker");
+        fs::write(&program, format!("#!/bin/sh\nread -r password\n{script}")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        app.program = program;
+        let files = sizes.iter().enumerate().map(|(index, &size)| {
+            let path = dir.join(format!("{index}.txt"));
+            fs::File::create(&path).unwrap().set_len(size).unwrap();
+            path
+        });
+        app.dropped_all(files.collect());
+        app
+    }
+
+    #[cfg(unix)]
+    fn frames_until(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
+        let since = Instant::now();
+        while !ready(app) {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            frame(app, ctx, Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_large_file_is_done_alone() {
+        let worker = "printf '@progress\\t1\\t9\\n' >&2; read -r wait; exit 1";
+        for (size, together) in [(1000, true), (100_000_000, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut app = with_worker(temp.path(), worker, &[size, 10]);
+            let ctx = egui::Context::default();
+            app.start(Task::Create, &ctx);
+            let working = |app: &App| {
+                let stage = app.job.as_ref().map(Job::stage);
+                matches!(stage, Some(Stage::Working { .. }))
+            };
+            frames_until(&mut app, &ctx, working);
+            let since = Instant::now();
+            frames_until(&mut app, &ctx, |app| {
+                !app.sides.is_empty() || !together && since.elapsed().as_millis() > 500
+            });
+            assert_eq!(app.sides.len(), usize::from(together), "{size}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_that_is_cancelled_stops_completely() {
+        // The first file needs time to stop, the second is ready soon, and the
+        // third asks something at the same moment.
+        let worker = r#"case "$2" in
+*0.txt) printf '@progress\t1\t9\n' >&2; read -r wait; sleep 1; exit 1;;
+*1.txt) while [ ! -e go ]; do sleep 0.01; done; printf '@done\t%s\n' "$3" >&2; touch made; read -r wait;;
+*2.txt) while [ ! -e go ]; do sleep 0.01; done; printf '@ask\tMay I?\tPlease\n' >&2; read -r wait; exit 1;;
+esac"#;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let worker = format!("cd '{}'\n{worker}", dir.display());
+        let mut app = with_worker(dir, &worker, &[10; 3]);
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.sides.len() == 2);
+        app.job.as_mut().unwrap().cancel();
+        fs::write(dir.join("go"), "").unwrap();
+        frames_until(&mut app, &ctx, |_| dir.join("made").exists());
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(app.sides.is_empty());
+        let ready: Vec<_> = app.finished.iter().map(|file| &file.name).collect();
+        assert_eq!(ready, ["1.txt"]);
+        assert!(app.finished[0].problem.is_none());
+        assert_eq!(app.create.waiting, [dir.join("2.txt")]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_video_stays_open_until_somebody_closes_it() {
