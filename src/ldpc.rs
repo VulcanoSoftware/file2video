@@ -212,8 +212,11 @@ impl Code {
         for range in self.checks() {
             let mut sum = [0u32; LANES];
             for &edge in &self.edges[range] {
-                for (sum, bit) in sum.iter_mut().zip(&bits[usize::from(edge)]) {
-                    *sum ^= u32::from(*bit <= 0.0);
+                let bits = &bits[usize::from(edge)];
+                for ((sum, wrong), bit) in sum.iter_mut().zip(&mut wrong).zip(bits) {
+                    *sum ^= u32::from(*bit < 0.0);
+                    // A lost bit fits any answer, so it proves nothing.
+                    *wrong |= u32::from(*bit == 0.0);
                 }
             }
             for (wrong, sum) in wrong.iter_mut().zip(sum) {
@@ -265,6 +268,23 @@ mod tests {
             assert_eq!(code.decode(&mut bits, &mut out), [true; LANES]);
             assert_eq!(out[..], data[..]);
         }
+    }
+
+    #[test]
+    fn a_single_lost_bit_is_repaired() {
+        let code = Code::new();
+        let mut data = [0; DATA_BYTES];
+        data[0] = 0x80;
+        let mut block = [0; BLOCK_BITS];
+        code.encode(&data, &mut block);
+        let mut bits: Vec<Lanes> = block
+            .iter()
+            .map(|&bit| [1.0 - 2.0 * f32::from(bit); LANES])
+            .collect();
+        bits[0] = [0.0; LANES];
+        let mut out = [[0; DATA_BYTES]; LANES];
+        assert_eq!(code.decode(&mut bits, &mut out), [true; LANES]);
+        assert_eq!(out, [data; LANES]);
     }
 
     #[test]

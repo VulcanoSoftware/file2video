@@ -2,6 +2,7 @@
 //! See `worker.rs` for the other side.
 
 use crate::worker;
+use crate::worker::unescape;
 use eframe::egui;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
@@ -56,8 +57,8 @@ fn parse(line: &str) -> Event {
                 })
             }
             "detail" => Event::Detail {
-                name: fields.next()?.to_owned(),
-                value: fields.next()?.to_owned(),
+                name: unescape(fields.next()?),
+                value: unescape(fields.next()?),
             },
             "measure" => Event::Measuring {
                 step: fields.next()?.parse().ok()?,
@@ -67,12 +68,12 @@ fn parse(line: &str) -> Event {
                 bytes: fields.next()?.parse().ok()?,
             },
             "ask" => Event::Ask(Question {
-                title: fields.next()?.to_owned(),
-                detail: fields.next()?.replace('\x1f', "\n"),
+                title: unescape(fields.next()?),
+                detail: unescape(fields.next()?),
             }),
             "install" => Event::Installing(true),
             "installed" => Event::Installing(false),
-            "done" => Event::Done(PathBuf::from(fields.next()?)),
+            "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
     };
@@ -338,7 +339,7 @@ mod tests {
         );
         assert_eq!(parse("@download\t1024"), Event::Downloading { bytes: 1024 });
         assert_eq!(
-            parse("@ask\tInstall it?\tone\x1ftwo"),
+            parse("@ask\tInstall it?\tone\\ntwo"),
             Event::Ask(Question {
                 title: "Install it?".into(),
                 detail: "one\ntwo".into()

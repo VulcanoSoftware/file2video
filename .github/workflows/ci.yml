@@ -205,6 +205,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Two runs at once could each create the comment.
+    concurrency:
+      group: pr-builds-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: read

@@ -278,6 +278,11 @@ pub fn standard_size(width: usize, height: usize) -> (usize, usize) {
     scaled(width, height, side)
 }
 
+/// Whether `detect` can find this size back after a website changed it.
+pub fn is_standard(width: usize, height: usize) -> bool {
+    standard_size(width, height) == (width, height)
+}
+
 /// The size with the same shape and a short side of `side`.
 fn scaled(width: usize, height: usize, side: usize) -> (usize, usize) {
     let (long, short) = (width.max(height) as f64, width.min(height) as f64);
@@ -571,7 +576,8 @@ pub fn detect(
     };
     for &side in others {
         let size = scaled(width, height, side);
-        if !sizes.contains(&size) {
+        // Very wide videos would become enormous.
+        if validate_resolution(size.0, size.1).is_ok() && !sizes.contains(&size) {
             sizes.push(size);
         }
     }
@@ -1408,6 +1414,8 @@ mod tests {
         assert_eq!(standard_size(320, 240), (480, 360));
         assert_eq!(standard_size(2560, 1080), (2560, 1080));
         assert_eq!(scaled(640, 360, 1080), (1920, 1080));
+        assert!(is_standard(640, 360) && is_standard(1080, 1920));
+        assert!(!is_standard(640, 400) && !is_standard(1280, 1000));
     }
 
     #[test]

@@ -747,9 +747,23 @@ impl App {
             Tab::Create => self.create.output.as_deref().and_then(Path::parent),
             Tab::Restore => self.restore.folder.as_deref(),
         };
-        self.log_file = folder
-            .filter(|_| self.log)
-            .map(|folder| folder.join(crate::log::FILE_NAME));
+        self.log_file = folder.filter(|_| self.log).map(|folder| {
+            let read = match self.tab {
+                Tab::Create => [&self.create.input, &self.create.background],
+                Tab::Restore => [&self.restore.video, &None],
+            };
+            // The log must not end up in one of the files of this job.
+            let file = folder.join(crate::log::FILE_NAME);
+            if read
+                .into_iter()
+                .flatten()
+                .any(|path| crate::same_file(path, &file))
+            {
+                crate::free_path(&file)
+            } else {
+                file
+            }
+        });
         if let Some(file) = &self.log_file {
             let mut argument = OsString::from("--log=");
             argument.push(file);

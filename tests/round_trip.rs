@@ -1492,6 +1492,18 @@ fn a_closed_window_cancels_the_job_and_leaves_no_files() {
 }
 
 #[test]
+fn the_log_never_changes_a_file_of_the_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let name = "file2video-log.txt";
+    fs::write(dir.join(name), b"my own notes").unwrap();
+    let output = cli(dir, &["encode", name, "out.mp4", "--no-password", "--log"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("one of the files to read"));
+    assert_eq!(fs::read(dir.join(name)).unwrap(), b"my own notes");
+}
+
+#[test]
 fn the_log_has_everything_except_the_password() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

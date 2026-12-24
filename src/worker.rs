@@ -29,8 +29,7 @@ fn answer() -> MutexGuard<'static, Option<bool>> {
 /// Shows a question in the window and waits for the answer.
 pub fn ask(title: &str, detail: &str) -> bool {
     *answer() = None;
-    // One line per message: `\x1f` stands for a line break in the detail.
-    send("ask", &[&title, &detail.replace('\n', "\x1f")]);
+    send("ask", &[&title, &detail]);
     loop {
         if cancelled() {
             return false;
@@ -88,12 +87,40 @@ pub fn check() -> io::Result<()> {
     Ok(())
 }
 
+/// Keeps a field on one line and free of tabs, which separate the fields.
+fn escape(field: &str) -> String {
+    field
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Undoes `escape`.
+pub fn unescape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut letters = field.chars();
+    while let Some(letter) = letters.next() {
+        out.push(match letter {
+            '\\' => match letters.next() {
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some(other) => other,
+                None => letter,
+            },
+            _ => letter,
+        });
+    }
+    out
+}
+
 pub fn send(kind: &str, fields: &[&dyn std::fmt::Display]) {
     if active() {
         let mut line = format!("@{kind}");
         for field in fields {
             line.push('\t');
-            line.push_str(&field.to_string());
+            line.push_str(&escape(&field.to_string()));
         }
         eprintln!("{line}");
     }
@@ -128,5 +155,25 @@ impl Measuring {
 impl Drop for Measuring {
     fn drop(&mut self) {
         MEASURING.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_survive_any_text() {
+        for text in [
+            "/tmp/a\tb/video.mp4",
+            "one\ntwo\r\n",
+            "C:\\temp\\new\\",
+            "\\\\t",
+            "",
+        ] {
+            let escaped = escape(text);
+            assert!(!escaped.contains(['\t', '\n', '\r']));
+            assert_eq!(unescape(&escaped), text);
+        }
     }
 }

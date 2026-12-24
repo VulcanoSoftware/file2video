@@ -318,7 +318,7 @@
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600) addWarn(true, "Longer than 12 hours, the most that YouTube accepts. Split the file, or leave out --online when no website has to compress the video.");
+      if (frames / fps > 12 * 3600) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Split the file, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);
@@ -586,7 +586,8 @@
       stealth_intensity: bVal("b-stealth-intensity"), stealth_block: bVal("b-stealth-block"),
       stealth_dense: bEl("b-stealth-dense").checked,
       stealth_gaps: bEl("b-stealth-gaps").checked,
-      h264: bEl("b-h264").checked,
+      h264: bEl("b-h264").checked, online: bEl("b-online").checked,
+      cells: bEl("b-cells").checked ? "on" : "",
       stealth_no_audio: bEl("b-stealth-no-audio").checked,
     };
     FIELDS.forEach((field) => {

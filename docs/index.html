@@ -213,9 +213,13 @@ fps = 30
         <input type="number" id="stealth_block" placeholder="4" min="2" max="16" step="2">
       </div>
     </div>
-    <div class="check">
-      <input type="checkbox" id="cells">
-      <span><b>cells</b> — store cells that a video encoder compresses, which older versions can read; about 1.65 times the size of the file instead of 1.02, and slower. Setting crf, preset, compress, chroma, intra or a GPU implies this</span>
+    <div>
+      <label for="cells"><b>cells</b> — store cells that a video encoder compresses, which older versions can read; about 1.65 times the size of the file instead of 1.02, and slower. Setting crf, preset, compress, chroma, intra or a GPU implies this, unless it is off</label>
+      <select id="cells">
+        <option value="">automatic</option>
+        <option value="on">on</option>
+        <option value="off">off</option>
+      </select>
     </div>
     <div class="check">
       <input type="checkbox" id="online">
@@ -342,7 +346,8 @@ fps = 30
       <h2 style="margin-top:1.6rem">Estimated result</h2>
       <dl class="estimate" id="b-estimate"></dl>
       <p class="hint">Lengths, frames, durations and the Reed-Solomon bookkeeping are computed exactly
-        like the Rust encoder does it. The MP4 file size is a measurement-based estimate, not a
+        like the Rust encoder does it, for a file that cannot be compressed. Text and other files that
+        can become smaller are compressed first, so they give a shorter video. The MP4 file size is a measurement-based estimate, not a
         promise: hardware encoders differ; budget &#177;25&#37;.</p>
       <div class="note" id="b-warnings"></div>
     </section>
@@ -597,8 +602,9 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264"];
   const SELECT_ALIASES = {
+    cells: { on: "on", yes: "on", true: "on", 1: "on", off: "off", no: "off", false: "off", 0: "off" },
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },
     compress: { light: "light", medium: "medium", high: "high" },

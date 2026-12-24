@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 type Source = (&'static str, &'static str);
 
@@ -28,15 +28,25 @@ pub fn cached() -> Option<PathBuf> {
     (fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg)).then_some(ffmpeg)
 }
 
+type Answers = HashMap<(PathBuf, &'static str), Arc<str>>;
+
+fn answers() -> MutexGuard<'static, Answers> {
+    static ANSWERS: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+    ANSWERS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Asks again from now on: a package manager may have replaced FFmpeg.
+#[cfg(target_os = "linux")]
+pub fn forget() {
+    answers().clear();
+}
+
 /// The output of an informational FFmpeg option such as `-version`. Every
 /// call used to start FFmpeg again (~40 ms each, several times per run), so
 /// successful answers are remembered; failures are retried because the binary
 /// may be installed in the meantime.
 pub fn query(ffmpeg: &Path, option: &'static str) -> Result<Arc<str>> {
-    type Answers = Mutex<HashMap<(PathBuf, &'static str), Arc<str>>>;
-    static ANSWERS: LazyLock<Answers> = LazyLock::new(Default::default);
     let key = (ffmpeg.to_owned(), option);
-    let answers = || ANSWERS.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(known) = answers().get(&key) {
         return Ok(Arc::clone(known));
     }

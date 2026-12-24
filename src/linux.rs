@@ -30,6 +30,9 @@ pub struct Distro {
     /// Installing packages does not work the usual way (NixOS, SteamOS,
     /// Silverblue), or would only last until the container stops.
     pub locked: bool,
+    /// The branch of the NVIDIA driver that is running, such as `580` or
+    /// `580-server`. Ubuntu has packages for each of them.
+    pub nvidia: Option<String>,
 }
 
 /// Something the system lacks.
@@ -63,6 +66,9 @@ impl Distro {
             .unwrap_or_default();
         let mut distro = Distro::parse(&text);
         distro.locked |= Path::new("/run/ostree-booted").exists();
+        distro.nvidia = fs::read_to_string("/sys/module/nvidia/version")
+            .ok()
+            .and_then(|version| nvidia_branch(&version, &|package| in_dpkg(package)));
         distro
     }
 
@@ -103,8 +109,39 @@ impl Distro {
             name: value("PRETTY_NAME").unwrap_or(id),
             family,
             ubuntu,
+            nvidia: None,
         }
     }
+}
+
+fn nvidia_branch(version: &str, installed: &dyn Fn(&str) -> bool) -> Option<String> {
+    let branch = version.trim().split('.').next()?;
+    if branch.is_empty() || !branch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Packages of the two kinds do not go together.
+    let server = format!("{branch}-server");
+    let has_server = ["libnvidia-compute", "nvidia-utils"]
+        .iter()
+        .any(|name| installed(&format!("{name}-{server}")));
+    Some(if has_server {
+        server
+    } else {
+        branch.to_owned()
+    })
+}
+
+fn in_dpkg(package: &str) -> bool {
+    Command::new("dpkg-query")
+        .args(["-W", "-f=${db:Status-Status}\n", package])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line == "installed")
+        })
 }
 
 const FUSION: &str = "https://mirrors.rpmfusion.org";
@@ -128,6 +165,13 @@ pub fn commands(
         return None;
     }
     let family = distro.family?;
+    if distro.ubuntu && *need == Need::NvidiaEncoder {
+        let branch = distro.nvidia.as_ref()?;
+        return Some(vec![
+            "apt-get update".to_owned(),
+            format!("DEBIAN_FRONTEND=noninteractive apt-get install -y libnvidia-encode-{branch}"),
+        ]);
+    }
     use Family::*;
     let packages: &[&[&str]] = match (need, family) {
         // The other distributions need choices about kernels and signing
@@ -165,7 +209,6 @@ pub fn commands(
         (Need::Ffmpeg, Rhel | Suse) => return None,
         (Need::Ffmpeg, _) => &[&["ffmpeg"]],
         (Need::Download, Debian) => &[&["ca-certificates"], &["curl"], &["tar"], &["xz-utils"]],
-        (Need::Download, Rhel) => &[&["tar"], &["xz"]],
         (Need::Download, _) => &[&["curl"], &["tar"], &["xz"]],
         (Need::Window, Debian) => &[
             &["libxkbcommon0"],
@@ -425,7 +468,10 @@ pub fn offer(need: &Need, reason: &str) -> Offer {
     let result = run_as_root(&commands);
     crate::worker::send("installed", &[]);
     match result {
-        Ok(()) => Offer::Installed,
+        Ok(()) => {
+            crate::download::forget();
+            Offer::Installed
+        }
         Err(error) => {
             eprintln!("Warning: {error:#}. You can run this yourself as root:\n{shown}");
             Offer::Failed
@@ -531,6 +577,16 @@ mod tests {
         assert!(intel.contains("intel-media-va-driver ") && !intel.contains("non-free"));
         let nvidia = commands(&ubuntu, &Need::NvidiaDriver, &all).unwrap();
         assert_eq!(nvidia.last().unwrap(), "ubuntu-drivers install");
+        // Ubuntu's library belongs to one driver; Debian has a common name.
+        assert!(commands(&ubuntu, &Need::NvidiaEncoder, &all).is_none());
+        for (installed, name) in [(false, "580"), (true, "580-server")] {
+            let mut ubuntu = ubuntu.clone();
+            ubuntu.nvidia = nvidia_branch("580.95.05\n", &|_| installed);
+            let library = commands(&ubuntu, &Need::NvidiaEncoder, &all).unwrap();
+            assert!(library[1].ends_with(&format!(" libnvidia-encode-{name}")));
+        }
+        let debian = commands(&distro("ID=debian"), &Need::NvidiaEncoder, &all).unwrap();
+        assert!(debian[1].ends_with(" libnvidia-encode1"));
         let debian = distro("ID=debian");
         assert_eq!(commands(&debian, &Need::NvidiaDriver, &|_| false), None);
         let fedora = distro("ID=fedora");

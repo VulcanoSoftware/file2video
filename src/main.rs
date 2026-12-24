@@ -689,20 +689,21 @@ fn encode_online(
     let config = ctx.config;
     let background = layer.map(|layer| layer.background);
     let plain = background.is_none();
-    let chosen = options
-        .width
-        .or(config.width)
-        .zip(options.height.or(config.height));
+    let chosen = (
+        options.width.or(config.width),
+        options.height.or(config.height),
+    );
     let (width, height) = match (chosen, background) {
-        (Some(size), _) => size,
-        (None, Some(background)) => {
+        ((Some(width), Some(height)), _) => (width, height),
+        (_, Some(background)) => {
             let (width, height) = tools
                 .dimensions(background)
                 .context("could not probe the stealth background video")?;
             online::standard_size(width, height)
         }
-        (None, None) => (1920, 1080),
+        (_, None) => (1920, 1080),
     };
+    let (width, height) = (chosen.0.unwrap_or(width), chosen.1.unwrap_or(height));
     let intensity = layer
         .and_then(|layer| layer.intensity.map(usize::from))
         .or(config.stealth_intensity)
@@ -748,11 +749,16 @@ fn encode_online(
         parity,
         words: layout.words,
     };
-    if chosen.is_none() {
+    if chosen == (None, None) {
         header.shorten(fps);
     }
     header.check()?;
     let (width, height) = (header.width, header.height);
+    if !ctx.quiet && !online::is_standard(width, height) {
+        eprintln!(
+            "Warning: {width}x{height} is not a usual size. When a website changes it, restoring needs --width {width} --height {height}."
+        );
+    }
     let (start, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let frames = header.frames();
@@ -1501,6 +1507,23 @@ fn apply_optimisation(
     }
 }
 
+/// The stored name, changed where it is not safe on every system.
+fn safe_name(name: &str) -> String {
+    if restorable_name(name).is_ok() {
+        return name.to_owned();
+    }
+    let safe = name.replace(
+        |letter: char| letter.is_control() || "/\\:<>\"|?*".contains(letter),
+        "_",
+    );
+    // Also for names that Windows reserves, such as `con.txt`.
+    let safe = format!("_{}", safe.trim_end_matches(['.', ' ']));
+    match restorable_name(&safe) {
+        Ok(_) => safe,
+        Err(_) => "restored".to_owned(),
+    }
+}
+
 fn restorable_name(name: &str) -> Result<&str> {
     ensure!(
         name != "."
@@ -1836,12 +1859,11 @@ fn destination_for(
 ) -> Result<PathBuf> {
     match (name, is_dir, restore_name) {
         (Some(name), true, _) | (Some(name), _, true) => {
-            let path = dir.join(restorable_name(&name)?);
             // The window cannot know the stored name before the work is done.
             Ok(if worker::active() {
-                free_path(&path)
+                free_path(&dir.join(safe_name(&name)))
             } else {
-                path
+                dir.join(restorable_name(&name)?)
             })
         }
         (None, true, _) => bail!("video has no stored filename; specify an output filename"),
@@ -2294,12 +2316,15 @@ fn describe(tools: &video::Tools, path: &Path) -> Result<video::Stream> {
         .ok()
         .and_then(|file| mp4::Index::read(&file));
     match index {
-        Some(index) => Ok(video::Stream {
-            codec: if index.vp9 { "vp9" } else { "h264" }.to_owned(),
-            width: index.width,
-            height: index.height,
-            fps: index.fps,
-        }),
+        Some(index) => {
+            format::validate_resolution(index.width, index.height)?;
+            Ok(video::Stream {
+                codec: if index.vp9 { "vp9" } else { "h264" }.to_owned(),
+                width: index.width,
+                height: index.height,
+                fps: index.fps,
+            })
+        }
         None => tools.probe(path),
     }
 }
@@ -2347,10 +2372,54 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
     })
 }
 
+/// The files that a command reads.
+fn inputs(cli: &Cli) -> Vec<&Path> {
+    let (input, other, password) = match &cli.command {
+        Operation::Encode {
+            input,
+            stealth,
+            password,
+            ..
+        } => (Some(input), stealth.as_ref(), Some(password)),
+        Operation::Decode {
+            input, password, ..
+        } => (Some(input), None, Some(password)),
+        Operation::Estimate { input, .. } => (Some(input), None, None),
+        Operation::Benchmark { input, .. } => (input.as_ref(), None, None),
+        Operation::Drivers => (None, None, None),
+    };
+    [
+        input,
+        other,
+        password.and_then(|password| password.password_file.as_ref()),
+        cli.config.as_ref(),
+        cli.calibration.as_ref(),
+        cli.ffmpeg.as_ref(),
+        cli.ffprobe.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(PathBuf::as_path)
+    .collect()
+}
+
+/// Whether two paths lead to the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     worker::attach()?;
     if let Some(path) = &cli.log {
+        ensure!(
+            !inputs(&cli).into_iter().any(|input| same_file(input, path)),
+            "the log file {} is one of the files to read; choose another name with --log=<FILE>",
+            path.display()
+        );
         log::open(path)?;
     }
     let config = Config::load(cli.config.as_deref())?;
@@ -2623,6 +2692,24 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             eprintln!("Error: {error:#}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_always_finds_a_safe_name() {
+        for (name, safe) in [
+            ("notes.txt", "notes.txt"),
+            ("notes:2026.txt", "_notes_2026.txt"),
+            ("con.txt", "_con.txt"),
+            ("..", "_"),
+        ] {
+            assert_eq!(safe_name(name), safe);
+            assert!(restorable_name(&safe_name(name)).is_ok());
         }
     }
 }

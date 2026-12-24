@@ -533,7 +533,7 @@ mod platform {
         Some(
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .map(|line| line.trim_end().split('\t').map(str::to_owned).collect())
+                .map(|line| line.split('\t').map(str::to_owned).collect())
                 .collect(),
         )
     }
@@ -593,12 +593,16 @@ mod platform {
         crate::download::cache_dir().join("driver-check.txt")
     }
 
+    /// One answer for all GPUs: looking for updates starts the next week.
     fn check_is_due() -> bool {
-        let age = fs::metadata(checked_file())
-            .and_then(|file| file.modified())
-            .ok()
-            .and_then(|time| SystemTime::now().duration_since(time).ok());
-        age.is_none_or(|age| age > INTERVAL)
+        static DUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DUE.get_or_init(|| {
+            let age = fs::metadata(checked_file())
+                .and_then(|file| file.modified())
+                .ok()
+                .and_then(|time| SystemTime::now().duration_since(time).ok());
+            age.is_none_or(|age| age > INTERVAL)
+        })
     }
 
     struct Update {
