@@ -2932,7 +2932,6 @@ printf '@done\t%s\n' "$3" >&2"#;
     }
 
     /// Draws the window and clicks on a label, as soon as it is there.
-    #[cfg(unix)]
     fn click(app: &mut App, ctx: &egui::Context, label: &str) {
         Look::default().apply(ctx);
         let mut window = eframe::Frame::_new_kittest();
