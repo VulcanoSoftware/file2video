@@ -631,6 +631,8 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 
 ## GPU acceleration
 
+The GPU is only used by the kinds of video that need an H.264 encoder. The pattern of a stealth video in VP9 is made by the processor. Measured with 4 threads, even a GPU that takes no time at all could make the default layer at most about twice as fast, `--stealth-dense` at most a fifth, and `--online` not at all, because FFmpeg makes the background in the meantime and the values still have to be written one after the other. With `--log`, the log says how much of the drawing is work that a GPU could do on your computer.
+
 Regular videos, `--online`, and the dense and robust stealth layers need no GPU. For `--cells` and block pairs, `encode` uses the hardware H.264 encoder on your GPU by default. A small trial encode checks each candidate in order and the first working one is used; if none works, a notice is printed and the video is encoded on the CPU with `libx264` as before.
 
 | System | Backends tried in order | Values for `--gpu` |

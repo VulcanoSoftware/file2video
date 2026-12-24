@@ -22,6 +22,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use tempfile::TempPath;
@@ -179,6 +180,11 @@ thread_local! {
 /// How many times to look for better values for a block.
 const TRIES: usize = 96;
 
+/// Nanoseconds of all threads for finding the values of the pattern, and for
+/// that and writing them down. Only the first could be work for a GPU.
+static COUNTING: AtomicU64 = AtomicU64::new(0);
+static DRAWING: AtomicU64 = AtomicU64::new(0);
+
 impl Shape {
     /// The values for all blocks of a picture, for `vp9::Picture`, and the
     /// numbers of the qualities they are for.
@@ -209,7 +215,9 @@ impl Shape {
     /// The frame that draws the waves over the hidden picture, of which `luma`
     /// is the brightness.
     pub fn draw(&self, luma: &[u8], aim: &impl Aim) -> Vec<u8> {
+        let started = Instant::now();
         let (values, parts) = self.values(luma, aim);
+        let counted = started.elapsed();
         let coded = vp9::overlay(&vp9::Picture {
             width: self.size.0,
             height: self.size.1,
@@ -220,6 +228,8 @@ impl Shape {
             values: &values,
         });
         SPARE.set(values);
+        COUNTING.fetch_add(counted.as_nanos() as u64, Ordering::Relaxed);
+        DRAWING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         coded
     }
 
@@ -1061,6 +1071,11 @@ pub(crate) fn lay<T: Send + Sync>(
             data.seconds(),
             drawing.seconds(),
             writing.seconds(),
+        ));
+        let all = DRAWING.load(Ordering::Relaxed).max(1) as f64;
+        crate::log::note(format_args!(
+            "Of the drawing, {:.0}% was finding the values of the pattern",
+            100.0 * COUNTING.load(Ordering::Relaxed) as f64 / all
         ));
         crate::log::note(format_args!(
             "Pictures: {} bytes for the data, {hidden} bytes for the background; the rest of the file is sound and the index",
