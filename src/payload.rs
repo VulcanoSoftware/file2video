@@ -2,15 +2,20 @@
 //! smaller when that helps.
 
 use crate::format::{self, Metadata, Method, Part, SMALL};
+use crate::package::{self, Package, Unpacker};
 use crate::video::size_text;
 use anyhow::{Context, Result, ensure};
 use liblzma::read::XzDecoder;
 use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
 use liblzma::write::XzEncoder;
 use ppmd_rust::{Ppmd7Decoder, Ppmd7Encoder};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 /// Files must become at least this much smaller; less is not worth the time.
 pub const WORTH: f64 = 0.97;
@@ -43,19 +48,84 @@ impl Effort {
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
     pub path: &'a Path,
+    /// The files, when there are several or when the path is a folder.
+    pub package: Option<&'a Arc<Package>>,
     /// With the size of the part.
     pub part: Option<(Part, u64)>,
 }
 
 impl<'a> From<&'a Path> for Source<'a> {
     fn from(path: &'a Path) -> Self {
-        Self { path, part: None }
+        Self {
+            path,
+            package: None,
+            part: None,
+        }
     }
 }
 
 impl Source<'_> {
+    /// The size of everything, also when this is a part of it.
+    pub fn total(&self) -> Result<u64> {
+        match self.package {
+            Some(package) => Ok(package.size),
+            None => file_size(self.path),
+        }
+    }
+
+    /// The size, and something that changes when the files change.
+    pub fn state(&self) -> Result<(u64, u128)> {
+        if let Some(package) = self.package {
+            return Ok((package.size, package.state()));
+        }
+        let modified = fs::metadata(self.path)?
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        Ok((self.total()?, modified.map_or(0, |age| age.as_nanos())))
+    }
+
+    /// What comes before the contents.
+    pub fn metadata(&self) -> Result<Vec<u8>> {
+        let name = match self.package {
+            Some(package) => Path::new(&package.name),
+            None => self.path,
+        };
+        let part = self.part.map(|(part, _)| part);
+        let mut metadata = format::metadata(name, self.size()?, part.as_ref())?;
+        if self.package.is_some() {
+            format::mark_package(&mut metadata);
+        }
+        Ok(metadata)
+    }
+
+    /// Roughly how small it becomes, as a part of its size.
+    pub fn estimate(&self) -> Result<f64> {
+        let mut piece = self.open()?;
+        let size = piece.length;
+        estimate(&mut piece, size)
+    }
+
+    /// The hash of the bytes themselves.
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        let mut piece = self.open()?;
+        let mut left = piece.length;
+        let mut buffer = vec![0; 1 << 20];
+        while left > 0 {
+            crate::worker::check()?;
+            let count = left.min(buffer.len() as u64) as usize;
+            piece
+                .read_exact(&mut buffer[..count])
+                .context("could not read input file (it may have shrunk)")?;
+            hash.update(&buffer[..count]);
+            left -= count as u64;
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub fn size(&self) -> Result<u64> {
-        let size = file_size(self.path)?;
+        let size = self.total()?;
         let Some((part, length)) = self.part else {
             return Ok(size);
         };
@@ -65,7 +135,10 @@ impl Source<'_> {
 
     fn open(&self) -> Result<Piece> {
         let length = self.size()?;
-        let file = File::open(self.path)?;
+        let file = match self.package {
+            Some(package) => Body::Package(package::Reader::new(package.clone())),
+            None => Body::File(File::open(self.path)?),
+        };
         // Without a part, a file that grows in the meantime must be noticed.
         let (start, end) = match self.part {
             Some((part, length)) => (part.offset, part.offset + length),
@@ -83,9 +156,32 @@ impl Source<'_> {
     }
 }
 
+enum Body {
+    File(File),
+    Package(package::Reader),
+}
+
+impl Read for Body {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(out),
+            Self::Package(reader) => reader.read(out),
+        }
+    }
+}
+
+impl Seek for Body {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(to),
+            Self::Package(reader) => reader.seek(to),
+        }
+    }
+}
+
 /// A piece of an open file, which reads as if it is a file.
 struct Piece {
-    file: File,
+    file: Body,
     start: u64,
     end: u64,
     at: u64,
@@ -191,8 +287,7 @@ impl Payload {
     pub fn open(source: Source, effort: Effort, dir: &Path) -> Result<Self> {
         let mut contents = source.open()?;
         let original = contents.length;
-        let part = source.part.map(|(part, _)| part);
-        let mut metadata = format::metadata(source.path, original, part.as_ref())?;
+        let mut metadata = source.metadata()?;
         let mut stored = original;
         let mut chosen = Method::Stored;
         let mut smaller = None;
@@ -354,23 +449,52 @@ pub enum Target {
     Nothing,
     /// They must be the same as this.
     Compare(Original),
+    /// Several files.
+    Package(Box<Unpacker>),
 }
 
 /// The file that a video was made of.
 pub struct Original {
-    path: PathBuf,
+    source: Whole,
     /// Once it is known which part of the file is in the video.
     piece: Option<Piece>,
     buffer: Vec<u8>,
+    /// Bytes that may differ: the dates of files that were copied.
+    loose: Range<u64>,
+}
+
+/// Keeps what a `Source` refers to.
+enum Whole {
+    File(PathBuf),
+    Package(PathBuf, Arc<Package>),
+}
+
+impl Whole {
+    fn source(&self, part: Option<(Part, u64)>) -> Source<'_> {
+        let (path, package) = match self {
+            Self::File(path) => (path, None),
+            Self::Package(path, package) => (path, Some(package)),
+        };
+        Source {
+            path,
+            package,
+            part,
+        }
+    }
 }
 
 /// The message when a video contains something else.
 pub const DIFFERENT: &str = "the video does not contain the same bytes as the file";
 
 impl Original {
-    pub fn new(path: &Path) -> Self {
+    pub fn new(source: Source) -> Self {
+        let path = source.path.to_owned();
         Self {
-            path: path.to_owned(),
+            loose: source.package.map_or(0..0, |package| package.extras()),
+            source: match source.package {
+                Some(package) => Whole::Package(path, package.clone()),
+                None => Whole::File(path),
+            },
             piece: None,
             buffer: Vec::new(),
         }
@@ -379,10 +503,30 @@ impl Original {
     fn place(&mut self, metadata: &Metadata) -> Result<()> {
         let part = metadata.part.map(|part| (part, metadata.original));
         let total = part.map_or(metadata.original, |(part, _)| part.total);
-        ensure!(file_size(&self.path)? == total, DIFFERENT);
-        let path = &self.path;
-        self.piece = Some(Source { path, part }.open()?);
+        let source = self.source.source(part);
+        ensure!(
+            source.package.is_some() == metadata.package && source.total()? == total,
+            DIFFERENT
+        );
+        self.piece = Some(source.open()?);
         Ok(())
+    }
+
+    /// Whether these are the next bytes.
+    fn is_next(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.buffer.resize(data.len(), 0);
+        let Some(piece) = &mut self.piece else {
+            return Ok(false);
+        };
+        let from = piece.at;
+        match piece.read_exact(&mut self.buffer) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            result => result?,
+        }
+        let place = |at: u64| (at.saturating_sub(from) as usize).min(data.len());
+        let loose = place(self.loose.start)..place(self.loose.end);
+        self.buffer[loose.clone()].copy_from_slice(&data[loose]);
+        Ok(self.buffer == data)
     }
 
     /// Whether there is nothing left to compare.
@@ -400,21 +544,13 @@ impl Write for Target {
             Self::File(file) => file.write_all(data)?,
             Self::Nothing => {}
             Self::Compare(original) => {
-                original.buffer.resize(data.len(), 0);
-                let piece = original
-                    .piece
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other(DIFFERENT))?;
-                match piece.read_exact(&mut original.buffer) {
-                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                        return Err(io::Error::other(DIFFERENT));
-                    }
-                    result => result?,
-                }
-                if original.buffer != data {
+                if !original.is_next(data)? {
                     return Err(io::Error::other(DIFFERENT));
                 }
             }
+            Self::Package(unpacker) => unpacker
+                .push(data)
+                .map_err(|error| io::Error::other(format!("{error:#}")))?,
         }
         Ok(data.len())
     }
@@ -458,8 +594,19 @@ enum Output {
     },
 }
 
-/// Looks at the start of the payload, and can refuse the rest.
-pub type Inspect<'a> = Box<dyn FnMut(&Metadata) -> Result<()> + Send + 'a>;
+/// Looks at the start of the payload. It can refuse the rest, or choose
+/// another place for it.
+pub type Inspect<'a> = Box<dyn FnMut(&Metadata) -> Result<Option<Target>> + Send + 'a>;
+
+/// What was in a video.
+#[derive(Debug, Default)]
+pub struct Finished {
+    pub name: Option<String>,
+    pub part: Option<Part>,
+    pub package: bool,
+    /// The only file that somebody wanted from a package.
+    pub single: Option<PathBuf>,
+}
 
 /// Writes the file again from what was in the video.
 pub struct Restorer<'a> {
@@ -469,8 +616,7 @@ pub struct Restorer<'a> {
     /// The size of the payload.
     size: u64,
     inspect: Inspect<'a>,
-    name: Option<String>,
-    part: Option<Part>,
+    done: Finished,
     /// The bytes are not checked yet. A wrong password or damage explains
     /// better what is wrong than what these bytes cause, so wait with this.
     problem: Option<anyhow::Error>,
@@ -483,8 +629,7 @@ impl<'a> Restorer<'a> {
             output: None,
             size,
             inspect,
-            name: None,
-            part: None,
+            done: Finished::default(),
             problem: None,
         }
     }
@@ -504,9 +649,12 @@ impl<'a> Restorer<'a> {
             match parsed {
                 Ok(metadata) => {
                     data = &data[metadata.offset..];
-                    (self.inspect)(&metadata)?;
-                    self.name = metadata.name.map(str::to_owned);
-                    self.part = metadata.part;
+                    if let Some(other) = (self.inspect)(&metadata)? {
+                        file = other;
+                    }
+                    self.done.name = metadata.name.map(str::to_owned);
+                    self.done.part = metadata.part;
+                    self.done.package = metadata.package;
                     crate::details::set_bytes(metadata.original);
                     let show = |name: &str, value: &str| {
                         crate::details::fact(crate::details::Group::Contents, name, value)
@@ -541,15 +689,19 @@ impl<'a> Restorer<'a> {
         match &mut self.output {
             Some(Output::Plain(file)) => {
                 if let Err(error) = file.write_all(data) {
-                    if !matches!(file, Target::File(_)) {
+                    if !matches!(file, Target::File(_)) && !is_final(&error) {
                         self.problem = Some(error.into());
                         return Ok(());
+                    }
+                    if is_final(&error) {
+                        return Err(error.into());
                     }
                     return Err(error).context("could not write the file (check free disk space)");
                 }
             }
             Some(Output::Compressed(decoder)) => {
                 if let Err(error) = decoder.write_all(data) {
+                    ensure!(!is_final(&error), "{error}");
                     self.problem =
                         Some(anyhow::Error::new(error).context("could not decompress the file"));
                 }
@@ -566,9 +718,8 @@ impl<'a> Restorer<'a> {
         Ok(())
     }
 
-    /// Gives the stored name, and which part this was. Only call this for
-    /// bytes that were checked.
-    pub fn finish(self) -> Result<(Option<String>, Option<Part>)> {
+    /// Only call this for bytes that were checked.
+    pub fn finish(mut self) -> Result<Finished> {
         if let Some(problem) = self.problem {
             return Err(problem);
         }
@@ -593,11 +744,19 @@ impl<'a> Restorer<'a> {
             Some(Output::Plain(file)) => Some(file),
             None => self.file,
         };
-        if let Some(Target::Compare(mut original)) = target {
-            ensure!(original.is_done()?, DIFFERENT);
+        match target {
+            Some(Target::Compare(mut original)) => ensure!(original.is_done()?, DIFFERENT),
+            Some(Target::Package(unpacker)) => self.done.single = unpacker.finish()?,
+            _ => {}
         }
-        Ok((self.name, self.part))
+        Ok(self.done)
     }
+}
+
+/// Whether it is certain what is wrong, whatever the bytes are.
+fn is_final(error: &io::Error) -> bool {
+    let text = error.to_string();
+    text.contains("free disk space") || text.contains(package::NOT_THERE)
 }
 
 #[cfg(test)]
@@ -619,11 +778,11 @@ mod tests {
         let mut restorer = Restorer::new(
             Target::File(file.try_clone()?),
             stored.len() as u64,
-            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(None)),
         );
         restorer.write(&stored[..stored.len().min(4000)])?;
         restorer.write(&stored[stored.len().min(4000)..])?;
-        let (name, _) = restorer.finish()?;
+        let name = restorer.finish()?.name;
         let mut data = Vec::new();
         file.rewind()?;
         file.read_to_end(&mut data)?;
@@ -683,6 +842,7 @@ mod tests {
         };
         let source = Source {
             path: &path,
+            package: None,
             part: Some((part, 90_000)),
         };
         for effort in [Effort::None, Effort::Fast, Effort::Thorough] {
@@ -691,10 +851,11 @@ mod tests {
             let payload = Payload::open(source, effort, dir.path())?;
             payload.into_reader().read_to_end(&mut stored)?;
             let check = |path: &Path| -> Result<Option<Part>> {
-                let target = Target::Compare(Original::new(path));
-                let mut restorer = Restorer::new(target, stored.len() as u64, Box::new(|_| Ok(())));
+                let target = Target::Compare(Original::new(path.into()));
+                let mut restorer =
+                    Restorer::new(target, stored.len() as u64, Box::new(|_| Ok(None)));
                 restorer.write(&stored)?;
-                Ok(restorer.finish()?.1)
+                Ok(restorer.finish()?.part)
             };
             assert_eq!(check(&path)?, Some(part));
             let mut changed = data.clone();

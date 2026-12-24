@@ -324,7 +324,7 @@ fps = 30
           <input type="number" id="b-source-size" placeholder="1073741824" min="1" step="1">
         </div>
         <div>
-          <label for="b-source-name"><b>or source file name</b></label>
+          <label for="b-source-name"><b>or the name of a file or folder</b></label>
           <input type="text" id="b-source-name" placeholder="movie.mkv" maxlength="4096">
         </div>
       </div>
@@ -536,6 +536,9 @@ fps = 30
           </div>
           <div>
             <label><input type="checkbox" id="b-log"> <b>--log</b> &#8212; also write everything to file2video-log.txt</label>
+          </div>
+          <div>
+            <label><input type="checkbox" id="b-gentle"> <b>--gentle</b> &#8212; leave most of the computer to other programs (slower)</label>
           </div>
         </div>
       </fieldset>

@@ -4,7 +4,7 @@
 //! `FILE2VIDEO_WORKER` set. The first line on the worker's stdin is the
 //! password (so it never shows up in a process list); closing stdin cancels
 //! the job, also when the window crashes. Later lines answer questions
-//! (`yes` or `no`). The worker reports on stderr with
+//! (`yes` or `no`), or are `pause` and `continue`. The worker reports on stderr with
 //! tab-separated lines that start with `@`. Without the variable all of this
 //! is inactive.
 
@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub const VARIABLE: &str = "FILE2VIDEO_WORKER";
@@ -19,6 +20,7 @@ const CANCELLED: &str = "cancelled";
 
 static PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
 
@@ -37,7 +39,7 @@ pub fn ask(title: &str, detail: &str) -> bool {
         if let Some(answer) = answer().take() {
             return answer;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -55,11 +57,25 @@ pub fn attach() -> Result<()> {
     line.truncate(length);
     let _ = PASSWORD.set(line);
     std::thread::spawn(|| {
+        let mut paused = None;
         for line in io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            *answer() = Some(line == "yes");
+            match line.as_str() {
+                "pause" => {
+                    paused.get_or_insert_with(Instant::now);
+                    PAUSED.store(true, Ordering::Relaxed);
+                }
+                "continue" => {
+                    if let Some(since) = paused.take() {
+                        crate::details::pause(since.elapsed());
+                    }
+                    PAUSED.store(false, Ordering::Relaxed);
+                }
+                line => *answer() = Some(line == "yes"),
+            }
         }
         STOP.store(true, Ordering::Relaxed);
+        PAUSED.store(false, Ordering::Relaxed);
     });
     Ok(())
 }
@@ -78,8 +94,12 @@ pub fn cancelled() -> bool {
 }
 
 /// Fails once the job is cancelled. Long loops call this, so that the normal
-/// error path stops FFmpeg and removes temporary files.
+/// error path stops FFmpeg and removes temporary files. During a pause they
+/// wait here, and FFmpeg waits for them.
 pub fn check() -> io::Result<()> {
+    while PAUSED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if cancelled() {
         // Not `Interrupted`: `read_exact` would silently try again.
         return Err(io::Error::other(CANCELLED));

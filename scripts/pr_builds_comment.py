@@ -48,13 +48,22 @@ FFmpeg is downloaded automatically when it is missing.
 </details>"""
 
 
-def newest_builds(artifacts):
-    """The latest artifact per platform; a re-run can leave older ones behind."""
+def succeeded(jobs):
+    """The platforms whose newest job passed all tests."""
+    return {
+        platform for platform in PLATFORMS for job in jobs
+        if job["name"] == f"Build and test ({platform})" and job["conclusion"] == "success"
+    }
+
+
+def newest_builds(artifacts, passed):
+    """The latest artifact per platform of `passed`; a re-run can leave older
+    ones behind, also of a job that fails now."""
     builds = {}
     for artifact in sorted(artifacts, key=lambda item: item["id"]):
         # A fork controls its artifact names, so accept only the expected ones.
         match = ARTIFACT.fullmatch(artifact["name"])
-        if match and not artifact["expired"]:
+        if match and match[1] in passed and not artifact["expired"]:
             builds[match[1]] = artifact
     return builds
 
@@ -141,9 +150,10 @@ def main():
         print(f"{run['head_sha']} is not the latest commit of an open pull request")
         return
     artifacts = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/artifacts?per_page=100"))
-    jobs = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/jobs?per_page=100"))
-    body = render(repo_url, run, newest_builds(artifacts["artifacts"]), head["full_name"] != repo,
-                  never_started(jobs["jobs"]))
+    # Only the newest attempt of every job.
+    jobs = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/jobs?filter=latest&per_page=100"))["jobs"]
+    builds = newest_builds(artifacts["artifacts"], succeeded(jobs))
+    body = render(repo_url, run, builds, head["full_name"] != repo, never_started(jobs))
     for number in numbers:
         if args.dry_run:
             print(f"Pull request {number}:\n{body}")

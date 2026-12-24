@@ -21,6 +21,7 @@
 use crate::avc::{self, Headers, Kind, Repeater};
 use crate::details::Watch;
 use crate::format::{Layout, filler, validate_resolution};
+use crate::journal::Journal;
 use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
@@ -199,7 +200,7 @@ impl Header {
         u64::from(self.words) * ecc::WORD as u64
     }
 
-    fn pictures(&self) -> u64 {
+    pub fn pictures(&self) -> u64 {
         self.stream_bytes().div_ceil(self.group_bytes() as u64) * GROUP as u64
     }
 
@@ -1123,6 +1124,7 @@ pub fn encode_waves<R: Read + Send>(
     layout: Layout,
     dir: &Path,
     stream: R,
+    journal: Option<&Journal>,
 ) -> Result<(NamedTempFile, u64)> {
     let video = mp4::Video {
         width: header.width,
@@ -1159,21 +1161,28 @@ pub fn encode_waves<R: Read + Send>(
     let mut number = 0;
     each_group(&header, layout, stream, |group, data| {
         bytes += data as u64;
-        let coded: Vec<Vec<u8>> = group
+        let old = |picture: u32| journal?.get(picture as usize, &[]);
+        let coded: Vec<(Vec<u8>, bool)> = group
             .par_iter()
             .zip(picture..picture + group.len() as u32)
             .map(|(bits, picture)| {
+                if let Some(frame) = old(picture) {
+                    return (frame, true);
+                }
                 let place = picture % distance;
                 let number = 1 + place * hold - if place > 0 { shorter } else { 0 };
                 let coded = kind.draw(&header, number, bits);
                 match &kind {
-                    Frames::Vp9 { grey, .. } if place == 0 => vp9::bundle(&[grey, &coded]),
-                    _ => coded,
+                    Frames::Vp9 { grey, .. } if place == 0 => (vp9::bundle(&[grey, &coded]), false),
+                    _ => (coded, false),
                 }
             })
             .collect();
         let mut out = Vec::new();
-        for coded in &coded {
+        for (coded, old) in &coded {
+            if let Some(journal) = journal {
+                journal.put(picture as usize, coded, 0, *old);
+            }
             let mut add = |data: &[u8]| {
                 let from = out.len();
                 // H.264 has the length in front.
@@ -1275,6 +1284,7 @@ pub fn overlay<R: Read + Send>(
     layout: Layout,
     dir: &Path,
     stream: R,
+    journal: Option<&Journal>,
 ) -> Result<NamedTempFile> {
     let header = settings.header;
     let size = (header.width, header.height);
@@ -1317,6 +1327,7 @@ pub fn overlay<R: Read + Send>(
         clean,
         muxer,
         hold,
+        journal,
         |bits: &Vec<u8>, picture| {
             let aim = Bits { bits, count };
             shape.draw(&picture.luma, &aim)
@@ -1354,6 +1365,7 @@ pub fn encode<R: Read + Send>(
     layout: Layout,
     dir: &Path,
     stream: R,
+    _: Option<&Journal>,
 ) -> Result<NamedTempFile> {
     let header = settings.header;
     let (width, height) = (header.width, header.height);

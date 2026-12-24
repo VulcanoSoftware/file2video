@@ -1916,15 +1916,28 @@ fn an_example_shows_the_pattern() {
         let data = fs::read(dir.join(name)).unwrap();
         let start = b"P6\n528 220\n255\n";
         assert!(data.starts_with(start));
-        let rows = data[start.len()..].chunks(528 * 3);
-        let sum: u64 = rows
-            .map(|row| {
-                let (left, right) = row.split_at(264 * 3);
-                left.iter()
-                    .zip(right)
-                    .map(|(left, right)| u64::from(left.abs_diff(*right)))
-                    .sum::<u64>()
-            })
+        let picture = 528 * 220 * 3;
+        assert_eq!(data.len(), 30 * (start.len() + picture));
+        let pictures: Vec<_> = data
+            .chunks(start.len() + picture)
+            .map(|data| &data[start.len()..])
+            .collect();
+        // The background moves on both sides.
+        let halves = |data: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let rows: Vec<_> = data
+                .chunks(528 * 3)
+                .map(|row| row.split_at(264 * 3))
+                .collect();
+            let left = rows.iter().flat_map(|row| row.0.to_vec()).collect();
+            (left, rows.iter().flat_map(|row| row.1.to_vec()).collect())
+        };
+        let (first, last) = (halves(pictures[0]), halves(pictures[29]));
+        assert!(first.0 != last.0 && first.1 != last.1);
+        let (left, right) = first;
+        let sum: u64 = left
+            .iter()
+            .zip(&right)
+            .map(|(left, right)| u64::from(left.abs_diff(*right)))
             .sum();
         sum as f64 / (264.0 * 220.0 * 3.0)
     };
@@ -1933,4 +1946,383 @@ fn an_example_shows_the_pattern() {
         assert!(weak > 0.3 && strong > 1.5 * weak, "{weak} {strong}");
         assert!(strong < 60.0, "{strong}");
     }
+}
+
+fn stdout(output: Output) -> String {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    success(output);
+    text
+}
+
+/// Everything in a folder, with its contents.
+fn tree(folder: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if entry.path().is_dir() {
+            for (path, data) in tree(&entry.path()) {
+                found.push((format!("{name}/{path}"), data));
+            }
+            found.push((name, None));
+        } else {
+            found.push((name, Some(fs::read(entry.path()).unwrap())));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A folder with some files, of which one is large.
+fn album(dir: &Path) {
+    let album = dir.join("album");
+    fs::create_dir_all(album.join("sub/deep")).unwrap();
+    fs::create_dir(album.join("empty")).unwrap();
+    fs::write(album.join("a.txt"), "hello").unwrap();
+    fs::write(album.join("zero"), "").unwrap();
+    fs::write(album.join("sub/deep/noise.bin"), noise(150_000)).unwrap();
+    fs::write(album.join("sub/text.txt"), "many words ".repeat(9000)).unwrap();
+}
+
+#[test]
+fn a_folder_goes_into_one_video() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    album(dir);
+    background(dir, "bg.mp4", "testsrc2");
+    let original = tree(&dir.join("album"));
+    for (name, options) in [
+        ("plain", &["--no-password"][..]),
+        ("locked", &["--password", "secret", "--verify"]),
+        ("cells", &["--no-password", "--cells"]),
+        (
+            "stealth",
+            &["--no-password", "--stealth", "bg.mp4", "--stealth-dense"],
+        ),
+    ] {
+        let video = format!("{name}.mp4");
+        let mut arguments = vec!["encode", "album", &video];
+        arguments.extend(options);
+        success(cli(dir, &arguments));
+        let out = dir.join(name);
+        fs::create_dir(&out).unwrap();
+        success(cli(dir, &["decode", &video, name, "--password", "secret"]));
+        assert!(tree(&out.join("album")) == original, "{name}");
+        // Nothing else stays behind.
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "{name}");
+        success(cli(
+            dir,
+            &[
+                "verify",
+                &video,
+                "--original",
+                "album",
+                "--password",
+                "secret",
+            ],
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &str| {
+            let about = fs::metadata(dir.join(path)).unwrap();
+            about.permissions().mode()
+        };
+        assert_eq!(mode("plain/album"), mode("album"));
+    }
+
+    // Several files get a folder with the name of the video.
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "album/a.txt",
+            "bg.mp4",
+            "album/sub",
+            "both.mp4",
+            "--no-password",
+        ],
+    ));
+    success(cli(dir, &["decode", "both.mp4", "x"]));
+    let files = tree(&dir.join("x"));
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "a.txt",
+            "bg.mp4",
+            "sub",
+            "sub/deep",
+            "sub/deep/noise.bin",
+            "sub/text.txt"
+        ]
+    );
+    // An existing place is never touched.
+    fs::create_dir(dir.join("y")).unwrap();
+    fs::create_dir(dir.join("y/both")).unwrap();
+    assert!(failure(cli(dir, &["decode", "both.mp4", "y"])).contains("already exists"));
+    assert_eq!(fs::read_dir(dir.join("y/both")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(dir.join("y")).unwrap().count(), 1);
+
+    // Another folder is noticed, but other dates are not.
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join("album/a.txt"))
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let check = || cli(dir, &["verify", "plain.mp4", "--original", "album"]);
+    success(check());
+    fs::write(dir.join("album/a.txt"), "hellO").unwrap();
+    assert!(failure(check()).contains("the same bytes"));
+    let text = failure(cli(
+        dir,
+        &["encode", "album", "album/v.mp4", "--no-password"],
+    ));
+    assert!(text.contains("cannot go inside"), "{text}");
+    let text = failure(cli(
+        dir,
+        &[
+            "encode",
+            "album",
+            "v.mp4",
+            "--no-password",
+            "--log=album/log.txt",
+        ],
+    ));
+    assert!(text.contains("one of the files of this job"), "{text}");
+}
+
+#[test]
+fn one_file_comes_out_of_a_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    album(dir);
+    let original = tree(&dir.join("album"));
+    success(cli(
+        dir,
+        &["encode", "album", "v.mp4", "--password", "secret"],
+    ));
+    success(cli(
+        dir,
+        &[
+            "encode",
+            "album",
+            "s.mp4",
+            "--no-password",
+            "--split",
+            "60000",
+        ],
+    ));
+    let password = ["--password", "secret"];
+    let list = stdout(cli(dir, &[&["info", "v.mp4"][..], &password].concat()));
+    for name in ["4 files", "sub/deep/noise.bin", "a.txt", "empty/"] {
+        assert!(list.contains(name), "{list}");
+    }
+    let parts = fs::read_dir(dir).unwrap().flatten();
+    let parts = parts.filter(|file| file.file_name().to_string_lossy().starts_with("s.part"));
+    let first = format!("s.part1of{}.mp4", parts.count());
+    assert!(stdout(cli(dir, &["info", &first])).contains("a.txt"));
+
+    for (number, video) in ["v.mp4", &first].into_iter().enumerate() {
+        let out = format!("out{number}");
+        fs::create_dir(dir.join(&out)).unwrap();
+        let get = |only: &[&str]| {
+            let mut arguments = vec!["decode", video, &out, "--password", "secret"];
+            for path in only {
+                arguments.extend(["--only", path]);
+            }
+            cli(dir, &arguments)
+        };
+        // One file is just that file.
+        success(get(&["sub/deep/noise.bin"]));
+        let one = tree(&dir.join(&out));
+        assert_eq!(one.len(), 1);
+        assert!(one[0] == ("noise.bin".to_owned(), Some(noise(150_000))));
+        fs::remove_file(dir.join(&out).join("noise.bin")).unwrap();
+        success(get(&["a.txt", "sub"]));
+        let some = tree(&dir.join(&out).join("album"));
+        let expected = original.iter();
+        let expected = expected.filter(|(name, _)| name == "a.txt" || name.starts_with("sub"));
+        assert!(some.iter().eq(expected));
+        let text = failure(get(&["a.txt", "missing.txt"]));
+        assert!(
+            text.contains("there is no file or folder missing.txt"),
+            "{text}"
+        );
+        // The parts of a split folder stay for the next attempt.
+        let left = fs::read_dir(dir.join(&out)).unwrap().flatten();
+        let left = left.filter(|file| !file.file_name().to_string_lossy().starts_with('.'));
+        assert_eq!(left.count(), 1);
+    }
+    fs::write(dir.join("one.txt"), "x").unwrap();
+    success(cli(dir, &["encode", "one.txt", "one.mp4", "--no-password"]));
+    let text = failure(cli(dir, &["decode", "one.mp4", "o", "--only", "one.txt"]));
+    assert!(text.contains("several files"), "{text}");
+}
+
+#[test]
+fn scripts_get_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    album(dir);
+    let run = |args: &[&str]| stdout(cli(dir, &[args, &["--json"]].concat()));
+    let text = run(&["encode", "album", "v.mp4", "--no-password", "--verify"]);
+    let size = fs::metadata(dir.join("v.mp4")).unwrap().len();
+    assert!(text.starts_with("{\"ok\":true,") && text.trim_end().lines().count() == 1);
+    for part in [
+        &format!("\"path\":\"v.mp4\",\"size\":{size},"),
+        "\"checked\":true",
+        "\"frames\":",
+        "\"seconds\":",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    let text = run(&["info", "v.mp4"]);
+    for part in ["\"name\":\"album\"", "{\"path\":\"a.txt\",\"size\":5,"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let text = run(&["decode", "v.mp4", "new"]);
+    assert!(
+        text.contains("\"files\":[{\"path\":\"new\",\"folder\":true}]"),
+        "{text}"
+    );
+    assert!(run(&["verify", "v.mp4"]).contains("\"healthy\":true"));
+    assert!(run(&["estimate", "album"]).contains("\"video\":"));
+    let output = cli(dir, &["verify", "album/a.txt", "--json"]);
+    assert!(!output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("{\"ok\":false,\"error\":\""), "{text}");
+}
+
+#[test]
+fn one_video_continues_after_an_interruption() {
+    use std::io::{BufRead, BufReader, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    background(dir, "bg.mp4", "testsrc2");
+    for (name, size, options) in [
+        (
+            "dense",
+            2_000_000,
+            &["--stealth", "bg.mp4", "--stealth-dense"][..],
+        ),
+        ("robust", 400_000, &["--stealth", "bg.mp4"]),
+        ("web", 100_000, &["--online", "--stealth", "bg.mp4"]),
+        ("grey", 400_000, &["--online"]),
+    ] {
+        let data = noise(size);
+        let (file, video) = (format!("{name}.bin"), format!("{name}.mp4"));
+        fs::write(dir.join(&file), &data).unwrap();
+        let mut arguments = vec!["encode", &file, &video];
+        arguments.extend(options);
+        let start = |password: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+                .current_dir(dir)
+                .args(&arguments)
+                .args(["--threads", "1"])
+                .env("FILE2VIDEO_WORKER", "1")
+                .env("FILE2VIDEO_JOURNAL_FROM", "0")
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "{password}").unwrap();
+            let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+            (child, stdin, lines.map(Result::unwrap))
+        };
+        let journal = dir.join(format!("{video}.file2video-partial"));
+        let (mut child, stdin, _lines) = start("secret");
+        // Some pictures are there, but not all.
+        for _ in 0..20_000 {
+            if fs::metadata(&journal).is_ok_and(|file| file.len() > 60_000) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(stdin);
+        assert!(journal.exists() && !dir.join(&video).exists(), "{name}");
+
+        let (mut child, stdin, lines) = start("other");
+        let text: Vec<String> = lines.collect();
+        assert!(!child.wait().unwrap().success());
+        assert!(text.join("\n").contains("to start again"), "{text:?}");
+        drop(stdin);
+        let (mut child, stdin, lines) = start("secret");
+        let text: Vec<String> = lines.collect();
+        assert!(child.wait().unwrap().success(), "{text:?}");
+        drop(stdin);
+        let ready = text
+            .iter()
+            .find_map(|line| line.strip_prefix("Continuing an earlier job: "))
+            .unwrap();
+        assert!(!ready.starts_with("0 "), "{name}: {ready}");
+        assert!(!journal.exists());
+        success(cli(
+            dir,
+            &[
+                "verify",
+                &video,
+                "--original",
+                &file,
+                "--password",
+                "secret",
+            ],
+        ));
+    }
+}
+
+#[test]
+fn a_job_can_pause() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(8_000_000);
+    fs::write(dir.join("data.bin"), &data).unwrap();
+    let mut child = worker(
+        dir,
+        &[
+            "encode",
+            "data.bin",
+            "v.mp4",
+            "--online",
+            "--no-password",
+            "--gentle",
+        ],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin).unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let _ = sender.send(line.unwrap());
+        }
+    });
+    let wait = |text: &str| {
+        while !lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .starts_with(text)
+        {}
+    };
+    wait("@progress");
+    writeln!(stdin, "pause").unwrap();
+    // Everything that was on its way comes first, and then nothing.
+    let quiet = Duration::from_secs(2);
+    let since = Instant::now();
+    while lines.recv_timeout(quiet).is_ok() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "it does not pause"
+        );
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    writeln!(stdin, "continue").unwrap();
+    assert!(child.wait().unwrap().success());
+    success(cli(dir, &["verify", "v.mp4", "--original", "data.bin"]));
 }

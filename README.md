@@ -57,12 +57,16 @@ Double-click `file2video` (or start it without arguments) to use it without a te
 
 More that the window can do:
 
-- **Several files:** drop them together, or click *Add files*. Each becomes its own video, one after the other, and one that fails does not stop the rest.
+- **Several files and folders:** drop them together, or click *Add files* or *Add a folder*. Each becomes its own video, one after the other, and one that fails does not stop the rest. Or tick *Put everything in one video*. A folder is always one video, and comes back as a folder.
+- **Only some files back:** click *What is in it?* on a video with several files, tick the ones you want and restore only those.
 - **What to expect:** before you start, the window shows about how large and how long the video becomes. After the first larger video of a kind it also knows how long that takes on your computer; it keeps those speeds in its cache folder and sends them nowhere.
-- **An example of stealth:** tick *Show an example* to see a piece of the background without and with your file, and move the slider until you like it.
+- **An example of stealth:** tick *Show an example* to see a piece of the background without and with your file, and move the slider until you like it. It moves like the real video, because some patterns only show then.
 - **Passwords:** the window says how strong a password is, and *Make a strong one* makes a random one. Copy it to a safe place, because nobody can recover it.
 - **Check the video afterwards** reads the finished video back and compares every byte with your file. After that you can delete the file safely.
-- **Spread a large file** over several videos. A job that stopped halfway continues when you choose the same file again. To restore, choose one of the videos (the others are found when they are in the same folder and kept their names) or drop all of them, in any order.
+- **Spread a large file** over several videos. To restore, choose one of the videos (the others are found when they are in the same folder and kept their names) or drop all of them, in any order.
+- **After an interruption**, choose the same file again: a stealth video or a video for websites continues where it stopped, and so does a file in several videos. *Start over* forgets the earlier job.
+- **Pause** lets a job stand still until you click *Continue*, and *Keep the computer usable* makes it use half of the processor and wait for every other program.
+- **When it is ready** and you are in another window, you get a notification (on Windows the button in the taskbar flashes). While a job runs you can also tick *Shut the computer down when everything is ready*. That only happens when everything worked, and you have a minute to stop it.
 - **What is in it?** and **Only check it** look into a video without restoring it.
 
 You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder; FFmpeg is downloaded when it is missing.
@@ -92,9 +96,9 @@ Or let file2video do that: `encode --verify` reads the finished video back and c
 
 ## Commands
 
-### `encode <INPUT> <OUTPUT>`
+### `encode <INPUT>... <OUTPUT>`
 
-Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
+Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet. `INPUT` can also be a folder, or several files and folders: see [Folders and several files](#folders-and-several-files).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -124,6 +128,22 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 
 `--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
 
+#### Folders and several files
+
+```sh
+./file2video encode photos photos.mp4                     # a folder with everything in it
+./file2video encode a.pdf b.pdf notes trip.mp4            # comes back as the folder "trip"
+./file2video info photos.mp4                              # lists the files
+./file2video decode photos.mp4 . --only 2024/beach.jpg    # one file
+./file2video decode photos.mp4 . --only 2024 --only a.txt # a folder in it, and a file
+```
+
+- The files are never put in a zip file first: they are read while the video is made, and written while it is read.
+- Names, folders (also empty ones), dates and, on Linux and macOS, whether a file is a program come back. Links and special files are left out, with a warning. Names that cannot exist on the computer where you restore get another name.
+- `--only` saves disk space but not time: the whole video is still read, because only that proves that nothing was changed.
+- All other options work too, such as `--split` and `verify --original <FOLDER>`.
+- Versions of file2video without this feature refuse these videos.
+
 #### Several videos, and continuing a job
 
 ```sh
@@ -135,7 +155,8 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
 - **After an interruption** (cancelled, a crash, no power), give the same command again. Videos that are ready stay, and only the one that was being made starts again. A small file, `disk.mp4.file2video-resume`, remembers how far the job is until everything is ready. It contains no password, only a way to recognise it that is as hard to guess as the password of the videos.
 - The file must not change in between, and the size and the password must be the same.
 - **To restore**, give one of the videos when all of them are in one folder with their own names. Otherwise name them all, or their folder: `decode a.mp4 b.mp4 c.mp4 recovered`. When some are missing, the others are restored and wait as hidden files (`.file2video-…`) in the output folder; run `decode` for the missing ones and the file is complete. These hidden files are not encrypted.
-- One video cannot continue halfway. Choose smaller parts for jobs that take hours, so that an interruption costs less.
+- **One video continues halfway** when it is a stealth video or a video for websites in VP9 (the default), or a grey video for websites. While it is made, the finished pictures are also kept in `disk.mp4.file2video-partial`, so there must be room for about twice the video. That only happens for jobs of more than about half a minute, and the file disappears when the video is ready. Like the video, it is encrypted. Give the same command with the same file, password and options to continue, or delete that file to start again.
+- A regular video starts again, because making it is as fast as copying the file. `--cells` and stealth videos with `--h264` cannot continue halfway, and restoring one video always starts at the beginning; use `--split` when that takes hours.
 
 ### `benchmark [INPUT]`
 
@@ -365,19 +386,20 @@ Recovers the original file from the video. The resolution, block size, cell dept
 
 | Option | Description |
 | --- | --- |
+| `--only <PATH>` | Of a video with several files, restore only this file or folder. Can be given more than once. A single file is restored as just that file. See [Folders and several files](#folders-and-several-files). |
 | `--restore-name` | Use the stored filename, in the directory that contains `OUTPUT`. |
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
 
 ### `verify <INPUT>...`
 
-Reads one or more videos completely, checks them like `decode` does, and writes nothing. With `--original <FILE>` it also compares every byte with that file.
+Reads one or more videos completely, checks them like `decode` does, and writes nothing. With `--original <PATH>` it also compares every byte with that file or folder.
 
 ### `info <INPUT>`
 
-Shows what kind of video it is, how it is protected, and whether it has a password. The name and the size of the file are visible when there is no password or when you give it. Only the start of the video is read, so this says nothing about damage; use `verify` for that.
+Shows what kind of video it is, how it is protected, and whether it has a password. The name and the size of the file, and the list of files when there are several, are visible when there is no password or when you give it. Only the start of the video is read, so this says nothing about damage; use `verify` for that.
 
-### `estimate <INPUT>`
+### `estimate <INPUT>...`
 
 Prints the exact encrypted size, frame count and playback duration for a file, without writing any video. It accepts the same video options as `encode`, plus `--optimise`: with a fresh calibration it also prints which backend and frame mode an optimised encode would use on this machine. It never benchmarks and cannot predict the MP4 file size or the encoding time.
 
@@ -395,8 +417,32 @@ Checks whether every GPU can encode and offers to install the driver it needs. S
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
 | `--gpu <MODE>` | Hardware encoder for `encode`: `auto` (default), `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox`. See [GPU acceleration](#gpu-acceleration). |
 | `--threads <N>` | Thread limit for the Rust error-correction pool and for FFmpeg (default: `0` = automatic). |
+| `--gentle` | Leave most of the computer to other programs: half of the processor threads (unless `--threads` is given) and the lowest priority, also for FFmpeg. |
+| `--json` | Write the result as one JSON object to the standard output, for scripts. See [Use in scripts](#use-in-scripts). |
 | `--config <PATH>` | Configuration file with extra defaults; default: `file2video.conf` in the working directory when it exists. See [Configuration file](#configuration-file). |
 | `--calibration <PATH>` | Calibration database; default `file2video-calibration.conf` in the working directory. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). |
+
+### Use in scripts
+
+With `--json`, the standard output has exactly one line with one JSON object, also after a failure. Messages and progress still go to the standard error, and the exit code is 0 only when `ok` is true.
+
+```sh
+./file2video encode photos photos.mp4 --no-password --verify --json 2>/dev/null
+```
+
+```json
+{"ok":true,"input":3900231,"kind":"compact, the bytes are the pixels","videos":[{"path":"photos.mp4","size":4053092,"input":3900231,"checked":true,"frames":41,"codec":"h264","seconds":1.3666666666666667}]}
+```
+
+| Command | Fields next to `ok` (or `error`, a text) |
+| --- | --- |
+| `encode` | `input` (bytes), `videos` with `path`, `size`, `input`, `checked`, `frames`, `codec`, `seconds` |
+| `decode` | `files` with `path`, `folder` and, for a file, `size` |
+| `verify` | `videos` with `path`, `healthy` and, when it is not, `error` |
+| `info` | `kind`, `password` and, when they are readable, `name`, `size`, `files` with `path`, `size`, `folder`; for one of several videos also `part`, `parts` and `total` |
+| `estimate` | `input`, `frames`, `seconds` and, for a regular video, `video` (bytes) |
+
+Later versions can add fields. Give the password with `--password-file`, because nobody is there to type it.
 
 ## Configuration file
 
@@ -533,7 +579,7 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 - **Cells:** with `--cells` each pixel stores 4 bits (one of 16 brightness levels), so a frame carries about 28,600 bytes of your file. With `--chroma` the color planes carry data too: +50% per frame.
 - **Older versions** of file2video cannot read a regular video of this version; use `--cells` for those. This version still reads all older videos.
 - **File size limit:** one video holds just under 64 GiB (the AES-GCM limit). [`--split`](#several-videos-and-continuing-a-job) stores larger files in several videos.
-- **Disk space:** a regular video is written directly. The other kinds stage the ciphertext in a temporary file in the output directory first; budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it.
+- **Disk space:** a regular video is written directly. The other kinds stage the ciphertext in a temporary file in the output directory first; budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it. When there is clearly too little free space, the job stops before it starts.
 - **Speed:** a regular video is mostly limited by the disk. With `--cells`, encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
 
 ## GPU acceleration
@@ -591,6 +637,8 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 On ARM64, [`.cargo/config.toml`](.cargo/config.toml) turns on the hardware AES and GHASH code paths. Setting `RUSTFLAGS` yourself overrides that file, so repeat its `--cfg` flags if you do. ARM64 builds also need a C compiler (for the SHA-256 dependency).
+
+[`tests/damage.rs`](tests/damage.rs) compresses every kind of video more and more until it breaks, and fails when one survives less than before. On GitHub, the page of every run shows the result as a table.
 
 Optional error-correction throughput measurement:
 

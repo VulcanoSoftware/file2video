@@ -56,6 +56,8 @@ enum Event {
     /// One of several videos of this job.
     Item(Item),
     Done(PathBuf),
+    /// A file in a video, and its size.
+    File(String, u64),
     Log(String),
     Closed,
 }
@@ -99,6 +101,7 @@ fn parse(line: &str) -> Event {
                 count: fields.next()?.parse().ok()?,
                 path: PathBuf::from(unescape(fields.next()?)),
             }),
+            "file" => Event::File(unescape(fields.next()?), fields.next()?.parse().ok()?),
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
@@ -141,6 +144,8 @@ pub enum Outcome {
         /// The new files; videos when nothing was made.
         paths: Vec<PathBuf>,
         details: Details,
+        /// The files in a video with several files.
+        files: Vec<(String, u64)>,
     },
     Cancelled,
     Failed {
@@ -153,7 +158,8 @@ pub enum Outcome {
 }
 
 pub struct Job {
-    child: Child,
+    /// Gone when it stopped.
+    child: Option<Child>,
     /// Closing this pipe tells the worker to stop and clean up.
     stdin: Option<ChildStdin>,
     events: Receiver<Event>,
@@ -168,7 +174,11 @@ pub struct Job {
     done: Vec<PathBuf>,
     details: Details,
     live: Vec<(String, String)>,
+    files: Vec<(String, u64)>,
     started: Instant,
+    paused: Option<Instant>,
+    /// How long the pauses were that are over.
+    rested: Duration,
     log: Vec<String>,
     cancelled: Option<Instant>,
 }
@@ -225,7 +235,7 @@ impl Job {
             }
         });
         Ok(Job {
-            child,
+            child: Some(child),
             stdin: Some(stdin),
             events,
             stage: Stage::Preparing("Preparing".to_owned()),
@@ -237,7 +247,10 @@ impl Job {
             done: Vec::new(),
             details: Vec::new(),
             live: Vec::new(),
+            files: Vec::new(),
             started: Instant::now(),
+            paused: None,
+            rested: Duration::ZERO,
             log: Vec::new(),
             cancelled: None,
         })
@@ -265,8 +278,38 @@ impl Job {
         &self.live
     }
 
+    /// Without the pauses.
     pub fn running(&self) -> Duration {
-        self.started.elapsed()
+        let now = self.paused.unwrap_or_else(Instant::now);
+        (now - self.started).saturating_sub(self.rested)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    pub fn pause(&mut self, pause: bool) {
+        if pause == self.is_paused() {
+            return;
+        }
+        self.tell(if pause { "pause\n" } else { "continue\n" });
+        match self.paused.take() {
+            Some(since) => {
+                self.rested += since.elapsed();
+                // A pause says nothing about the time that is left.
+                self.first_frame = None;
+            }
+            None => self.paused = Some(Instant::now()),
+        }
+    }
+
+    fn tell(&mut self, line: &str) {
+        if let Some(stdin) = &mut self.stdin {
+            // A worker that stopped is noticed by `poll`.
+            let _ = stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush());
+        }
     }
 
     pub fn question(&self) -> Option<&Question> {
@@ -275,11 +318,7 @@ impl Job {
 
     pub fn answer(&mut self, yes: bool) {
         self.question = None;
-        if let Some(stdin) = &mut self.stdin {
-            let line: &[u8] = if yes { b"yes\n" } else { b"no\n" };
-            // A worker that stopped is noticed by `poll`.
-            let _ = stdin.write_all(line).and_then(|()| stdin.flush());
-        }
+        self.tell(if yes { "yes\n" } else { "no\n" });
     }
 
     pub fn cancel(&mut self) {
@@ -296,16 +335,17 @@ impl Job {
         if self.installing && self.cancelled.is_some() {
             self.cancelled = Some(Instant::now());
         }
-        if self
-            .cancelled
-            .is_some_and(|since| since.elapsed() > PATIENCE)
+        let late = |since: Instant| since.elapsed() > PATIENCE;
+        if self.cancelled.is_some_and(late)
+            && let Some(child) = &mut self.child
         {
-            let _ = self.child.kill();
+            let _ = child.kill();
         }
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
+                Event::File(name, size) => self.files.push((name, size)),
                 Event::Log(line) => self.log.push(line),
                 Event::Installing(active) => {
                     self.slowed = true;
@@ -380,10 +420,16 @@ impl Job {
     fn finish(&mut self) -> Outcome {
         self.stdin = None;
         let details = std::mem::take(&mut self.details);
-        let succeeded = self.child.wait().is_ok_and(|status| status.success());
+        let status = self.child.take().map(|mut child| child.wait());
+        let succeeded = matches!(status, Some(Ok(status)) if status.success());
         let paths = std::mem::take(&mut self.done);
         if succeeded && !paths.is_empty() {
-            return Outcome::Done { paths, details };
+            let files = std::mem::take(&mut self.files);
+            return Outcome::Done {
+                paths,
+                details,
+                files,
+            };
         }
         if self.cancelled.is_some() {
             return Outcome::Cancelled;
@@ -401,6 +447,26 @@ impl Job {
             log: self.log.join("\n"),
             details,
         }
+    }
+}
+
+impl Drop for Job {
+    /// Lets a worker that is no longer needed clean up, and waits for it on
+    /// another thread. Without that, it would stay in the list of processes.
+    fn drop(&mut self) {
+        self.stdin = None;
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let since = Instant::now();
+            while matches!(child.try_wait(), Ok(None)) {
+                if since.elapsed() > PATIENCE {
+                    let _ = child.kill();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
     }
 }
 
@@ -461,6 +527,7 @@ mod tests {
             parse("@done\t/tmp/my video.mp4"),
             Event::Done(PathBuf::from("/tmp/my video.mp4"))
         );
+        assert_eq!(parse("@file\ta/b.txt\t5"), Event::File("a/b.txt".into(), 5));
         for other in ["GPU: unknown", "@progress\tx", "@future\t1", ""] {
             assert_eq!(parse(other), Event::Log(other.to_owned()));
         }

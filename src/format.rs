@@ -332,6 +332,8 @@ pub struct Part {
 /// Marks a payload that is only a part. Older versions refuse it, so that they
 /// never present a part as the whole file.
 const PARTIAL: u8 = 0x10;
+/// Marks a payload with several files (see `package.rs`).
+const PACKAGE: u8 = 0x20;
 const PART_SIZE: usize = 40;
 pub const MAX_PARTS: u32 = 9999;
 
@@ -391,6 +393,11 @@ pub fn metadata(path: &Path, size: u64, part: Option<&Part>) -> Result<Vec<u8>> 
     Ok(out)
 }
 
+/// Says that the contents are a package.
+pub fn mark_package(metadata: &mut [u8]) {
+    metadata[8] |= PACKAGE;
+}
+
 /// How the contents of a file are compressed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Method {
@@ -418,7 +425,7 @@ pub const SMALL: u64 = 32 << 20;
 
 /// Says how the contents of the file are compressed.
 pub fn mark_compressed(metadata: &mut [u8], method: Method) {
-    metadata[8] = metadata[8] & PARTIAL | method as u8;
+    metadata[8] = metadata[8] & (PARTIAL | PACKAGE) | method as u8;
 }
 
 /// What is in front of the contents of a file.
@@ -432,6 +439,8 @@ pub struct Metadata<'a> {
     /// The size of the file, or of this part of it.
     pub original: u64,
     pub part: Option<Part>,
+    /// Whether there are several files in it.
+    pub package: bool,
 }
 
 /// Reads the start of a payload of `size` bytes. Called only on the first
@@ -444,9 +453,10 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
             method: Method::Stored,
             original: size,
             part: None,
+            package: false,
         });
     }
-    let method = match first[8] & !PARTIAL {
+    let method = match first[8] & !(PARTIAL | PACKAGE) {
         1 => Method::Stored,
         2 => Method::Zstandard,
         3 => Method::Xz,
@@ -479,6 +489,7 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
         method,
         original,
         part,
+        package: first[8] & PACKAGE != 0,
     })
 }
 

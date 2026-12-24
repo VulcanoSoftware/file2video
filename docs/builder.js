@@ -489,6 +489,7 @@
     if (bVal("b-gpu")) parts.push("--gpu " + bVal("b-gpu"));
     if (bNum("b-threads") !== null) parts.push("--threads " + bNum("b-threads"));
     if (bVal("b-optimise")) parts.push("--optimise " + bVal("b-optimise"));
+    if (bEl("b-gentle").checked) parts.push("--gentle");
     if (bEl("b-log").checked) parts.push("--log");
     if (bEl("b-no-password").checked) {
       parts.push("--no-password");
@@ -503,10 +504,13 @@
     const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
     const number = "1".padStart(String(count).length, "0");
     const video = count > 1 ? out.slice(0, end) + ".part" + number + "of" + count + out.slice(end) : out;
-    const decode = "file2video decode " + quoteArg(video) + " " + quoteArg(src) +
-      (bEl("b-no-password").checked ? "" : "   # asks for the password") +
-      (split === "youtube" ? "\n# in several videos: give the name of one, such as " +
-        out.slice(0, end) + ".part1of3" + out.slice(end) : "");
+    const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
+    // Nobody knows beforehand how many videos YouTube needs, so there is no
+    // command that works as it is.
+    const decode = split === "youtube"
+      ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
+        + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password
+      : "file2video decode " + quoteArg(video) + " " + quoteArg(src) + password;
     bEl("b-command").value = parts.join(" ") + "\n\n# later, on any machine (decoding is blind \u2014 no flags needed):\n" + decode;
   }
 
@@ -523,7 +527,7 @@
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
     "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
-    "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log",
+    "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log", "b-gentle",
     "b-split", "b-verify"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
     "b-threads": [0, 256], "b-stealth-intensity": [5, 50], "b-source-size": [1, 9007199254740991] };

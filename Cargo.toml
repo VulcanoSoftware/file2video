@@ -34,6 +34,10 @@ liblzma = { version = "0.4", features = ["static"] }
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
 
+# Free disk space and priorities.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The standard library cannot compare files on Windows.
 [target.'cfg(not(unix))'.dependencies]
 same-file = "1"

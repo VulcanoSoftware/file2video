@@ -8,12 +8,13 @@
 use super::{Create, Style};
 use crate::format::{CRYPTO_SIZE, Layout, META_SIZE, video_dimension};
 use crate::parts::Split;
+use crate::payload::Source;
 use crate::video::{human_duration, size_text};
-use crate::{direct, download, lattice, online, payload, stealth, video};
+use crate::{direct, download, lattice, online, package, payload, stealth, video};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -34,12 +35,21 @@ enum Fact {
     Unknown,
 }
 
+/// One video can be both a file to store and the background.
+type Key = (Role, PathBuf);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Role {
+    File,
+    Background,
+}
+
 /// Remembers what was read from the files. Reading happens on another thread,
 /// because a disk can be slow.
 pub struct Facts {
-    known: HashMap<PathBuf, Option<Fact>>,
-    sender: Sender<(PathBuf, Fact)>,
-    receiver: Receiver<(PathBuf, Fact)>,
+    known: HashMap<Key, Option<Fact>>,
+    sender: Sender<(Key, Fact)>,
+    receiver: Receiver<(Key, Fact)>,
     /// Bytes per second for every kind of video.
     speeds: HashMap<String, f64>,
     file: PathBuf,
@@ -50,8 +60,12 @@ const SPEEDS: &str = "file2video-speed.conf";
 const ENOUGH: u64 = 2_000_000;
 
 fn read_file(path: &Path) -> Result<Fact> {
-    let size = payload::file_size(path)?;
-    let part = payload::estimate(&mut File::open(path)?, size)?;
+    let package = package::from(&[path.to_owned()], Path::new(""))?;
+    let source = Source {
+        package: package.as_ref(),
+        ..path.into()
+    };
+    let (size, part) = (source.total()?, source.estimate()?);
     let part = if part < payload::WORTH { part } else { 1.0 };
     Ok(Fact::File { size, part })
 }
@@ -100,23 +114,22 @@ impl Facts {
     }
 
     /// What is known about a file; the first question starts the reading.
-    fn get(
-        &mut self,
-        path: &Path,
-        read: fn(&Path) -> Result<Fact>,
-        ctx: &egui::Context,
-    ) -> Option<Fact> {
-        while let Ok((path, fact)) = self.receiver.try_recv() {
-            self.known.insert(path, Some(fact));
+    fn get(&mut self, role: Role, path: &Path, ctx: &egui::Context) -> Option<Fact> {
+        while let Ok((key, fact)) = self.receiver.try_recv() {
+            self.known.insert(key, Some(fact));
         }
-        if let Some(known) = self.known.get(path) {
+        let key = (role, path.to_owned());
+        if let Some(known) = self.known.get(&key) {
             return *known;
         }
-        self.known.insert(path.to_owned(), None);
-        let (path, sender, ctx) = (path.to_owned(), self.sender.clone(), ctx.clone());
+        self.known.insert(key.clone(), None);
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let fact = read(&path).unwrap_or(Fact::Unknown);
-            let _ = sender.send((path, fact));
+            let fact = match role {
+                Role::File => read_file(&key.1),
+                Role::Background => read_background(&key.1),
+            };
+            let _ = sender.send((key, fact.unwrap_or(Fact::Unknown)));
             ctx.request_repaint();
         });
         None
@@ -142,21 +155,42 @@ impl Facts {
         let _ = fs::write(&self.file, lines.concat());
     }
 
+    /// The size of everything that the next video gets.
+    pub fn size(&mut self, create: &Create, ctx: &egui::Context) -> Option<u64> {
+        let mut sum = 0;
+        for path in create.inputs() {
+            match self.get(Role::File, path, ctx)? {
+                Fact::File { size, .. } => sum += size,
+                _ => return None,
+            }
+        }
+        Some(sum)
+    }
+
     /// The expectation for all chosen files, or nothing when it is not known.
     pub fn forecast(&mut self, create: &Create, ctx: &egui::Context) -> Option<Forecast> {
         let background = match (create.style, &create.background) {
             (Style::Compact, _) => None,
             (Style::Stealth, None) => return None,
-            (Style::Stealth, Some(path)) => match self.get(path, read_background, ctx)? {
+            (Style::Stealth, Some(path)) => match self.get(Role::Background, path, ctx)? {
                 Fact::Background { width, height } => Some((width, height)),
                 _ => return None,
             },
         };
-        let mut sum = Forecast::default();
+        let mut files = Vec::new();
         for path in create.input.iter().chain(&create.waiting) {
-            let Fact::File { size, part } = self.get(path, read_file, ctx)? else {
-                return None;
-            };
+            match self.get(Role::File, path, ctx)? {
+                Fact::File { size, part } => files.push((size, part)),
+                _ => return None,
+            }
+        }
+        if create.together {
+            let size: u64 = files.iter().map(|(size, _)| size).sum();
+            let left: f64 = files.iter().map(|(size, part)| *size as f64 * part).sum();
+            files = vec![(size, left / size.max(1) as f64)];
+        }
+        let mut sum = Forecast::default();
+        for (size, part) in files {
             let one = expect(create, size, part, background)?;
             sum.input += size;
             sum.bytes += one.bytes;
@@ -323,6 +357,28 @@ mod tests {
         let online = expect(&create, size, 1.0, Some((1920, 1080))).unwrap();
         assert!(online.videos > 1 || online.seconds <= online::LONGEST);
         assert!(online.seconds / online.videos <= online::LONGEST);
+    }
+
+    #[test]
+    fn a_background_can_also_be_a_file_to_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let path = temp.path().join("folder");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("a"), [1; 500]).unwrap();
+        let mut facts = Facts::new(temp.path());
+        let mut wait = |role| {
+            (0..500).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                facts.get(role, &path, &ctx)
+            })
+        };
+        assert_eq!(wait(Role::Background), Some(Fact::Unknown));
+        assert!(matches!(
+            wait(Role::File),
+            Some(Fact::File { size: 500.., .. })
+        ));
+        assert_eq!(wait(Role::Background), Some(Fact::Unknown));
     }
 
     #[test]

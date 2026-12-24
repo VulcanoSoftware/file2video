@@ -17,6 +17,7 @@ use crate::format::{
     ECC_SIZE, Grid, Layout, TRANSPORT_SIZE, parse_transport, stealth_transport, transport_vote,
     validate_resolution,
 };
+use crate::journal::Journal;
 use crate::lattice;
 use crate::overlay::{self, Economy};
 use crate::video::{Encoder, Gpu, Process, Progress, Tools, local_path};
@@ -1008,6 +1009,7 @@ pub(crate) fn overlay<R: Read + Send>(
     layout: Layout,
     dir: &Path,
     mut stream: R,
+    journal: Option<&Journal>,
 ) -> Result<NamedTempFile> {
     let Layer::Lattice(grid) = settings.layer else {
         anyhow::bail!("this stealth layer cannot be written as VP9");
@@ -1057,6 +1059,7 @@ pub(crate) fn overlay<R: Read + Send>(
         clean,
         muxer,
         1,
+        journal,
         |payload: &Vec<u8>, picture| grid.overlay(&shape, &picture.luma, payload),
         |frames| Ok(progress.update(frames, frames * size as u64)?),
         |send| {

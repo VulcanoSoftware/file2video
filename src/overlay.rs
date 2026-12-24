@@ -10,6 +10,7 @@
 //! tried here first, and changed until every wave means the right thing.
 
 use crate::details::Watch;
+use crate::journal::Journal;
 use crate::lattice::{AREA, BLOCK, Block, EVERY, Waves, extremes, forward, modulate_block, round};
 use crate::video::{Prefetch, Process, Tools, local_path};
 use crate::vp9::{self, Ends, Quality, SCAN};
@@ -943,6 +944,7 @@ pub(crate) fn lay<T: Send + Sync>(
     mut clean: Clean,
     mut muxer: Muxer,
     hold: u32,
+    journal: Option<&Journal>,
     draw: impl Fn(&T, &Picture) -> Vec<u8> + Sync + Send,
     mut show: impl FnMut(u64) -> Result<()> + Send,
     feed: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
@@ -952,7 +954,9 @@ pub(crate) fn lay<T: Send + Sync>(
     std::thread::scope(|scope| -> Result<u64> {
         let (pictures, incoming) = mpsc::sync_channel::<T>(2 * batch);
         let (prepared, batches) = mpsc::sync_channel(1);
-        let (finished, frames) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        // Every frame, the size of the background in it, and whether an earlier
+        // job made it.
+        let (finished, frames) = mpsc::sync_channel::<Vec<(Vec<u8>, usize, bool)>>(1);
         // Collects what belongs together.
         let collector = scope.spawn(move || -> Result<[Watch; 2]> {
             let [mut data, mut background] = <[Watch; 2]>::default();
@@ -972,12 +976,33 @@ pub(crate) fn lay<T: Send + Sync>(
         let drawer = scope.spawn(move || {
             let mut drawing = Watch::default();
             let mut hidden = 0;
+            // Every picture depends on the background of the one before it, so
+            // one difference ends this.
+            let mut number = 0;
+            let mut earlier = journal;
             for group in batches {
                 let frames = drawing.time(|| {
+                    let old: Vec<Option<Vec<u8>>> = group
+                        .iter()
+                        .map(|(_, picture)| {
+                            let frame = earlier?.get(number, &picture.hidden);
+                            number += 1;
+                            if frame.is_none() {
+                                earlier = None;
+                            }
+                            frame
+                        })
+                        .collect();
                     group
                         .par_iter()
-                        .map(|(data, picture)| {
-                            vp9::bundle(&[&picture.hidden, &draw(data, picture)])
+                        .zip(old)
+                        .map(|((data, picture), old)| {
+                            let below = picture.hidden.len();
+                            if let Some(frame) = old {
+                                return (frame, below, true);
+                            }
+                            let frame = vp9::bundle(&[&picture.hidden, &draw(data, picture)]);
+                            (frame, below, false)
                         })
                         .collect()
                 });
@@ -994,9 +1019,14 @@ pub(crate) fn lay<T: Send + Sync>(
         let writer = scope.spawn(move || -> Result<(u64, Watch, u64)> {
             let mut writing = Watch::default();
             let mut bytes = 0;
+            let mut number = 0;
             for group in frames {
                 writing.time(|| -> Result<()> {
-                    for frame in &group {
+                    for (frame, below, old) in &group {
+                        if let Some(journal) = journal {
+                            journal.put(number, frame, *below, *old);
+                            number += 1;
+                        }
                         bytes += frame.len() as u64;
                         muxer.push(frame)?;
                         for _ in 1..hold {

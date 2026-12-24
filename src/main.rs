@@ -19,7 +19,9 @@ mod download;
 mod driver;
 mod ecc;
 mod format;
+mod gentle;
 mod gui;
+mod journal;
 mod lattice;
 mod ldpc;
 #[cfg(target_os = "linux")]
@@ -28,9 +30,12 @@ mod log;
 mod mp4;
 mod online;
 mod overlay;
+mod package;
 mod parts;
 mod payload;
 mod preview;
+mod report;
+mod space;
 mod stealth;
 mod video;
 mod vp9;
@@ -39,6 +44,7 @@ mod worker;
 use calibrate::{Calibration, Target};
 use config::{Config, Profile};
 use details::Group;
+use journal::Journal;
 use video::speed;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -100,6 +106,13 @@ struct Cli {
     /// Do not download a full FFmpeg build automatically (default: download when missing).
     #[arg(long, global = true)]
     no_download: bool,
+    /// Leave most of the computer to other programs: half of the processor
+    /// threads (unless --threads is given), and the lowest priority.
+    #[arg(long, global = true)]
+    gentle: bool,
+    /// Write the result as one JSON object to the standard output, for scripts.
+    #[arg(long, global = true)]
+    json: bool,
     /// Also write everything to a text file (default: file2video-log.txt in
     /// the working directory; choose another file with --log=PATH).
     #[arg(
@@ -118,7 +131,10 @@ enum Operation {
     /// Turn a file into an error-corrected H.264/MP4 video
     /// (password-encrypted by default; see --no-password).
     Encode {
-        input: PathBuf,
+        /// The file, or a folder, or several files and folders that go into
+        /// one video together.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
         output: PathBuf,
         /// Store the file without a password: skip encryption and keep only
         /// a SHA-256 integrity check (anyone who downloads the video can
@@ -189,6 +205,10 @@ enum Operation {
         output: PathBuf,
         #[command(flatten)]
         password: Password,
+        /// Of a video with several files, restore only this file or folder. Use
+        /// it more than once for more of them; the info command shows the names.
+        #[arg(long, value_name = "PATH")]
+        only: Vec<String>,
         /// Restore the original filename in the specified directory (or the output's parent).
         #[arg(long)]
         restore_name: bool,
@@ -207,7 +227,7 @@ enum Operation {
         /// The video, or several.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
-        /// Also compare every byte with this file.
+        /// Also compare every byte with this file or folder.
         #[arg(long, value_name = "FILE")]
         original: Option<PathBuf>,
         #[command(flatten)]
@@ -221,7 +241,9 @@ enum Operation {
     },
     /// Calculate the exact frame count and playback duration without writing video.
     Estimate {
-        input: PathBuf,
+        /// The file, or a folder, or several files and folders.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
         #[command(flatten)]
         settings: Encoding,
     },
@@ -544,14 +566,21 @@ fn stage(
     payload: Payload,
     password: Option<&Secret>,
     dir: &Path,
+    earlier: Option<&Journal>,
 ) -> Result<([u8; CRYPTO_SIZE], File)> {
+    // This copy, and a video of at least the same size.
+    space::ensure(
+        dir,
+        payload.size.saturating_mul(2),
+        "this video and a temporary file",
+    )?;
     let mut staged = tempfile::tempfile_in(dir)
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
     details::step(match password {
         Some(_) => "Encrypting the file",
         None => "Preparing the file",
     });
-    let mut sealer = seal(payload, password)?;
+    let mut sealer = seal(payload, password, earlier)?;
     sealer.read_exact(&mut [0; CRYPTO_SIZE])?;
     let mut buffer = vec![0; CHUNK];
     loop {
@@ -564,19 +593,27 @@ fn stage(
             .context("could not stage the file (check free disk space)")?;
     }
     staged.rewind()?;
-    Ok((sealer.finish()?.bytes(), staged))
+    let header = sealer.finish()?.bytes();
+    if let Some(journal) = earlier {
+        journal.check(&header)?;
+    }
+    Ok((header, staged))
 }
 
 /// Shows what goes into the video and how it is protected.
 fn show_input(
-    input: &Path,
+    source: Source,
     payload: &Payload,
     password: Option<&Secret>,
     layout: Layout,
     parity: usize,
 ) {
     let (size, original) = (payload.size, payload.original);
-    details::file(Group::Input, input);
+    details::file(Group::Input, source.path);
+    if let Some(package) = source.package {
+        details::fact(Group::Input, "Contents", &package.count_text());
+        details::fact(Group::Input, "Size", &details::exact_size(package.size));
+    }
     let stored = payload::stored_text(size, original, payload.method);
     details::fact(Group::Input, "Stored as", &stored);
     let encryption = match password {
@@ -659,8 +696,16 @@ fn show_background(tools: &video::Tools, path: &Path, audio: bool, seconds: f64)
     details::fact(Group::Background, "Sound", sound);
 }
 
-fn seal(payload: Payload, password: Option<&Secret>) -> Result<crypto::Sealer<impl Read + Send>> {
+fn seal(
+    payload: Payload,
+    password: Option<&Secret>,
+    earlier: Option<&Journal>,
+) -> Result<crypto::Sealer<impl Read + Send + use<>>> {
     let size = payload.size;
+    if let Some(journal) = earlier {
+        let password = password.map(|(password, _)| password.as_slice());
+        return crypto::Sealer::again(payload.into_reader(), size, password, journal.header());
+    }
     let password = password.map(|(password, kdf)| (password.as_slice(), *kdf));
     crypto::Sealer::new(payload.into_reader(), size, password)
 }
@@ -674,7 +719,6 @@ fn encode(
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
-    let input = source.path;
     let (settings, mut parity) = options.resolve(ctx.config)?;
     let direct = !options.cells(ctx.config, tools.gpu);
     if direct {
@@ -705,7 +749,7 @@ fn encode(
             };
             eprintln!("{what}; writing {frames} video frames (bytes as pixels).");
         }
-        show_input(input, &payload, password.as_ref(), layout, parity);
+        show_input(source, &payload, password.as_ref(), layout, parity);
         show_output(
             output,
             "compact, the bytes are the pixels",
@@ -714,10 +758,12 @@ fn encode(
             frames,
             layout,
         );
+        let expected = direct::video_bytes(frames, shape.0, shape.1);
+        space::ensure(dir, expected, "this video")?;
         details::begin(Some(size));
         details::runs_on_cpu();
         details::show("Encoder", "none needed, the bytes are the pixels");
-        let stream = seal(payload, password.as_ref())?;
+        let stream = seal(payload, password.as_ref(), None)?;
         let written = direct::encode(shape, settings.fps, parity, layout, dir, stream)?;
         publish(written, output)?;
         return Ok(frames);
@@ -748,10 +794,10 @@ fn encode(
         );
     }
 
-    show_input(input, &payload, password.as_ref(), layout, parity);
+    show_input(source, &payload, password.as_ref(), layout, parity);
     // The format places the final GCM tag before the ciphertext. Stage only
     // the ciphertext (never the input file) so the original is read once.
-    let (bytes, mut staged) = stage(payload, password.as_ref(), dir)?;
+    let (bytes, mut staged) = stage(payload, password.as_ref(), dir, None)?;
     drop(password);
     let ecc_header = layout.ecc_header(parity);
     let mut attempt = settings;
@@ -929,7 +975,6 @@ fn encode_online(
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
-    let input = source.path;
     let config = ctx.config;
     let background = layer.map(|layer| layer.background);
     let plain = background.is_none();
@@ -966,7 +1011,7 @@ fn encode_online(
         );
     }
     show_input(
-        input,
+        source,
         &payload,
         password.as_ref(),
         layout,
@@ -977,8 +1022,30 @@ fn encode_online(
         "Against websites",
         "LDPC, repairs about 8% wrong bits",
     );
-    let (start, mut staged) = stage(payload, password.as_ref(), dir)?;
+    let keep_audio =
+        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
+    let built_in = plain && options.online_without_encoder(config, tools.gpu);
+    // x264 cannot continue halfway.
+    let about = (built_in || !plain && options.vp9(config, tools)).then(|| {
+        let h264 = options.h264.or(config.h264) == Some(true);
+        let background = background.map(place_and_age);
+        format!(
+            "{} {header:?} {fps} {h264} {background:?} {keep_audio} {} {:?}",
+            env!("CARGO_PKG_VERSION"),
+            payload.size,
+            payload.method,
+        )
+    });
+    let mut journal = match &about {
+        Some(about) => Journal::find(output, about)?,
+        None => None,
+    };
+    let (start, mut staged) = stage(payload, password.as_ref(), dir, journal.as_ref())?;
     drop(password);
+    if let (Some(about), None) = (&about, &journal) {
+        let pixels = header.pictures() * (width * height) as u64;
+        journal = Journal::start(output, about, start, pixels, 9 * plain_size);
+    }
     let frames = header.frames();
     if !ctx.quiet {
         eprintln!(
@@ -1010,15 +1077,13 @@ fn encode_online(
         frames,
         layout,
     );
-    let keep_audio =
-        layer.is_some_and(|layer| !layer.no_audio) && config.stealth_no_audio != Some(true);
     if let Some(background) = background {
         let seconds = frames as f64 / f64::from(fps);
         show_background(tools, background, keep_audio, seconds);
     }
     details::begin(Some(size));
     // Over grey no video encoder can do better than file2video itself.
-    if plain && options.online_without_encoder(config, tools.gpu) {
+    if built_in {
         details::runs_on_cpu();
         details::show("Encoder", "built in, made for this pattern");
         let stream = start.as_slice().chain(&mut staged);
@@ -1029,8 +1094,12 @@ fn encode_online(
             layout,
             dir,
             stream,
+            journal.as_ref(),
         )?;
         publish(written, output)?;
+        if let Some(journal) = journal {
+            journal.remove();
+        }
         return Ok(frames);
     }
     // The pattern hardly changes, so a processor is fast enough, and x264
@@ -1060,8 +1129,12 @@ fn encode_online(
         layout,
         dir,
         start.as_slice().chain(&mut staged),
+        journal.as_ref(),
     )?;
     publish(written, output)?;
+    if let Some(journal) = journal {
+        journal.remove();
+    }
     Ok(frames)
 }
 
@@ -1090,7 +1163,6 @@ fn encode_stealth(
     options: Encoding,
     ctx: &Ctx,
 ) -> Result<u64> {
-    let input = source.path;
     // The looping background's audio is muxed into the output by default so
     // the stealth video looks (and sounds) like the original footage; an
     // explicit flag or config default drops it and saves the AAC bitrate.
@@ -1211,15 +1283,32 @@ fn encode_stealth(
     let plain_size = payload.size;
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = Layout::compact(encrypted_size, parity)?;
-    show_input(input, &payload, password.as_ref(), layout, parity);
-    let (crypto_header, mut staged) = stage(payload, password.as_ref(), dir)?;
+    show_input(source, &payload, password.as_ref(), layout, parity);
+    let vp9 = vp9 && grid.is_some();
+    // x264 cannot continue halfway.
+    let about = vp9.then(|| {
+        format!(
+            "{} {grid:?} {fps} {parity} {:?} {keep_audio} {plain_size} {:?}",
+            env!("CARGO_PKG_VERSION"),
+            place_and_age(background),
+            payload.method,
+        )
+    });
+    let mut journal = match &about {
+        Some(about) => Journal::find(output, about)?,
+        None => None,
+    };
+    let (crypto_header, mut staged) = stage(payload, password.as_ref(), dir, journal.as_ref())?;
     drop(password);
+    if let (Some(about), None) = (&about, &journal) {
+        let pixels = data_layer.frames(layout.protected) * (width * height) as u64;
+        journal = Journal::start(output, about, crypto_header, pixels, 5 * plain_size);
+    }
     let configured = StealthEncoder {
         gpu: tools.gpu,
         preset,
         crf,
     };
-    let vp9 = vp9 && grid.is_some();
     let fixed_preset = options.preset.is_some() || ctx.config.preset.is_some();
     // There is one way to write VP9, so there is nothing to measure.
     let measured = if vp9 {
@@ -1304,30 +1393,33 @@ fn encode_stealth(
         staged.rewind()?;
         details::begin(Some(size));
         let mut stream = crypto_header.as_slice().chain(&mut staged);
-        let write = if vp9 {
-            stealth::overlay
-        } else {
-            stealth::encode
+        let tools = video::Tools {
+            gpu: encoder.gpu,
+            ..tools.clone()
         };
-        write(
-            &video::Tools {
-                gpu: encoder.gpu,
-                ..tools.clone()
-            },
-            background,
-            &stealth::StealthSettings {
-                layer: data_layer,
-                fps,
-                crf: encoder.crf,
-                preset: encoder.preset.clone(),
-                intra,
-                audio: keep_audio,
-                parity,
-            },
-            layout,
-            dir,
-            &mut stream,
-        )
+        let settings = stealth::StealthSettings {
+            layer: data_layer,
+            fps,
+            crf: encoder.crf,
+            preset: encoder.preset.clone(),
+            intra,
+            audio: keep_audio,
+            parity,
+        };
+        if vp9 {
+            let journal = journal.as_ref();
+            stealth::overlay(
+                &tools,
+                background,
+                &settings,
+                layout,
+                dir,
+                &mut stream,
+                journal,
+            )
+        } else {
+            stealth::encode(&tools, background, &settings, layout, dir, &mut stream)
+        }
     };
     let mut attempts: Vec<StealthEncoder> = measured.into_iter().collect();
     attempts.push(configured.clone());
@@ -1358,7 +1450,17 @@ fn encode_stealth(
     }
     let tmp = tmp.expect("a stealth write attempt succeeded");
     publish(tmp, output)?;
+    if let Some(journal) = journal {
+        journal.remove();
+    }
     Ok(frames)
+}
+
+/// Recognises a background video, also after a restart.
+fn place_and_age(path: &Path) -> (PathBuf, u64, u128) {
+    let place = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let (size, age) = Source::from(path).state().unwrap_or_default();
+    (place, size, age)
 }
 
 /// The part of a stealth encode that `--optimise` may choose.
@@ -1810,9 +1912,11 @@ enum Goal<'a> {
         output: &'a Path,
         /// Use the stored name, also when the output has a name.
         restore_name: bool,
+        /// The files to restore from a package; empty means all.
+        only: &'a [String],
     },
-    /// Only read it, and compare it with this file.
-    Check(Option<&'a Path>),
+    /// Only read it, and compare it with this.
+    Check(Option<Source<'a>>),
     /// Stop as soon as it is known what is in the video.
     Describe,
 }
@@ -1822,6 +1926,7 @@ impl<'a> Goal<'a> {
         Self::Restore {
             output,
             restore_name: false,
+            only: &[],
         }
     }
 }
@@ -1840,6 +1945,20 @@ struct Restored {
     /// The stored name.
     name: Option<String>,
     part: Option<format::Part>,
+    /// Whether there are several files in it.
+    package: bool,
+    /// The files, before they have their place.
+    folder: Option<Unpacked>,
+    /// What is in a package, when only that was the question.
+    items: Vec<package::Item>,
+}
+
+/// The files of a package, in a temporary folder.
+#[derive(Debug)]
+struct Unpacked {
+    folder: tempfile::TempDir,
+    /// The only file that somebody wanted.
+    single: Option<PathBuf>,
 }
 
 /// Stops the work because nothing else is needed. Not a failure.
@@ -1866,6 +1985,10 @@ impl Restoring<'_> {
 
     /// Gives a restored file its place.
     fn keep(&self, (file, mut restored): (Option<NamedTempFile>, Restored)) -> Result<Restored> {
+        if let Some(unpacked) = restored.folder.take() {
+            restored.path = Some(self.publish_folder(unpacked, restored.name.clone())?);
+            return Ok(restored);
+        }
         let Some(file) = file else {
             return Ok(restored);
         };
@@ -1877,18 +2000,81 @@ impl Restoring<'_> {
     }
 
     fn publish(&self, file: NamedTempFile, name: Option<String>) -> Result<PathBuf> {
+        let destination = self.destination(name)?;
+        publish(file, &destination)?;
+        Ok(destination)
+    }
+
+    fn destination(&self, name: Option<String>) -> Result<PathBuf> {
         let Goal::Restore {
             output,
             restore_name,
+            ..
         } = &self.goal
         else {
             bail!("internal error: this job makes no file");
         };
-        let (dir, is_dir) = (self.dir(), output.is_dir());
-        let destination = destination_for(name, output, dir, is_dir, *restore_name)?;
-        publish(file, &destination)?;
+        destination_for(name, output, self.dir(), output.is_dir(), *restore_name)
+    }
+
+    fn publish_folder(&self, unpacked: Unpacked, name: Option<String>) -> Result<PathBuf> {
+        let Unpacked { folder, single } = unpacked;
+        let (from, name) = match &single {
+            Some(file) => {
+                let name = file.file_name().map(|name| name.to_string_lossy());
+                (file.as_path(), name.map(String::from))
+            }
+            None => (folder.path(), name),
+        };
+        let destination = self.destination(name)?;
+        // A rename may replace an empty folder.
+        check_output(&destination)?;
+        if single.is_none() {
+            open_folder(from)?;
+        }
+        fs::rename(from, &destination)
+            .with_context(|| format!("could not publish {}", destination.display()))?;
+        if single.is_none() {
+            // It has another name now, so there is nothing to clean up.
+            let _ = folder.keep();
+        }
         Ok(destination)
     }
+
+    fn only(&self) -> &[String] {
+        match &self.goal {
+            Goal::Restore { only, .. } => only,
+            _ => &[],
+        }
+    }
+
+    /// A temporary folder for the files of a package, and who writes them.
+    fn unpacker(&self) -> Result<(tempfile::TempDir, package::Unpacker)> {
+        let dir = self.dir();
+        let folder = tempfile::Builder::new()
+            .prefix(".file2video-")
+            .tempdir_in(dir)
+            .with_context(|| format!("could not make a folder in {}", dir.display()))?;
+        let unpacker = package::Unpacker::new(Some(folder.path().to_owned()), self.only());
+        Ok((folder, unpacker))
+    }
+}
+
+/// Gives a temporary folder, which only this user can open, the usual rights.
+fn open_folder(folder: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A new folder shows what is usual here.
+        let example = folder.with_extension("rights");
+        fs::create_dir(&example)?;
+        let mode = fs::metadata(&example).map(|about| about.permissions().mode());
+        fs::remove_dir(&example)?;
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode?))?;
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1917,6 +2103,7 @@ fn find_and_decode(tools: &video::Tools, input: &Path, job: &Restoring) -> Resul
     if let Goal::Restore {
         output,
         restore_name: false,
+        ..
     } = &job.goal
         && !output.is_dir()
     {
@@ -2147,6 +2334,7 @@ fn cells_text(bits: u8, chroma: bool) -> String {
 /// Shows what kind of video was found.
 fn show_contents(kind: &str, parity: usize) {
     details::fact(Group::Contents, "Kind", kind);
+    report::set("kind", kind);
     show_correction(Group::Contents, parity);
 }
 
@@ -2168,8 +2356,11 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         },
     );
     if matches!(job.goal, Goal::Describe) {
-        describe_payload(&mut reader, &header, job.password)?;
-        bail!(Enough(Restored::default()));
+        let items = describe_payload(&mut reader, &header, job.password)?;
+        bail!(Enough(Restored {
+            items,
+            ..Restored::default()
+        }));
     }
     // Ask for a password only when the video actually carries ciphertext.
     let asked = Instant::now();
@@ -2182,7 +2373,7 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     let dir = job.dir();
     let (tmp, target) = match job.goal {
         Goal::Check(None) | Goal::Describe => (None, Destination::Nothing),
-        Goal::Check(Some(path)) => (None, Destination::Compare(Original::new(path))),
+        Goal::Check(Some(source)) => (None, Destination::Compare(Original::new(source))),
         Goal::Restore { .. } => {
             let tmp = temporary(dir)?;
             let file = tmp.as_file().try_clone()?;
@@ -2190,19 +2381,32 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         }
     };
     let restoring = tmp.is_some();
+    let mut folder = None;
     // An earlier job may have restored this part already.
     let inspect = |metadata: &format::Metadata| {
         if let Some(part) = metadata.part {
             details::fact(Group::Contents, "Part", &part_text(&part));
             if restoring && parts::is_waiting(dir, &part, metadata.original) {
                 bail!(Enough(Restored {
-                    path: None,
                     name: metadata.name.map(str::to_owned),
                     part: Some(part),
+                    package: metadata.package,
+                    ..Restored::default()
                 }));
             }
+        } else if restoring && metadata.package {
+            let (place, unpacker) = job.unpacker()?;
+            folder = Some(place);
+            return Ok(Some(Destination::Package(Box::new(unpacker))));
         }
-        Ok(())
+        if restoring {
+            ensure!(
+                metadata.package || job.only().is_empty(),
+                "--only is for videos with several files, and this one has one file"
+            );
+            space::ensure(dir, metadata.original, "the file")?;
+        }
+        Ok(None)
     };
     let mut restorer = Restorer::new(target, header.size, Box::new(inspect));
     crypto::unseal(
@@ -2211,9 +2415,16 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         |out| reader.read_exact(out),
         |data| restorer.write(data),
     )?;
-    let (name, part) = restorer.finish()?;
-    let path = None;
-    Ok((tmp, Restored { path, name, part }))
+    let done = restorer.finish()?;
+    let single = done.single;
+    let restored = Restored {
+        name: done.name,
+        part: done.part,
+        package: done.package,
+        folder: folder.map(|folder| Unpacked { folder, single }),
+        ..Restored::default()
+    };
+    Ok((tmp, restored))
 }
 
 fn part_text(part: &format::Part) -> String {
@@ -2230,8 +2441,9 @@ fn describe_payload<R: ecc::Reread + Send>(
     reader: &mut ecc::Reader<'_, R>,
     header: &crypto::Header,
     password: &Password,
-) -> Result<()> {
+) -> Result<Vec<package::Item>> {
     let show = |name: &str, value: &str| details::fact(Group::Contents, name, value);
+    report::set("password", header.sealed);
     if header.sealed && !password.is_given() {
         show(
             "File",
@@ -2240,17 +2452,20 @@ fn describe_payload<R: ecc::Reread + Send>(
                 details::exact_size(header.size)
             ),
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
     let password = if header.sealed {
         password.get(false)?
     } else {
         Zeroizing::default()
     };
-    const LONGEST: u64 = (format::META_SIZE + format::MAX_NAME + 64) as u64;
+    // Room for everything in front of the contents, and whole blocks.
+    const LONGEST: u64 = 8192;
+    const { assert!(format::META_SIZE + format::MAX_NAME + 64 <= LONGEST as usize) };
     let mut start = Zeroizing::new(vec![0; header.size.min(LONGEST) as usize]);
     reader.read_exact(&mut start)?;
-    crypto::peek(header, &password, &mut start)?;
+    let peek = crypto::Peek::new(header, &password)?;
+    peek.at(0, &mut start);
     let metadata = format::parse_metadata(&start, header.size)?;
     let Some(name) = metadata.name else {
         ensure!(
@@ -2258,18 +2473,57 @@ fn describe_payload<R: ecc::Reread + Send>(
             "authentication failed: wrong password, or a video from a very old version"
         );
         show("File", &details::exact_size(header.size));
-        return Ok(());
+        report::set("size", header.size);
+        return Ok(Vec::new());
     };
     show("File name", name);
     show("File", &details::exact_size(metadata.original));
+    report::set("name", name);
+    report::set("size", metadata.original);
     if let Some(part) = &metadata.part {
         show("Part", &part_text(part));
+        report::set("part", u64::from(part.index) + 1);
+        report::set("parts", u64::from(part.count));
+        report::set("total", part.total);
     }
     show(
         "Stored as",
         &payload::stored_text(header.size, metadata.original, metadata.method),
     );
-    Ok(())
+    if !metadata.package {
+        return Ok(Vec::new());
+    }
+    if metadata.part.is_some_and(|part| part.index > 0) {
+        show("Contents", "several files; the first part has the list");
+        return Ok(Vec::new());
+    }
+    // Read on until the whole list is there.
+    let list = package::Unpacker::new(None, &[]);
+    let seen = list.seen();
+    let take = || seen.lock().ok()?.take();
+    let inspect = Box::new(|_: &format::Metadata| Ok(None));
+    let target = Destination::Package(Box::new(list));
+    let mut restorer = Restorer::new(target, header.size, inspect);
+    restorer.write(&start)?;
+    let mut at = start.len() as u64;
+    let items = loop {
+        if let Some(items) = take() {
+            break items;
+        }
+        worker::check()?;
+        if at == header.size {
+            restorer.finish()?;
+            break take().context("the list of files is damaged")?;
+        }
+        let count = (header.size - at).min(CHUNK as u64) as usize;
+        start.resize(count, 0);
+        reader.read_exact(&mut start)?;
+        peek.at(at, &mut start);
+        restorer.write(&start)?;
+        at += count as u64;
+    };
+    show("Contents", &package::count_text(&items));
+    Ok(items)
 }
 
 fn destination_for(
@@ -2293,9 +2547,17 @@ fn destination_for(
     }
 }
 
-fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) -> Result<()> {
+fn estimate(tools: &video::Tools, inputs: &[PathBuf], options: Encoding, ctx: &Ctx) -> Result<()> {
+    let package = package::from(inputs, Path::new("files.mp4"))?;
+    let source = Source {
+        path: &inputs[0],
+        package: package.as_ref(),
+        part: None,
+    };
+    let size = source.total()?;
+    report::set("input", size);
     if !options.cells(ctx.config, tools.gpu) {
-        return estimate_direct(input, &options, ctx);
+        return estimate_direct(source, &options, ctx);
     }
     let target = options.optimise_target(ctx.config);
     let mut optimise_note: Option<String> = None;
@@ -2323,8 +2585,7 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
         });
     }
     let (settings, parity) = options.resolve(ctx.config)?;
-    let size = file_size(input)?;
-    let metadata = format::metadata(input, size, None)?.len() as u64;
+    let metadata = source.metadata()?.len() as u64;
     let encrypted = size
         .checked_add(metadata + CRYPTO_SIZE as u64)
         .context("input size overflow")?;
@@ -2334,6 +2595,11 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
         Layout::new(encrypted, parity)?
     };
     let frames = layout.frames(settings.grid, settings.cell_bits, settings.chroma);
+    report::set("frames", frames);
+    report::set("seconds", frames as f64 / f64::from(settings.fps));
+    if report::active() {
+        return Ok(());
+    }
     println!("Input:            {size} bytes");
     println!("Encrypted:        {} bytes", layout.encrypted);
     println!(
@@ -2367,13 +2633,13 @@ fn estimate(tools: &video::Tools, input: &Path, options: Encoding, ctx: &Ctx) ->
     Ok(())
 }
 
-fn estimate_direct(input: &Path, options: &Encoding, ctx: &Ctx) -> Result<()> {
+fn estimate_direct(source: Source, options: &Encoding, ctx: &Ctx) -> Result<()> {
     let (settings, _) = options.resolve(ctx.config)?;
     let chosen = options.ecc_symbols.or(ctx.config.ecc_symbols);
     let parity = chosen.map_or(direct::PARITY, usize::from);
-    let size = file_size(input)?;
-    let metadata = format::metadata(input, size, None)?.len() as u64;
-    let part = payload::estimate(&mut File::open(input)?, size)?.min(1.0);
+    let size = source.total()?;
+    let metadata = source.metadata()?.len() as u64;
+    let part = source.estimate()?.min(1.0);
     let packed = (size as f64 * part).ceil() as u64;
     let encrypted = packed
         .checked_add(metadata + CRYPTO_SIZE as u64)
@@ -2381,6 +2647,12 @@ fn estimate_direct(input: &Path, options: &Encoding, ctx: &Ctx) -> Result<()> {
     let layout = Layout::compact(encrypted, parity)?;
     let (width, height) = direct::dimensions(settings.grid.width, settings.grid.height);
     let frames = direct::frames(layout.words, width, height);
+    report::set("frames", frames);
+    report::set("seconds", frames as f64 / f64::from(settings.fps));
+    report::set("video", direct::video_bytes(frames, width, height));
+    if report::active() {
+        return Ok(());
+    }
     println!("Input:            {size} bytes");
     if packed < size {
         println!("Compressed:       about {packed} bytes");
@@ -2715,10 +2987,13 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
             stealth: None,
             online,
             settings,
+            verify,
+            split,
             ..
         } => {
             if *online || config.online == Some(true) {
-                settings.online_without_encoder(config, gpu)
+                // Reading it back is work for FFmpeg.
+                !verify && split.is_none() && settings.online_without_encoder(config, gpu)
             } else {
                 !settings.cells(config, gpu)
             }
@@ -2809,17 +3084,12 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
 fn files(cli: &Cli) -> Vec<&Path> {
     let (inputs, output, other, password): (&[PathBuf], _, _, _) = match &cli.command {
         Operation::Encode {
-            input,
+            inputs,
             output,
             stealth,
             password,
             ..
-        } => (
-            std::slice::from_ref(input),
-            Some(output),
-            stealth.as_ref(),
-            Some(password),
-        ),
+        } => (inputs, Some(output), stealth.as_ref(), Some(password)),
         Operation::Decode {
             inputs,
             output,
@@ -2834,7 +3104,7 @@ fn files(cli: &Cli) -> Vec<&Path> {
         Operation::Info { input, password } => {
             (std::slice::from_ref(input), None, None, Some(password))
         }
-        Operation::Estimate { input, .. } => (std::slice::from_ref(input), None, None, None),
+        Operation::Estimate { inputs, .. } => (inputs, None, None, None),
         Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
         Operation::Drivers => (&[], None, None, None),
     };
@@ -2904,19 +3174,46 @@ fn same_file(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+/// Whether a log file in this place would end up in one of the files of this
+/// job. Folders count with everything in them.
+fn log_is_in_the_way(cli: &Cli, log: &Path) -> Result<bool> {
+    if files(cli).into_iter().any(|file| same_file(file, log)) {
+        return Ok(true);
+    }
+    Ok(match &cli.command {
+        Operation::Encode { inputs, .. } | Operation::Estimate { inputs, .. } => {
+            let log = destination(log);
+            inputs.iter().filter(|input| input.is_dir()).any(|input| {
+                let folder = fs::canonicalize(input).ok();
+                log.as_ref()
+                    .zip(folder)
+                    .is_some_and(|(log, folder)| log.starts_with(folder))
+            })
+        }
+        Operation::Decode { inputs, .. } | Operation::Verify { inputs, .. } => {
+            let videos = parts::videos(inputs)?;
+            videos.iter().any(|video| same_file(video, log))
+        }
+        _ => false,
+    })
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if cli.gentle {
+        gentle::lower_priority();
+    }
     worker::attach()?;
     if let Some(path) = &cli.log {
         ensure!(
-            !files(&cli).into_iter().any(|file| same_file(file, path)),
+            !log_is_in_the_way(&cli, path)?,
             "the log file {} is one of the files of this job; choose another name with --log=<FILE>",
             path.display()
         );
         log::open(path)?;
     }
     let config = Config::load(cli.config.as_deref())?;
-    let threads = cli.threads.or(config.threads).unwrap_or(0);
+    let gentle = || cli.gentle.then(gentle::threads);
+    let threads = cli.threads.or_else(gentle).or(config.threads).unwrap_or(0);
     let calibration = cli
         .calibration
         .clone()
@@ -2961,7 +3258,7 @@ fn run() -> Result<()> {
     }
     match cli.command {
         Operation::Encode {
-            input,
+            inputs,
             output,
             no_password,
             password,
@@ -2997,13 +3294,27 @@ fn run() -> Result<()> {
                 preview::make(&job, &output)?;
                 worker::send("done", &[&output.display()]);
             } else {
-                job.all(&input, &output, split, verify)?;
+                let package = package::from(&inputs, &output)?;
+                let source = Source {
+                    path: &inputs[0],
+                    package: package.as_ref(),
+                    part: None,
+                };
+                if let Some(package) = &package {
+                    eprintln!(
+                        "Putting {} ({}) in one video.",
+                        package.count_text(),
+                        video::size_text(package.size)
+                    );
+                }
+                job.all(source, &output, split, verify)?;
             }
         }
         Operation::Decode {
             inputs,
             output,
             password,
+            only,
             restore_name,
             width,
             height,
@@ -3020,6 +3331,7 @@ fn run() -> Result<()> {
                 goal: Goal::Restore {
                     output: &output,
                     restore_name,
+                    only: &only,
                 },
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job)?;
@@ -3029,25 +3341,57 @@ fn run() -> Result<()> {
             original,
             password,
         } => {
+            let package = original
+                .as_ref()
+                .map(|path| package::from(std::slice::from_ref(path), Path::new("")))
+                .transpose()?
+                .flatten();
+            let original = original.as_deref().map(|path| Source {
+                path,
+                package: package.as_ref(),
+                part: None,
+            });
             let job = Restoring {
                 password: &password,
                 options: DecodeOptions::default(),
-                goal: Goal::Check(original.as_deref()),
+                goal: Goal::Check(original),
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job)?;
         }
         Operation::Info { input, password } => {
-            details::to_stdout();
+            if !report::active() {
+                details::to_stdout();
+            }
             let job = Restoring {
                 password: &password,
                 options: DecodeOptions::default(),
                 goal: Goal::Describe,
             };
-            restore_one(&tools, &input, &job)?;
+            let items = restore_one(&tools, &input, &job)?.items;
+            if worker::active() {
+                for item in items.iter().filter(|item| !item.folder) {
+                    worker::send("file", &[&item.path, &item.size]);
+                }
+            } else if !report::active() && !items.is_empty() {
+                println!("Files:");
+                for line in package::lines(&items) {
+                    println!("{line}");
+                }
+            }
+            for item in items {
+                report::add(
+                    "files",
+                    vec![
+                        ("path", item.path.into()),
+                        ("size", item.size.into()),
+                        ("folder", item.folder.into()),
+                    ],
+                );
+            }
             worker::send("done", &[&input.display()]);
         }
         Operation::Drivers => unreachable!("handled above"),
-        Operation::Estimate { input, settings } => estimate(&tools, &input, settings, &ctx)?,
+        Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,
         Operation::Benchmark {
             input,
             size,
@@ -3107,8 +3451,8 @@ impl Making<'_> {
     }
 
     /// Makes all videos of a file. Videos that an earlier job finished stay.
-    fn all(&self, input: &Path, output: &Path, split: Option<Split>, verify: bool) -> Result<()> {
-        file_size(input)?;
+    fn all(&self, source: Source, output: &Path, split: Option<Split>, verify: bool) -> Result<()> {
+        report::set("input", source.total()?);
         let split = split
             .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
             .transpose()?;
@@ -3118,14 +3462,27 @@ impl Making<'_> {
             _ => None,
         };
         let password = password.as_ref().map(|password| password.as_slice());
-        let mut plan = parts::Plan::new(input, output, split, password)?;
+        let mut plan = parts::Plan::new(source, output, split, password)?;
         let count = plan.count();
+        // Videos that nobody can check any more.
+        let mut gone = Vec::new();
         for index in 0..count {
             let path = plan.path(index);
             if count > 1 {
                 worker::send("item", &[&(index + 1), &count, &path.display()]);
             }
+            let source = plan.source(index);
             if plan.is_done(index) {
+                if path.exists() {
+                    worker::send("done", &[&path.display()]);
+                    if verify && !plan.is_checked(index) {
+                        self.read_back(source, &path)?;
+                        plan.done(index, true)?;
+                    }
+                    self.tell(source, &path, None, verify)?;
+                } else if verify && !plan.is_checked(index) {
+                    gone.push(path.display().to_string());
+                }
                 eprintln!(
                     "{} was made earlier{}.",
                     path.display(),
@@ -3138,39 +3495,77 @@ impl Making<'_> {
                 continue;
             }
             worker::check()?;
-            let source = Source {
-                path: input,
-                part: plan.part(index),
-            };
             // The computer stopped after the video was ready, but before that
             // was written down.
             if count > 1 && path.exists() && self.verify(source, &path).is_ok() {
-                plan.done(index)?;
+                plan.done(index, true)?;
+                worker::send("done", &[&path.display()]);
+                self.tell(source, &path, None, true)?;
                 continue;
             }
-            self.report(source, &path)?;
+            let frames = self.report(source, &path)?;
             if verify {
-                details::step("Reading the video back");
-                if let Err(error) = self.verify(source, &path) {
-                    // It was made a moment ago, and is of no use to anybody.
-                    let _ = fs::remove_file(&path);
-                    if worker::cancelled() {
-                        return Err(error);
-                    }
-                    return Err(error.context(
-                        "the new video does not give the file back, and was removed; keep the file",
-                    ));
-                }
-                eprintln!("Checked: the video gives exactly the same bytes back.");
-                details::fact(
-                    Group::Result,
-                    "Checked",
-                    "read back, every byte is the same as in your file",
-                );
+                self.read_back(source, &path)?;
             }
-            plan.done(index)?;
+            plan.done(index, verify)?;
             worker::send("done", &[&path.display()]);
+            self.tell(source, &path, Some(frames), verify)?;
         }
+        ensure!(
+            gone.is_empty(),
+            "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
+            gone.join(", ")
+        );
+        Ok(())
+    }
+
+    /// Adds a video to the JSON answer.
+    fn tell(&self, source: Source, path: &Path, frames: Option<u64>, checked: bool) -> Result<()> {
+        if !report::active() {
+            return Ok(());
+        }
+        let mut video = vec![
+            ("path", path.into()),
+            ("size", fs::metadata(path)?.len().into()),
+            ("input", source.size()?.into()),
+            ("checked", checked.into()),
+        ];
+        if let Some(frames) = frames {
+            video.push(("frames", frames.into()));
+        }
+        if let Ok(stream) = describe(self.tools, path) {
+            video.push(("codec", stream.codec.into()));
+            let played = stream
+                .frames
+                .or(frames)
+                .map(|frames| frames as f64 / stream.fps);
+            if let Some(seconds) = stream.seconds.or(played) {
+                video.push(("seconds", seconds.into()));
+            }
+        }
+        report::add("videos", video);
+        Ok(())
+    }
+
+    /// Checks a new video, and removes it when it is wrong.
+    fn read_back(&self, source: Source, path: &Path) -> Result<()> {
+        details::step("Reading the video back");
+        if let Err(error) = self.verify(source, path) {
+            // A video that is only not checked yet can still be good.
+            if worker::cancelled() {
+                return Err(error);
+            }
+            let _ = fs::remove_file(path);
+            return Err(error.context(
+                "the new video does not give the file back, and was removed; keep the file",
+            ));
+        }
+        eprintln!("Checked: the video gives exactly the same bytes back.");
+        details::fact(
+            Group::Result,
+            "Checked",
+            "read back, every byte is the same as in your file",
+        );
         Ok(())
     }
 
@@ -3179,7 +3574,7 @@ impl Making<'_> {
         let job = Restoring {
             password: self.password,
             options: DecodeOptions::default(),
-            goal: Goal::Check(Some(source.path)),
+            goal: Goal::Check(Some(source)),
         };
         let restored = decode(self.tools, video, &job)?;
         ensure!(
@@ -3190,7 +3585,7 @@ impl Making<'_> {
     }
 
     /// Makes one video and tells about it.
-    fn report(&self, source: Source, output: &Path) -> Result<()> {
+    fn report(&self, source: Source, output: &Path) -> Result<u64> {
         let start = Instant::now();
         let frames = self.one(source, output)?;
         let video = describe(self.tools, output).ok();
@@ -3223,7 +3618,7 @@ impl Making<'_> {
                 &details::bit_rate(video_size, seconds),
             );
         }
-        Ok(())
+        Ok(frames)
     }
 }
 
@@ -3282,7 +3677,11 @@ fn restore_one(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Re
             },
         ) => {
             eprintln!("Restored {} in {seconds:.2}s.", path.display());
-            details::file(Group::Restored, path);
+            if restored.package {
+                details::fact(Group::Restored, "Folder", &path.display().to_string());
+            } else {
+                details::file(Group::Restored, path);
+            }
             "passed, every byte is the same as in the original"
         }
         (_, Restored { part, .. }) => {
@@ -3320,6 +3719,16 @@ fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Res
             Ok(restored) => restored,
             // The others may still work.
             Err(error) if videos.len() > 1 && !worker::cancelled() => {
+                if matches!(job.goal, Goal::Check(_)) {
+                    report::add(
+                        "videos",
+                        vec![
+                            ("path", video.as_path().into()),
+                            ("healthy", false.into()),
+                            ("error", format!("{error:#}").into()),
+                        ],
+                    );
+                }
                 eprintln!("{}: {error:#}", video.display());
                 problems.push(format!("{}: {error:#}", video.display()));
                 continue;
@@ -3331,20 +3740,34 @@ fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Res
             (Goal::Restore { .. }, Some(part)) => {
                 sets.retain(|(other, _)| other.set != part.set);
                 if parts::missing(job.dir(), &part).is_empty() {
-                    details::step("Putting the parts together");
-                    let whole = parts::join(job.dir(), &part)?;
-                    let path = job.publish(whole, restored.name)?;
+                    let path = join(job, &part, restored.name, restored.package)?;
                     eprintln!("Restored {} from {} parts.", path.display(), part.count);
-                    details::file(Group::Restored, &path);
+                    if !restored.package {
+                        details::file(Group::Restored, &path);
+                    }
                     Some(path)
                 } else {
                     sets.push((part, restored.name));
                     None
                 }
             }
-            _ => Some(video.clone()),
+            _ => {
+                let healthy = vec![("path", video.as_path().into()), ("healthy", true.into())];
+                report::add("videos", healthy);
+                Some(video.clone())
+            }
         };
         if let Some(path) = path {
+            if matches!(job.goal, Goal::Restore { .. }) {
+                let mut file = vec![
+                    ("path", path.as_path().into()),
+                    ("folder", path.is_dir().into()),
+                ];
+                if let Some(size) = fs::metadata(&path).ok().filter(|about| about.is_file()) {
+                    file.push(("size", size.len().into()));
+                }
+                report::add("files", file);
+            }
             worker::send("done", &[&path.display()]);
         }
     }
@@ -3366,6 +3789,36 @@ fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Res
     Ok(())
 }
 
+/// Makes the file, or the files, of all parts that wait.
+fn join(
+    job: &Restoring,
+    part: &format::Part,
+    name: Option<String>,
+    package: bool,
+) -> Result<PathBuf> {
+    details::step("Putting the parts together");
+    let dir = job.dir();
+    let path = if package {
+        let (folder, mut unpacker) = job.unpacker()?;
+        parts::join(dir, part, |data| unpacker.push(data))?;
+        let single = unpacker.finish()?;
+        job.publish_folder(Unpacked { folder, single }, name)?
+    } else {
+        // Before the work, because the parts stay until this worked.
+        check_output(&job.destination(name.clone())?)?;
+        space::ensure(dir, part.total, "the parts and the whole file together")?;
+        let mut whole = temporary(dir)?;
+        parts::join(dir, part, |data| {
+            whole
+                .write_all(data)
+                .context("could not write the file (check free disk space)")
+        })?;
+        job.publish(whole, name)?
+    };
+    parts::discard(dir, part);
+    Ok(path)
+}
+
 /// The window opens without arguments (a double click) or with just the full
 /// path of a file (a file dropped on the program, or "Open with").
 fn window_file(arguments: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
@@ -3373,7 +3826,7 @@ fn window_file(arguments: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
         [] => Some(None),
         [file] => {
             let file = PathBuf::from(file);
-            (file.is_absolute() && file.is_file()).then_some(Some(file))
+            (file.is_absolute() && file.exists()).then_some(Some(file))
         }
         _ => None,
     }
@@ -3463,9 +3916,17 @@ fn main() -> std::process::ExitCode {
         let _ = <Cli as clap::CommandFactory>::command().print_help();
         return std::process::ExitCode::from(2);
     }
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    let cli = Cli::parse();
+    if cli.json {
+        report::start();
+    }
+    match run(cli) {
+        Ok(()) => {
+            report::finish(None);
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
+            report::finish(Some(&format!("{error:#}")));
             eprintln!("Error: {error:#}");
             std::process::ExitCode::FAILURE
         }

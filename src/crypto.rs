@@ -389,6 +389,28 @@ impl<R: Read + Send> Sealer<R> {
             Some((password, kdf)) => (Header::new(kdf, size)?, password),
             None => (Header::plain(size)?, &[][..]),
         };
+        Self::with(source, header, password)
+    }
+
+    /// Gives exactly the same bytes as an earlier job. This is only safe for
+    /// the same file, so the caller must compare the headers afterwards.
+    pub fn again(
+        source: R,
+        size: u64,
+        password: Option<&[u8]>,
+        bytes: &[u8; CRYPTO_SIZE],
+    ) -> Result<Self> {
+        let header = Header::parse(bytes, size)?;
+        ensure!(
+            header.sealed == password.is_some(),
+            "an earlier job for this video {} a password",
+            if header.sealed { "had" } else { "did not have" }
+        );
+        Self::with(source, header, password.unwrap_or_default())
+    }
+
+    fn with(source: R, header: Header, password: &[u8]) -> Result<Self> {
+        let size = header.size;
         let work = Work::new(&header, password)?;
         let mut sealer = Self {
             source,
@@ -503,13 +525,20 @@ impl<R: Read + Send> Read for Sealer<R> {
     }
 }
 
-/// The original first bytes of a file, which nothing checked yet. `start` is
-/// how they are in the video.
-pub fn peek(header: &Header, password: &[u8], start: &mut [u8]) -> Result<()> {
-    if let Some(cipher) = Work::new(header, password)?.cipher {
-        cipher.apply(0, start);
+/// Gives the original bytes of a file before anything checked them.
+pub struct Peek(Work);
+
+impl Peek {
+    pub fn new(header: &Header, password: &[u8]) -> Result<Self> {
+        Ok(Self(Work::new(header, password)?))
     }
-    Ok(())
+
+    /// `data` is how the bytes at `offset` are in the video.
+    pub fn at(&self, offset: u64, data: &mut [u8]) {
+        if let Some(cipher) = &self.0.cipher {
+            cipher.apply(offset, data);
+        }
+    }
 }
 
 /// Gives the original bytes of a video to `write` and checks them. Only when

@@ -1,9 +1,10 @@
 //! Shows what a stealth video looks like, before anybody makes it.
 //!
-//! This makes a very short video in the usual way, from a moment in the middle
-//! of the background, and writes a picture with the same piece of both: on the
+//! This makes a video of a second in the usual way, from a moment in the middle
+//! of the background, and writes pictures with the same piece of both: on the
 //! left without data, on the right with it. The pixels keep their size, because
-//! a smaller picture would hide the pattern.
+//! a smaller picture would hide the pattern. They follow each other as fast as
+//! in the video, because some patterns are only visible when they move.
 
 use crate::video::{Tools, local_path};
 use crate::{Making, StealthLayer, calibrate::Target, details};
@@ -14,29 +15,31 @@ use std::process::Stdio;
 
 /// The largest piece of the picture.
 const SIZE: (usize, usize) = (264, 220);
+/// Pictures, and how many there are in a second.
+const COUNT: usize = 30;
+pub const RATE: usize = 30;
 
-/// Writes the picture as a PPM file.
+/// Writes the pictures as PPM files behind each other in one file.
 pub fn make(job: &Making, output: &Path) -> Result<()> {
     let layer = job.layer.context("there is no background")?;
     let temp = tempfile::tempdir().context("could not create a folder for the preview")?;
     details::step("Making a preview");
-    let still = temp.path().join("still.mkv");
+    let moment = temp.path().join("moment.mkv");
     // The first moments of many videos are black.
     let middle = job.tools.duration(layer.background).unwrap_or(0.0) / 2.0;
     let mut cmd = job.tools.command();
     cmd.args(["-y", "-ss", &format!("{middle:.3}"), "-i"])
         .arg(local_path(layer.background))
-        .args(["-an", "-sn", "-dn", "-frames:v", "1"])
-        // A second in which nothing moves.
-        .args(["-vf", "loop=29:1:0,setpts=N/30/TB", "-r", "30"])
-        .args(["-frames:v", "30", "-c:v", "ffv1"])
-        .arg(local_path(&still))
+        .args(["-an", "-sn", "-dn"])
+        // The last picture stays when the background is shorter.
+        .args(["-vf", &format!("fps={RATE},tpad=stop=-1:stop_mode=clone")])
+        .args(["-frames:v", &COUNT.to_string(), "-c:v", "ffv1"])
+        .arg(local_path(&moment))
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     job.tools.spawn(cmd)?.finish()?;
 
     let data = temp.path().join("data");
-    crate::generate_bytes(&data, 20_000)?;
     let mut settings = job.settings.clone();
     settings.optimise = Some(Target::Off);
     let quiet = crate::Ctx {
@@ -45,9 +48,9 @@ pub fn make(job: &Making, output: &Path) -> Result<()> {
         quiet: true,
     };
     let video = temp.path().join("video.mp4");
-    Making {
+    let making = Making {
         layer: Some(StealthLayer {
-            background: &still,
+            background: &moment,
             no_audio: true,
             ..layer
         }),
@@ -56,25 +59,39 @@ pub fn make(job: &Making, output: &Path) -> Result<()> {
         settings,
         ctx: &quiet,
         ..*job
+    };
+    // How much fits in a second depends on everything that was chosen.
+    let mut size = 20_000;
+    for _ in 0..3 {
+        crate::generate_bytes(&data, size)?;
+        let _ = fs::remove_file(&video);
+        let frames = making.one(data.as_path().into(), &video)?;
+        if frames >= COUNT as u64 {
+            break;
+        }
+        size = size * (COUNT as u64 + 2) / frames.max(1);
     }
-    .one(data.as_path().into(), &video)?;
 
     let (width, height) = job.tools.dimensions(&video)?;
     let shown = (SIZE.0.min(width), SIZE.1.min(height));
-    let before = piece(job.tools, &still, (width, height), shown)?;
+    let before = piece(job.tools, &moment, (width, height), shown)?;
     let after = piece(job.tools, &video, (width, height), shown)?;
-    let mut picture = format!("P6\n{} {}\n255\n", 2 * shown.0, shown.1).into_bytes();
-    for (left, right) in before
-        .chunks_exact(3 * shown.0)
-        .zip(after.chunks_exact(3 * shown.0))
-    {
-        picture.extend_from_slice(left);
-        picture.extend_from_slice(right);
+    let mut pictures = Vec::new();
+    let whole = 3 * shown.0 * shown.1;
+    for (before, after) in before.chunks_exact(whole).zip(after.chunks_exact(whole)) {
+        pictures.extend_from_slice(format!("P6\n{} {}\n255\n", 2 * shown.0, shown.1).as_bytes());
+        for (left, right) in before
+            .chunks_exact(3 * shown.0)
+            .zip(after.chunks_exact(3 * shown.0))
+        {
+            pictures.extend_from_slice(left);
+            pictures.extend_from_slice(right);
+        }
     }
-    fs::write(output, picture).with_context(|| format!("could not write {}", output.display()))
+    fs::write(output, pictures).with_context(|| format!("could not write {}", output.display()))
 }
 
-/// The middle of the first frame of a video, which gets a size of `whole`.
+/// The middle of the first frames of a video, which get a size of `whole`.
 fn piece(
     tools: &Tools,
     video: &Path,
@@ -91,28 +108,39 @@ fn piece(
                 shown.0, shown.1
             ),
         ])
-        .args(["-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+        .args(["-frames:v", &COUNT.to_string()])
+        .args(["-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::null());
     let pixels = cmd.output().context("could not run FFmpeg")?.stdout;
     ensure!(
-        pixels.len() == 3 * shown.0 * shown.1,
+        pixels.len() >= 3 * shown.0 * shown.1,
         "could not read a picture of {}",
         video.display()
     );
     Ok(pixels)
 }
 
-/// Reads the file that `make` wrote: the width, the height and the pixels.
-pub fn read(data: &[u8]) -> Option<(usize, usize, &[u8])> {
-    let mut lines = data.splitn(4, |&byte| byte == b'\n');
-    let mut line = || lines.next();
-    if line()? != b"P6" {
-        return None;
+/// The pictures in the file that `make` wrote: their size, and the pixels of
+/// every one.
+pub fn read(mut data: &[u8]) -> Option<([usize; 2], Vec<&[u8]>)> {
+    let mut size = None;
+    let mut pictures = Vec::new();
+    while !data.is_empty() {
+        let mut lines = data.splitn(4, |&byte| byte == b'\n');
+        let mut line = || lines.next();
+        if line()? != b"P6" {
+            return None;
+        }
+        let (width, height) = std::str::from_utf8(line()?).ok()?.split_once(' ')?;
+        let this = [width.parse::<usize>().ok()?, height.parse::<usize>().ok()?];
+        line()?;
+        let length = this[0].checked_mul(this[1])?.checked_mul(3)?;
+        let (pixels, rest) = line()?.split_at_checked(length)?;
+        if *size.get_or_insert(this) != this {
+            return None;
+        }
+        pictures.push(pixels);
+        data = rest;
     }
-    let (width, height) = std::str::from_utf8(line()?).ok()?.split_once(' ')?;
-    let (width, height) = (width.parse::<usize>().ok()?, height.parse::<usize>().ok()?);
-    line()?;
-    let pixels = line()?;
-    let size = width.checked_mul(height)?.checked_mul(3)?;
-    (pixels.len() == size).then_some((width, height, pixels))
+    Some((size?, pictures))
 }

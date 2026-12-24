@@ -216,10 +216,12 @@ pub fn set_bytes(bytes: u64) {
     }
 }
 
-/// Leaves out the time that somebody spent typing a password.
+/// Leaves out the time that somebody spent typing a password, or during which
+/// the job stood still.
 pub fn pause(waited: Duration) {
     if let Some(run) = &mut *run() {
         run.started += waited;
+        run.recent.clear();
     }
 }
 

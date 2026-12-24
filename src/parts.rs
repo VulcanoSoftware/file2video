@@ -7,17 +7,16 @@
 
 use crate::crypto::{self, Kdf};
 use crate::format::{MAX_PARTS, Part};
-use crate::payload::file_size;
+use crate::payload::Source;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::UNIX_EPOCH;
 use tempfile::NamedTempFile;
 
 /// How much of the file goes into every video.
@@ -160,14 +159,24 @@ pub struct Saved {
     /// The largest size of a part.
     each: u64,
     total: u64,
-    /// When the file was changed, in nanoseconds since 1970.
-    modified: u128,
+    /// Changes when the file changes (see `Source::state`).
+    state: u128,
     /// Recognises the password, without saying what it is.
     lock: Option<([u8; 16], [u8; 32])>,
-    done: BTreeSet<u32>,
+    done: BTreeMap<u32, Done>,
 }
 
-const TITLE: &str = "file2video resume 1";
+/// A video that is ready.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Done {
+    /// The hash of what is in it, because two files can have the same size and
+    /// date.
+    hash: [u8; 32],
+    /// Whether it was read back.
+    checked: bool,
+}
+
+const TITLE: &str = "file2video resume 2";
 
 fn hex(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -182,16 +191,6 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
         *byte = u8::from_str_radix(&text[2 * index..][..2], 16).ok()?;
     }
     Some(out)
-}
-
-/// The size of a file, and when it was changed.
-fn state(input: &Path) -> Result<(u64, u128)> {
-    let size = file_size(input)?;
-    let modified = fs::metadata(input)?
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    Ok((size, modified.map_or(0, |age| age.as_nanos())))
 }
 
 fn fingerprint(password: &[u8], salt: &[u8; 16]) -> Result<[u8; 32]> {
@@ -216,7 +215,7 @@ impl Saved {
             split: field("split")?.to_owned(),
             each: field("each")?.parse().ok().filter(|&each| each > 0)?,
             total: field("total")?.parse().ok()?,
-            modified: field("modified")?.parse().ok()?,
+            state: field("state")?.parse().ok()?,
             lock: match field("password")? {
                 "none" => None,
                 lock => {
@@ -224,10 +223,16 @@ impl Saved {
                     Some((unhex(salt)?, unhex(check)?))
                 }
             },
-            done: BTreeSet::new(),
+            done: BTreeMap::new(),
         };
         let done = lines
-            .map(|line| line.strip_prefix("done ")?.parse().ok())
+            .map(|line| {
+                let mut words = line.strip_prefix("done ")?.split(' ');
+                let index = words.next()?.parse().ok()?;
+                let hash = unhex(words.next()?)?;
+                let checked = words.next()? == "checked";
+                Some((index, Done { hash, checked }))
+            })
             .collect::<Option<_>>()?;
         Some(Self { done, ..saved })
     }
@@ -238,15 +243,16 @@ impl Saved {
             None => "none".to_owned(),
         };
         let mut text = format!(
-            "{TITLE}\nset {}\nsplit {}\neach {}\ntotal {}\nmodified {}\npassword {lock}\n",
+            "{TITLE}\nset {}\nsplit {}\neach {}\ntotal {}\nstate {}\npassword {lock}\n",
             hex(&self.set),
             self.split,
             self.each,
             self.total,
-            self.modified,
+            self.state,
         );
-        for index in &self.done {
-            text.push_str(&format!("done {index}\n"));
+        for (index, done) in &self.done {
+            let checked = if done.checked { "checked" } else { "written" };
+            text.push_str(&format!("done {index} {} {checked}\n", hex(&done.hash)));
         }
         text
     }
@@ -261,40 +267,59 @@ impl Saved {
         }
     }
 
+    /// Replaces the whole file, so that it is always complete.
+    fn store(&self, path: &Path) -> Result<()> {
+        let write = || -> Result<()> {
+            let mut file = crate::temporary(crate::parent(path))?;
+            file.write_all(self.text().as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+            Ok(())
+        };
+        write().with_context(|| format!("could not write {}", path.display()))
+    }
+
     fn count(&self) -> u64 {
         self.total.div_ceil(self.each).max(1)
     }
 }
 
 /// An earlier job for this file that can go on: how it was split, how many
-/// parts are ready, and how many there are.
-pub fn unfinished(input: &Path, output: &Path) -> Option<(Split, usize, u64)> {
+/// parts are ready, and how many there are. Without `input` it is about several
+/// files.
+pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<(Split, usize, u64)> {
     let saved = Saved::load(&resume_path(output)).ok()??;
-    let same = state(input).ok()? == (saved.total, saved.modified);
+    // The job itself looks into folders, because that can take a while.
+    let same = match input.filter(|input| !input.is_dir()) {
+        Some(input) => Source::from(input).state().ok()? == (saved.total, saved.state),
+        None => true,
+    };
     let split = saved.split.parse().ok().filter(|_| same)?;
     Some((split, saved.done.len(), saved.count()))
 }
 
 /// The videos to make for one file.
-pub struct Plan {
+pub struct Plan<'a> {
+    source: Source<'a>,
     saved: Saved,
     output: PathBuf,
     /// Absent when everything fits in one video.
     resume: Option<PathBuf>,
 }
 
-impl Plan {
+impl<'a> Plan<'a> {
     /// Everything in one video.
-    fn single(output: &Path) -> Self {
+    fn single(source: Source<'a>, output: &Path) -> Self {
         Self {
+            source,
             saved: Saved {
                 set: [0; 16],
                 split: String::new(),
                 each: u64::MAX,
                 total: 0,
-                modified: 0,
+                state: 0,
                 lock: None,
-                done: BTreeSet::new(),
+                done: BTreeMap::new(),
             },
             output: output.to_owned(),
             resume: None,
@@ -304,25 +329,25 @@ impl Plan {
     /// Finds an earlier job for the same videos, or starts a new one. `each`
     /// is the size that `split` stands for.
     pub fn new(
-        input: &Path,
+        source: Source<'a>,
         output: &Path,
         split: Option<(Split, u64)>,
         password: Option<&[u8]>,
     ) -> Result<Self> {
         let resume = resume_path(output);
         let Some((split, each)) = split else {
-            return Ok(Self::single(output));
+            return Ok(Self::single(source, output));
         };
-        let (total, modified) = state(input)?;
+        let (total, state) = source.state()?;
         if let Some(saved) = Saved::load(&resume)? {
             let again = format!(
                 "delete {} and the videos it made to start again",
                 resume.display()
             );
             ensure!(
-                (saved.total, saved.modified) == (total, modified),
+                (saved.total, saved.state) == (total, state),
                 "an earlier job was stopped halfway, but {} changed since then; {again}",
-                input.display()
+                source.path.display()
             );
             ensure!(
                 saved.split == split.to_string(),
@@ -343,14 +368,23 @@ impl Plan {
                 saved.done.len(),
                 saved.count()
             );
-            return Ok(Self {
+            let plan = Self {
+                source,
                 saved,
                 output: output.to_owned(),
                 resume: Some(resume),
-            });
+            };
+            for (&index, done) in &plan.saved.done {
+                ensure!(
+                    index < plan.count() && plan.digest(index)? == done.hash,
+                    "an earlier job was stopped halfway, but {} has other contents now; {again}",
+                    source.path.display()
+                );
+            }
+            return Ok(plan);
         }
         if total <= each {
-            return Ok(Self::single(output));
+            return Ok(Self::single(source, output));
         }
         let lock = password
             .map(|password| -> Result<_> {
@@ -359,14 +393,15 @@ impl Plan {
             })
             .transpose()?;
         let plan = Self {
+            source,
             saved: Saved {
                 set: crypto::random()?,
                 split: split.to_string(),
                 each,
                 total,
-                modified,
+                state,
                 lock,
-                done: BTreeSet::new(),
+                done: BTreeMap::new(),
             },
             output: output.to_owned(),
             resume: Some(resume.clone()),
@@ -379,12 +414,7 @@ impl Plan {
         for index in 0..plan.count() {
             crate::check_output(&plan.path(index))?;
         }
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&resume)
-            .and_then(|mut file| file.write_all(plan.saved.text().as_bytes()))
-            .with_context(|| format!("could not write {}", resume.display()))?;
+        plan.saved.store(&resume)?;
         eprintln!(
             "Splitting {} over {count} videos.",
             size_text(plan.saved.total)
@@ -421,48 +451,101 @@ impl Plan {
         }
     }
 
-    pub fn is_done(&self, index: u32) -> bool {
-        self.saved.done.contains(&index)
+    /// The file, or the part of it for the video with this number.
+    pub fn source(&self, index: u32) -> Source<'a> {
+        Source {
+            part: self.part(index),
+            ..self.source
+        }
     }
 
-    /// Remembers that a video is ready.
-    pub fn done(&mut self, index: u32) -> Result<()> {
-        self.saved.done.insert(index);
+    fn digest(&self, index: u32) -> Result<[u8; 32]> {
+        self.source(index).digest()
+    }
+
+    pub fn is_done(&self, index: u32) -> bool {
+        self.saved.done.contains_key(&index)
+    }
+
+    /// Whether the video was also read back.
+    pub fn is_checked(&self, index: u32) -> bool {
+        self.saved.done.get(&index).is_some_and(|done| done.checked)
+    }
+
+    /// Remembers that a video is ready, and whether it was read back.
+    pub fn done(&mut self, index: u32, checked: bool) -> Result<()> {
         let Some(resume) = &self.resume else {
             return Ok(());
         };
+        let hash = self.digest(index)?;
+        ensure!(
+            self.source.state()? == (self.saved.total, self.saved.state),
+            "{} changed while its videos were made",
+            self.source.path.display()
+        );
+        self.saved.done.insert(index, Done { hash, checked });
         if self.saved.done.len() as u64 == self.saved.count() {
             return fs::remove_file(resume)
                 .with_context(|| format!("could not remove {}", resume.display()));
         }
-        OpenOptions::new()
-            .append(true)
-            .open(resume)
-            .and_then(|mut file| file.write_all(format!("done {index}\n").as_bytes()))
-            .with_context(|| format!("could not write {}", resume.display()))
+        self.saved.store(resume)
     }
 }
 
-/// Where a restored part waits for the others.
-fn waiting_path(dir: &Path, part: &Part) -> PathBuf {
-    dir.join(format!(
-        ".file2video-{}-{}of{}",
+/// The start of the name of a restored part that waits for the others. The
+/// hash of its contents comes after that.
+fn waiting_name(part: &Part) -> String {
+    format!(
+        ".file2video-{}-{}of{}-",
         hex(&part.set),
         part.index + 1,
         part.count
-    ))
+    )
+}
+
+/// The restored part that waits here, and the hash that it should have.
+fn waiting(dir: &Path, part: &Part) -> Option<(PathBuf, [u8; 32])> {
+    let start = waiting_name(part);
+    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let hash = unhex(name.to_str()?.strip_prefix(&start)?)?;
+        Some((entry.path(), hash))
+    })
 }
 
 /// Whether an earlier job already restored this part, which has `size` bytes.
+/// `join` checks its contents.
 pub fn is_waiting(dir: &Path, part: &Part, size: u64) -> bool {
-    fs::metadata(waiting_path(dir, part)).is_ok_and(|file| file.len() == size)
+    waiting(dir, part)
+        .is_some_and(|(path, _)| fs::metadata(path).is_ok_and(|file| file.len() == size))
+}
+
+/// Copies everything to `write`, and returns its hash.
+fn copy(path: &Path, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        crate::worker::check()?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&buffer[..count]);
+        write(&buffer[..count])?;
+    }
 }
 
 /// Keeps a restored part until the others are there.
 pub fn keep(file: NamedTempFile, dir: &Path, part: &Part) -> Result<()> {
+    let hash = copy(file.path(), |_| Ok(()))?;
     // After a power cut, the file must not be there without its contents.
     file.as_file().sync_all()?;
-    file.persist(waiting_path(dir, part))
+    // One of a wrong size, which is of no use.
+    if let Some((old, _)) = waiting(dir, part) {
+        let _ = fs::remove_file(old);
+    }
+    file.persist(dir.join(waiting_name(part) + &hex(&hash)))
         .context("could not keep a restored part")?;
     Ok(())
 }
@@ -470,18 +553,20 @@ pub fn keep(file: NamedTempFile, dir: &Path, part: &Part) -> Result<()> {
 /// The numbers of the parts that are not there yet, counted from one.
 pub fn missing(dir: &Path, part: &Part) -> Vec<u32> {
     (0..part.count)
-        .filter(|&index| !waiting_path(dir, &Part { index, ..*part }).exists())
+        .filter(|&index| waiting(dir, &Part { index, ..*part }).is_none())
         .map(|index| index + 1)
         .collect()
 }
 
-/// Puts the parts behind each other. A part disappears when it was copied, so
-/// that a large file does not need twice its size on the disk.
-pub fn join(dir: &Path, part: &Part) -> Result<NamedTempFile> {
-    let path = |index| waiting_path(dir, &Part { index, ..*part });
+/// Gives the bytes of all parts to `write`, in the right order. The parts stay
+/// until `discard`, because something can still go wrong.
+pub fn join(dir: &Path, part: &Part, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let find = |index| {
+        waiting(dir, &Part { index, ..*part }).context("a restored part disappeared; try again")
+    };
     let mut size = 0;
     for index in 0..part.count {
-        size += fs::metadata(path(index))?.len();
+        size += fs::metadata(find(index)?.0)?.len();
     }
     ensure!(
         size == part.total,
@@ -489,15 +574,26 @@ pub fn join(dir: &Path, part: &Part) -> Result<NamedTempFile> {
         dir.join(format!(".file2video-{}-*", hex(&part.set)))
             .display()
     );
-    let mut whole = crate::temporary(dir)?;
     for index in 0..part.count {
-        crate::worker::check()?;
-        let path = path(index);
-        io::copy(&mut File::open(&path)?, &mut whole)
-            .context("could not write the file (check free disk space)")?;
-        fs::remove_file(path)?;
+        let (path, hash) = find(index)?;
+        if copy(&path, &mut write)? != hash {
+            let _ = fs::remove_file(path);
+            bail!(
+                "the restored part {} was changed or damaged on the disk, and was removed; restore its video again",
+                index + 1
+            );
+        }
     }
-    Ok(whole)
+    Ok(())
+}
+
+/// Removes the parts, once the file is ready.
+pub fn discard(dir: &Path, part: &Part) {
+    for index in 0..part.count {
+        if let Some((path, _)) = waiting(dir, &Part { index, ..*part }) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// "1, 2 and 5", but not for hundreds of numbers.
@@ -541,6 +637,7 @@ pub fn videos(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn sizes_are_read_and_written() {
@@ -615,30 +712,56 @@ mod tests {
         let input = temp.path().join("input");
         let output = temp.path().join("out.mp4");
         fs::write(&input, [7; 2500])?;
-        let start =
-            |size, password| Plan::new(&input, &output, Some((Split::Size(size), size)), password);
+        let start = |size, password| {
+            Plan::new(
+                input.as_path().into(),
+                &output,
+                Some((Split::Size(size), size)),
+                password,
+            )
+        };
         let mut plan = start(1024, None)?;
         assert_eq!(plan.count(), 3);
         let parts: Vec<_> = (0..3).map(|index| plan.part(index).unwrap()).collect();
         assert_eq!(parts[2].0.offset, 2048);
         assert_eq!(parts.iter().map(|part| part.1).sum::<u64>(), 2500);
-        plan.done(1)?;
+        plan.done(1, true)?;
         let split = Split::Size(1024);
-        assert_eq!(unfinished(&input, &output), Some((split, 1, 3)));
+        assert_eq!(unfinished(Some(&input), &output), Some((split, 1, 3)));
         // Half a line, from a computer that stopped.
         let resume = resume_path(&output);
         let mut file = OpenOptions::new().append(true).open(&resume)?;
         file.write_all(b"done")?;
-        let again = start(1024, None)?;
-        assert!(again.is_done(1) && !again.is_done(0));
+        let mut again = start(1024, None)?;
+        assert!(again.is_done(1) && again.is_checked(1) && !again.is_done(0));
         assert_eq!(again.part(0), plan.part(0));
+        // What comes after that line must not become a part of it.
+        again.done(0, false)?;
+        let again = start(1024, None)?;
+        assert!(again.is_done(0) && !again.is_checked(0));
+        // Another file with the same size and date.
+        let date = fs::metadata(&input)?.modified()?;
+        let change = |byte: u8| -> Result<()> {
+            let mut data = [7; 2500];
+            data[1500] = byte;
+            fs::write(&input, data)?;
+            let file = OpenOptions::new().write(true).open(&input)?;
+            Ok(file.set_modified(date)?)
+        };
+        change(8)?;
+        let error = start(1024, None).err().unwrap();
+        assert!(error.to_string().contains("other contents"), "{error:#}");
+        change(7)?;
+        assert!(start(1024, None).is_ok());
         assert!(start(2048, None).is_err());
         assert!(start(1024, Some(b"secret")).is_err());
         fs::write(&input, [7; 2501])?;
         assert!(start(1024, None).is_err());
-        assert_eq!(unfinished(&input, &output), None);
-        plan.done(0)?;
-        plan.done(2)?;
+        assert_eq!(unfinished(Some(&input), &output), None);
+        assert!(plan.done(0, false).is_err());
+        change(7)?;
+        let mut plan = start(1024, None)?;
+        plan.done(2, false)?;
         assert!(!resume.exists());
         // One video needs no numbers.
         let plan = start(1 << 20, None)?;
@@ -658,7 +781,7 @@ mod tests {
         fs::write(&input, [7; 2500])?;
         let start = |password: &'static [u8]| {
             let split = Some((Split::Size(1024), 1024));
-            Plan::new(&input, &output, split, Some(password))
+            Plan::new(input.as_path().into(), &output, split, Some(password))
         };
         start(b"secret")?;
         assert!(start(b"secret").is_ok());
@@ -687,8 +810,22 @@ mod tests {
             assert!(!is_waiting(dir, &part(index), 9));
         }
         assert!(missing(dir, &part(0)).is_empty());
-        let whole = join(dir, &part(1))?;
-        assert_eq!(fs::read(whole.path())?, b"abcde");
+        let whole = || -> Result<Vec<u8>> {
+            let mut whole = Vec::new();
+            join(dir, &part(1), |data| {
+                whole.extend_from_slice(data);
+                Ok(())
+            })?;
+            Ok(whole)
+        };
+        assert_eq!(whole()?, b"abcde");
+        assert_eq!(whole()?, b"abcde");
+        // Changed bytes are never used.
+        let (path, _) = waiting(dir, &part(1)).unwrap();
+        fs::write(path, "cx")?;
+        assert!(whole().unwrap_err().to_string().contains("part 2"));
+        assert_eq!(missing(dir, &part(0)), [2]);
+        discard(dir, &part(0));
         assert_eq!(missing(dir, &part(0)), [1, 2, 3]);
         assert_eq!(list(&[1, 2, 3]), "1, 2 and 3");
         assert_eq!(list(&[7]), "7");
