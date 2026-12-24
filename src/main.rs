@@ -742,8 +742,9 @@ fn encode_online(
         width,
         height,
         plain,
-        intensity,
-        hold: online::hold(fps),
+        waves: online::WAVES,
+        intensity: online::strength(intensity, plain),
+        hold: online::hold(fps, plain),
         parity,
         words: layout.words,
     };

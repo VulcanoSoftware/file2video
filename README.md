@@ -223,11 +223,11 @@ Download the video at the highest quality you can get. **Always try a small file
 | At 1080p | Data per second | 1 MB takes | Video size |
 | --- | --- | --- | --- |
 | `--online` | 35 KB | 29 seconds | about 2.4x the file (4.2x with `--h264`) |
-| `--online --stealth` | 21 KB | 48 seconds | about 7 to 10x the file (18 to 28x with `--h264`) |
+| `--online --stealth` | 21 KB | 48 seconds | about 3.5 to 4.5x the file (18 to 28x with `--h264`) |
 
 Documents and other files that can be compressed take less. The videos are long, so this suits documents and archives, not gigabytes.
 
-A video that would take more than an hour gets larger pictures, up to 3840×2160, which hold four times as much as 1080p. 1 GB over a background is then about 3.5 hours of video instead of 34 hours at 720p. Download such a video in its original size, 1440p or 1080p; the 720p version has lost the data. YouTube accepts 12 hours of video at most, and `encode` warns when it takes longer.
+A video that would take more than ten minutes gets pictures of up to 1920×1080, and one that would still take more than an hour up to 3840×2160, which hold four times as much. 1 GB over a background is then about 3.7 hours of video instead of 38 hours at 720p. Download such a video in its original size, 1440p or 1080p; the 720p version has lost the data. YouTube accepts 12 hours of video at most, and `encode` warns when it takes longer.
 
 **Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.1x with `--stealth-dense`, and is ready many times sooner.
 
@@ -245,13 +245,14 @@ A video that would take more than an hour gets larger pictures, up to 3840×2160
 
 At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
 
-**How it works.** The pattern consists of the longest waves in every 8×8 block (five, or three over a background), which are the last thing a video encoder throws away. It stands still for about a quarter of a second, and so does the background: a still picture costs a website almost no bits. The decoder adds up all frames of a picture and weighs every bit by how certain it is. An error-correcting code that doubles the data (LDPC, the kind that satellite TV uses) repairs about one wrong bit in ten, and Reed-Solomon guards the rest. Every picture has a number, so missing or repeated frames do no harm.
+**How it works.** The pattern consists of the five longest waves in every 8×8 block, which are the last thing a video encoder throws away. It stands still for about a quarter of a second, or half a second over a background, and so does the background: a still picture costs a website almost no bits. The decoder adds up all frames of a picture and weighs every bit by how certain it is. An error-correcting code that doubles the data (LDPC, the kind that satellite TV uses) repairs about one wrong bit in ten, and Reed-Solomon guards the rest. Every picture has a number, so missing or repeated frames do no harm.
 
 - `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
+- Very dark and very bright parts of the background become a little lighter and darker. The pattern needs that room, and it makes the video a fifth smaller.
 - The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720, or a larger one for long videos; `--width` and `--height` choose another one. The smallest is 640×360.
 - Without a background, file2video writes the whole video itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs several times as many bits and far more time.
 - With a background, the default is VP9 as well (see [VP9 or H.264](#vp9-or-h264)). With `--h264`, x264 encodes every picture once, and file2video adds the frames in which nothing changes; `--optimise fastest` saves some more time there and makes the video about a third larger.
-- A background that is shorter than the video is read and encoded only once. The copies of it can end a fraction of a second early, so that picture and sound stay together. The sound gets 96 kbit/s, because it takes as long as the video.
+- A background that is shorter than the video is read and encoded only once. The copies of it can end a fraction of a second early, so that picture and sound stay together. With `--online` the sound gets 64 kbit/s, because it takes as long as the video.
 - A site that does not accept VP9 in an MP4 file may accept the video that `--h264` makes.
 - `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 

@@ -135,16 +135,18 @@ impl Code {
     /// positive for a zero, negative for a one, and zero for a lost bit.
     /// Returns which of the blocks came out right.
     pub fn decode(&self, bits: &mut [Lanes], out: &mut [[u8; DATA_BYTES]; LANES]) -> [bool; LANES] {
-        let mut messages = vec![[0.0; LANES]; self.edges.len()];
-        let mut right = [false; LANES];
+        // Nothing is wrong in a video that was not compressed again.
+        let mut right = self.satisfied(bits);
+        let mut messages = Vec::new();
         for _ in 0..ITERATIONS {
+            if right == [true; LANES] {
+                break;
+            }
+            messages.resize(self.edges.len(), [0.0; LANES]);
             for range in self.checks() {
                 self.update(bits, &mut messages[range.clone()], &self.edges[range]);
             }
             right = self.satisfied(bits);
-            if right == [true; LANES] {
-                break;
-            }
         }
         for (lane, bytes) in out.iter_mut().enumerate() {
             for (byte, bits) in bytes.iter_mut().zip(bits.as_chunks::<8>().0) {

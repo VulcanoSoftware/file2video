@@ -9,18 +9,18 @@
 //! VP9 defines the result down to the last bit. So the values of a block are
 //! tried here first, and changed until every wave means the right thing.
 
-use crate::lattice::{AREA, BLOCK, Block, EVERY, Waves, forward, modulate_block, round};
+use crate::lattice::{AREA, BLOCK, Block, EVERY, Waves, extremes, forward, modulate_block, round};
 use crate::video::{Prefetch, Process, Tools, local_path};
 use crate::vp9::{self, Ends, Quality, SCAN};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, RwLock};
 use tempfile::TempPath;
 
 /// Waves that carry data, and how precise they must be.
@@ -105,6 +105,12 @@ fn transpose(lines: &[[i32; BLOCK]; BLOCK]) -> [[i32; BLOCK]; BLOCK] {
 /// far they were outside of the range.
 #[inline(always)]
 fn decode(clean: &[u8; AREA], values: &[i32; AREA], steps: [i32; 2]) -> (Block, i32) {
+    add(clean, &changes(values, steps))
+}
+
+/// How much the values change every pixel.
+#[inline(always)]
+fn changes(values: &[i32; AREA], steps: [i32; 2]) -> [i32; AREA] {
     let mut scaled = [[0; BLOCK]; BLOCK];
     for y in 0..BLOCK {
         for x in 0..BLOCK {
@@ -115,10 +121,19 @@ fn decode(clean: &[u8; AREA], values: &[i32; AREA], steps: [i32; 2]) -> (Block, 
     // Along the lines first; the other way around rounds differently.
     let lines = inverse(&transpose(&scaled));
     let pixels = inverse(&transpose(&lines));
+    let mut out = [0; AREA];
+    for at in 0..AREA {
+        out[at] = (pixels[at / BLOCK][at % BLOCK] + 16) >> 5;
+    }
+    out
+}
+
+#[inline(always)]
+fn add(clean: &[u8; AREA], changes: &[i32; AREA]) -> (Block, i32) {
     let mut out = [0.0; AREA];
     let mut outside = 0;
     for at in 0..AREA {
-        let value = i32::from(clean[at]) + ((pixels[at / BLOCK][at % BLOCK] + 16) >> 5);
+        let value = i32::from(clean[at]) + changes[at];
         let inside = value.clamp(0, 255);
         outside = outside.max((value - inside).abs());
         out[at] = inside as f32;
@@ -131,87 +146,31 @@ pub(crate) trait Aim: Sync {
     /// Moves the strengths of the waves of a block, counted in steps, to the
     /// nearest ones with the right meaning.
     fn aim(&self, block: usize, values: &mut [f32]);
-
-    /// Which of the few possible meanings the waves of a block get, when a
-    /// `Memo` can remember the values for each.
-    fn meaning(&self, _block: usize) -> Option<usize> {
-        None
-    }
 }
 
-/// The values for blocks of one background picture that were drawn before.
-///
-/// A short background returns so often that all blocks are soon known. It does
-/// not matter which thread fills in an entry, because all find the same values.
-pub(crate) struct Memo {
-    meanings: usize,
-    /// Most blocks only have values for the first few waves, which fit in the
-    /// entry. For the others it says where their values are in `large`.
-    entries: Vec<AtomicU64>,
-    large: RwLock<Vec<[i8; AREA]>>,
-    /// The most blocks in `large`.
-    room: usize,
+/// What `Shape::direct` has to know about blocks with a few waves. The
+/// transforms are linear, so there is no need to calculate them every time.
+struct Direct {
+    /// How much a value of one changes every pixel, for every wave.
+    changes: [Block; Direct::WAVES],
+    /// The same for the brightness of the whole block.
+    lighter: f32,
+    /// How far a value of one moves its wave, in steps.
+    unit: f32,
+    /// The places of the waves in `SCAN`.
+    places: [usize; Direct::WAVES],
 }
 
-impl Memo {
-    /// The number of values in an entry, after the average brightness.
-    const VALUES: usize = 3;
-    const KNOWN: u64 = 1 << 63;
-    const LARGE: u64 = 1 << 62;
+impl Direct {
+    const WAVES: usize = 5;
+    /// How much the rounding of pixels may move a wave, in steps.
+    const MARGIN: f32 = 0.04;
+}
 
-    /// `bytes` is the most memory for the blocks with many values.
-    fn new(meanings: usize, blocks: usize, bytes: u64) -> Self {
-        Self {
-            meanings,
-            entries: (0..blocks * meanings).map(|_| AtomicU64::new(0)).collect(),
-            large: RwLock::default(),
-            room: (bytes / AREA as u64) as usize,
-        }
-    }
-
-    fn entry(&self, block: usize, meaning: usize) -> &AtomicU64 {
-        debug_assert!(meaning < self.meanings);
-        &self.entries[block * self.meanings + meaning]
-    }
-
-    /// Fills in the values, in the order of `SCAN`, and returns the quality.
-    fn recall(&self, entry: &AtomicU64, values: &mut [i16; AREA]) -> Option<u8> {
-        let entry = entry.load(Ordering::Acquire);
-        if entry & Self::KNOWN == 0 {
-            return None;
-        }
-        if entry & Self::LARGE != 0 {
-            let large = self.large.read().expect("a thread stopped");
-            *values = large[entry as u32 as usize].map(i16::from);
-        } else {
-            for at in 0..Self::VALUES {
-                values[1 + at] = (entry >> (16 * at)) as i16;
-            }
-        }
-        Some((entry >> 48) as u8)
-    }
-
-    fn remember(&self, entry: &AtomicU64, values: &[i16; AREA], part: u8) {
-        let mut new = Self::KNOWN | u64::from(part) << 48;
-        let (known, rest) = values[1..].split_at(Self::VALUES);
-        if values[0] == 0 && rest.iter().all(|&value| value == 0) {
-            for (at, &value) in known.iter().enumerate() {
-                new |= u64::from(value as u16) << (16 * at);
-            }
-        } else {
-            let small = values.map(|value| value as i8);
-            if small.map(i16::from) != *values {
-                return;
-            }
-            let mut large = self.large.write().expect("a thread stopped");
-            if large.len() >= self.room {
-                return;
-            }
-            new |= Self::LARGE | large.len() as u64;
-            large.push(small);
-        }
-        entry.store(new, Ordering::Release);
-    }
+thread_local! {
+    /// The values of the previous picture. Getting this much memory from the
+    /// system takes longer than clearing it.
+    static SPARE: Cell<Vec<i16>> = const { Cell::new(Vec::new()) };
 }
 
 /// How many times to look for better values for a block.
@@ -220,10 +179,13 @@ const TRIES: usize = 96;
 impl Shape {
     /// The values for all blocks of a picture, for `vp9::Picture`, and the
     /// numbers of the qualities they are for.
-    pub fn values(&self, luma: &[u8], aim: &impl Aim, memo: Option<&Memo>) -> (Vec<i16>, Vec<u8>) {
+    pub fn values(&self, luma: &[u8], aim: &impl Aim) -> (Vec<i16>, Vec<u8>) {
         let (width, height) = self.size;
         let columns = width.div_ceil(BLOCK);
-        let mut out = vec![0; columns * height.div_ceil(BLOCK) * AREA];
+        let direct = self.prepare();
+        let mut out = SPARE.take();
+        out.clear();
+        out.resize(columns * height.div_ceil(BLOCK) * AREA, 0);
         let mut parts = vec![0; columns * height.div_ceil(BLOCK)];
         out.par_chunks_mut(columns * AREA)
             .zip(parts.par_chunks_mut(columns))
@@ -233,19 +195,19 @@ impl Shape {
                 #[cfg(target_arch = "x86_64")]
                 if std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: the processor has these instructions.
-                    unsafe { self.row_avx2(row, strip, aim, memo, out, parts) };
+                    unsafe { self.row_avx2(row, strip, aim, direct.as_ref(), out, parts) };
                     return;
                 }
-                self.row(row, strip, aim, memo, out, parts);
+                self.row(row, strip, aim, direct.as_ref(), out, parts);
             });
         (out, parts)
     }
 
     /// The frame that draws the waves over the hidden picture, of which `luma`
     /// is the brightness.
-    pub fn draw(&self, luma: &[u8], aim: &impl Aim, memo: Option<&Memo>) -> Vec<u8> {
-        let (values, parts) = self.values(luma, aim, memo);
-        vp9::overlay(&vp9::Picture {
+    pub fn draw(&self, luma: &[u8], aim: &impl Aim) -> Vec<u8> {
+        let (values, parts) = self.values(luma, aim);
+        let coded = vp9::overlay(&vp9::Picture {
             width: self.size.0,
             height: self.size.1,
             qualities: &self.qualities,
@@ -253,7 +215,9 @@ impl Shape {
             count: AREA,
             ends: self.ends,
             values: &values,
-        })
+        });
+        SPARE.set(values);
+        coded
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -263,11 +227,11 @@ impl Shape {
         row: usize,
         strip: &[u8],
         aim: &impl Aim,
-        memo: Option<&Memo>,
+        direct: Option<&Direct>,
         out: &mut [i16],
         parts: &mut [u8],
     ) {
-        self.row(row, strip, aim, memo, out, parts);
+        self.row(row, strip, aim, direct, out, parts);
     }
 
     /// The values for one row of blocks.
@@ -277,7 +241,7 @@ impl Shape {
         row: usize,
         strip: &[u8],
         aim: &impl Aim,
-        memo: Option<&Memo>,
+        direct: Option<&Direct>,
         out: &mut [i16],
         parts: &mut [u8],
     ) {
@@ -286,13 +250,6 @@ impl Shape {
         let blocks = out.as_chunks_mut::<AREA>().0[..across].iter_mut();
         for (column, (out, part)) in blocks.zip(parts).enumerate() {
             let number = row * across + column;
-            let entry = memo
-                .zip(aim.meaning(number))
-                .map(|(memo, meaning)| (memo, memo.entry(number, meaning)));
-            if let Some(known) = entry.and_then(|(memo, entry)| memo.recall(entry, out)) {
-                *part = known;
-                continue;
-            }
             let mut clean = [0; AREA];
             let lines = strip.chunks_exact(width);
             for (y, line) in lines.enumerate() {
@@ -300,6 +257,9 @@ impl Shape {
                 for x in 0..BLOCK {
                     clean[y * BLOCK + x] = line[x];
                 }
+            }
+            if direct.is_some_and(|known| self.direct(known, &clean, aim, number, out)) {
+                continue;
             }
             let mut values = [0; AREA];
             for (index, quality) in self.qualities.iter().enumerate() {
@@ -313,10 +273,91 @@ impl Shape {
             for at in 0..AREA {
                 out[at] = values[usize::from(SCAN[at]) % AREA] as i16;
             }
-            if let Some((memo, entry)) = entry {
-                memo.remember(entry, out, *part);
+        }
+    }
+
+    /// What `direct` needs, unless it cannot be used.
+    fn prepare(&self) -> Option<Direct> {
+        let frequencies = self.waves.frequencies;
+        if frequencies.len() != Direct::WAVES || frequencies.contains(&0) || self.cycle > 0 {
+            return None;
+        }
+        let steps = self.qualities[0].steps();
+        let changes = std::array::from_fn(|wave| {
+            // A large value, so that rounding does not matter.
+            const LARGE: i32 = 64;
+            let mut values = [0; AREA];
+            values[frequencies[wave]] = LARGE;
+            changes(&values, steps).map(|change| change as f32 / LARGE as f32)
+        });
+        let place = |at: usize| SCAN.iter().position(|place| usize::from(*place) == at);
+        Some(Direct {
+            changes,
+            lighter: steps[0] as f32 / 64.0,
+            unit: steps[1] as f32 / 8.0 / self.step,
+            places: std::array::from_fn(|wave| place(frequencies[wave]).unwrap_or(0)),
+        })
+    }
+
+    /// Finds the values for most blocks at once, without the search of
+    /// `block`, or returns false. Dark and bright blocks move as a whole.
+    #[inline(always)]
+    fn direct(
+        &self,
+        known: &Direct,
+        clean: &[u8; AREA],
+        aim: &impl Aim,
+        number: usize,
+        out: &mut [i16; AREA],
+    ) -> bool {
+        let most = self.tolerance - Direct::MARGIN;
+        // A loop, because `map` handles the pixels one at a time.
+        let mut block = [0.0; AREA];
+        for at in 0..AREA {
+            block[at] = f32::from(clean[at]);
+        }
+        let distances = self.look(aim, number, &block);
+        let mut values = [0.0; Direct::WAVES];
+        for (value, distance) in values.iter_mut().zip(distances) {
+            // One takes the fewest bits.
+            let size = distance.abs();
+            let fits = |value: &f32| (size - value * known.unit).abs() <= most;
+            let Some(best) = [1.0, 0.0, 2.0].into_iter().find(fits) else {
+                return false;
+            };
+            *value = best * distance.signum();
+        }
+        for (value, changes) in values.iter().zip(&known.changes) {
+            for at in 0..AREA {
+                block[at] += value * changes[at];
             }
         }
+        let (low, high) = extremes(&block);
+        let (below, above) = (-low, high - 255.0);
+        let mut lighter = 0.0;
+        if below > 0.0 || above > 0.0 {
+            let up = ((below - self.slack) / known.lighter).ceil().max(0.0);
+            let down = ((above - self.slack) / known.lighter).ceil().max(0.0);
+            lighter = up - down;
+            let change = lighter * known.lighter;
+            if below - change > self.slack || above + change > self.slack {
+                return false;
+            }
+            for pixel in &mut block {
+                *pixel = (*pixel + change).clamp(0.0, 255.0);
+            }
+            // The end of the range cuts something off.
+            let left = self.look(aim, number, &block);
+            if left.iter().any(|left| left.abs() > most) {
+                return false;
+            }
+        }
+        *out = [0; AREA];
+        out[0] = lighter as i16;
+        for (value, &place) in values.iter().zip(&known.places) {
+            out[place] = *value as i16;
+        }
+        true
     }
 
     /// How far the waves of a block are from their goals.
@@ -468,7 +509,6 @@ impl Shape {
 pub(crate) struct Picture {
     hidden: Vec<u8>,
     pub luma: Vec<u8>,
-    pub memo: Option<Memo>,
 }
 
 /// The clean background, both as hidden frames and as brightness.
@@ -478,9 +518,6 @@ pub(crate) struct Clean {
     size: (usize, usize),
     /// The first round, when it fits in memory.
     kept: Option<Vec<Arc<Picture>>>,
-    meanings: usize,
-    /// The bytes for special blocks per picture, see `Memo`.
-    room: u64,
     round: u64,
     number: u64,
     // The programs stop when this goes away.
@@ -496,6 +533,8 @@ pub(crate) const NAME: &str = "libvpx-vp9 for the background, built in for the d
 /// Samples per second of the sound, and samples per packet of AAC.
 const SAMPLES: u64 = 48_000;
 const PACKET: u64 = 1024;
+/// The most pixels that get a thorough search: a minute on four slow cores.
+const THOROUGH: u64 = 2_000_000_000;
 
 /// The most memory for pictures of the background.
 fn budget() -> u64 {
@@ -510,15 +549,14 @@ pub(crate) struct Economy {
     /// Frames for which a picture stays.
     pub hold: u32,
     pub crf: u8,
-    /// The most bits per second.
+    /// The most bits per second, or zero when only the quality counts.
     pub limit: u64,
+    /// The darkest that the background may be, and how far from white it stays.
+    pub level: u8,
     /// Pictures between two key frames.
     pub interval: u32,
     /// Pictures in the whole video.
     pub pictures: u64,
-    /// The number of meanings that the waves of a block can have together, if
-    /// there are only a few.
-    pub meanings: usize,
 }
 
 impl Economy {
@@ -624,6 +662,15 @@ fn next_size(coded: &mut impl BufRead) -> io::Result<Option<usize>> {
     Ok(Some(size as usize))
 }
 
+/// Gives a background its size, and keeps it `level` away from black and white.
+pub(crate) fn filters((width, height): (usize, usize), level: u8) -> String {
+    let scale = format!("scale={width}:{height}:flags=bicubic,setsar=1,format=yuv420p");
+    match level {
+        0 => scale,
+        low => format!("{scale},lutyuv=y=clip(val\\,{low}\\,{})", 255 - low),
+    }
+}
+
 impl Clean {
     /// `dir` is for temporary files, and `round` is the number of pictures
     /// after which the background starts again.
@@ -636,26 +683,24 @@ impl Clean {
         dir: &Path,
     ) -> Result<Self> {
         let length = width * height;
-        let blocks = width.div_ceil(BLOCK) * height.div_ceil(BLOCK);
         // The hidden frames are far smaller than the brightness.
-        let fits = |meanings: usize, budget: u64| {
-            let needs = (length + blocks * meanings * size_of::<AtomicU64>()) as u64;
-            round.is_some_and(|round| round.saturating_mul(needs) <= budget)
-        };
         let budget = if round.is_some() { budget() } else { 0 };
-        let keep = fits(0, budget);
-        let meanings = if fits(economy.meanings, budget) {
-            economy.meanings
-        } else {
-            0
-        };
+        let pictures = round.unwrap_or(0).saturating_mul(length as u64);
+        let keep = round.is_some() && pictures <= budget;
         let store = (round.is_some() && !keep)
             .then(|| tempfile::tempfile_in(dir))
             .transpose()
             .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
         let mut cmd = tools.command();
-        let scale = format!("scale={width}:{height}:flags=bicubic,setsar=1,format=yuv420p");
+        let scale = filters((width, height), economy.level);
         let rate = format!("{}/{}", economy.fps, economy.hold);
+        // A thorough search halves the size and takes over twice the time.
+        let work = economy.pictures.min(round.unwrap_or(u64::MAX)) * length as u64;
+        let (deadline, speed) = if economy.limit == 0 && work < THOROUGH {
+            ("good", "4")
+        } else {
+            ("realtime", "8")
+        };
         cmd.args(["-stream_loop", "-1", "-i"])
             .arg(local_path(path))
             .args(["-an", "-sn", "-dn", "-vf", &scale, "-r", &rate])
@@ -665,7 +710,7 @@ impl Clean {
             cmd.args(["-frames:v", &round.to_string()]);
         }
         cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"])
-            .args(["-deadline", "realtime", "-cpu-used", "8"])
+            .args(["-deadline", deadline, "-cpu-used", speed])
             .args(["-crf", &economy.crf.to_string()])
             .args(["-b:v", &economy.limit.to_string()])
             .args(["-g", &economy.interval.to_string()])
@@ -711,8 +756,6 @@ impl Clean {
             luma: Prefetch::new(luma),
             size: (width, height),
             kept: keep.then(Vec::new),
-            meanings,
-            room: budget / 2 / round.unwrap_or(1),
             round: round.unwrap_or(u64::MAX),
             number: 0,
             _encoder: encoder,
@@ -735,11 +778,7 @@ impl Clean {
         self.luma
             .read_exact(&mut luma)
             .context("could not read the encoded background")?;
-        let memo = (self.kept.is_some() && self.meanings > 0).then(|| {
-            let blocks = self.size.0.div_ceil(BLOCK) * self.size.1.div_ceil(BLOCK);
-            Memo::new(self.meanings, blocks, self.room)
-        });
-        let picture = Arc::new(Picture { hidden, luma, memo });
+        let picture = Arc::new(Picture { hidden, luma });
         if let Some(kept) = &mut self.kept {
             kept.push(picture.clone());
         }
@@ -1014,9 +1053,9 @@ mod tests {
                     hold,
                     crf: 40,
                     limit: 1,
+                    level: 0,
                     interval: 1,
                     pictures: 1 << 40,
-                    meanings: 0,
                 };
                 let round = economy.round(seconds).unwrap();
                 let hold = u64::from(hold);
@@ -1040,30 +1079,61 @@ mod tests {
         }
     }
 
+    struct Halves;
+
+    impl Aim for Halves {
+        fn aim(&self, block: usize, values: &mut [f32]) {
+            for (value, at) in values.iter_mut().zip(0..) {
+                *value = crate::lattice::middle(*value, block >> at & 1 == 1);
+            }
+        }
+    }
+
     #[test]
-    fn blocks_are_remembered() {
-        let memo = Memo::new(8, 2, 64);
-        let mut small = [0; AREA];
-        small[1..4].copy_from_slice(&[-300, 0, 7]);
-        let mut large = [0; AREA];
-        (large[0], large[63]) = (-128, 127);
-        let mut other = large;
-        other[5] = 1;
-        let places = [(0, 3, small, 1), (1, 7, large, 2)];
-        for (block, meaning, values, part) in places {
-            let entry = memo.entry(block, meaning);
-            assert_eq!(memo.recall(entry, &mut [0; AREA]), None);
-            memo.remember(entry, &values, part);
+    fn most_blocks_need_no_search() {
+        let mut random = 1u32;
+        let mut next = |below: u32| {
+            random = random.wrapping_mul(0x2c1b_3c6d).wrapping_add(0x297a_2d39);
+            (random >> 8) % below
+        };
+        let (width, height) = (512, 256);
+        let step = 240.0;
+        let quality = Quality::new(step / 2.0);
+        let shape = Shape {
+            size: (width, height),
+            waves: Waves::new(1, Direct::WAVES),
+            step,
+            slack: step / 16.0,
+            tolerance: 0.3,
+            single: (0.3, 1.7),
+            cycle: 0,
+            ends: Ends::Early,
+            qualities: vec![quality, quality.finer(0.6)],
+        };
+        let direct = shape.prepare().unwrap();
+        let (mut found, mut moved, blocks) = (0, 0, 2000);
+        for number in 0..blocks {
+            // Everything from dark to bright, with more or less of a slope.
+            let (base, slope) = (next(256), next(12));
+            let clean: [u8; AREA] = std::array::from_fn(|at| {
+                (base + slope * (at % BLOCK) as u32 + next(9)).min(255) as u8
+            });
+            let mut out = [0; AREA];
+            if !shape.direct(&direct, &clean, &Halves, number, &mut out) {
+                continue;
+            }
+            found += 1;
+            moved += u32::from(out[0] != 0);
+            let mut values = [0; AREA];
+            for (value, &place) in out.iter().zip(&SCAN) {
+                values[usize::from(place)] = i32::from(*value);
+            }
+            let (block, outside) = decode(&clean, &values, quality.steps());
+            assert!(outside as f32 <= shape.slack + 2.0);
+            let left = shape.look(&Halves, number, &block);
+            assert!(left.iter().all(|left| left.abs() <= shape.tolerance));
         }
-        for (block, meaning, values, part) in places {
-            let mut found = [0; AREA];
-            let entry = memo.entry(block, meaning);
-            assert_eq!(memo.recall(entry, &mut found), Some(part));
-            assert_eq!(found, values);
-        }
-        // There is no room for another large one.
-        memo.remember(memo.entry(0, 0), &other, 0);
-        assert_eq!(memo.recall(memo.entry(0, 0), &mut [0; AREA]), None);
+        assert!(found > blocks / 2 && moved > 100, "{found} {moved}");
     }
 
     struct Thirds;
@@ -1080,8 +1150,8 @@ mod tests {
     /// Compares what FFmpeg makes of a frame over grey with what is expected.
     fn check(size: (usize, usize), luma: &[u8], intensity: i16) {
         let shape = Grid::thirds(size.0, size.1, intensity).unwrap().shape();
-        let (values, parts) = shape.values(luma, &Thirds, None);
-        let data = shape.draw(luma, &Thirds, None);
+        let (values, parts) = shape.values(luma, &Thirds);
+        let data = shape.draw(luma, &Thirds);
         let seen = read(&[vp9::bundle(&[&vp9::grey(size.0, size.1), &data])], size);
         assert_eq!(seen.len(), luma.len());
         let across = size.0.div_ceil(BLOCK);

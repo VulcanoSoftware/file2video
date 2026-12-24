@@ -882,7 +882,7 @@ pub(crate) fn encode<R: Read + Send>(
     let fps = settings.fps.to_string();
     let size = format!("{width}x{height}");
 
-    let background_frames = Background::start(tools, background, (width, height), &fps)?;
+    let background_frames = Background::start(tools, background, (width, height), &fps, 0)?;
 
     let encoder = if matches!(layer, Layer::Lattice(_)) {
         // Only x264 has the settings this layer depends on.
@@ -1034,9 +1034,9 @@ pub(crate) fn overlay<R: Read + Send>(
         hold: 1,
         crf: overlay::QUALITY,
         limit: (size * 8) as u64 * u64::from(settings.fps) * 8 / 100,
+        level: (f32::from(grid.intensity) * 0.8) as u8,
         interval: 250,
         pictures: total,
-        meanings: 0,
     };
     let (clean, muxer) = overlay::start(
         tools,
@@ -1099,13 +1099,14 @@ impl Background {
         path: &Path,
         (width, height): (usize, usize),
         fps: &str,
+        level: u8,
     ) -> Result<Self> {
         let mut command = tools.command();
         command
             .args(["-stream_loop", "-1", "-i"])
             .arg(local_path(path))
             .arg("-vf")
-            .arg(format!("scale={width}:{height}:flags=bicubic,setsar=1"))
+            .arg(overlay::filters((width, height), level))
             .args(["-r", fps])
             .args(tools.frame_sync_cfr_args()?)
             .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])

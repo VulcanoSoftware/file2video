@@ -407,13 +407,16 @@ impl Waves {
 }
 
 #[inline(always)]
-fn extremes(block: &Block) -> (f32, f32) {
+pub(crate) fn extremes(block: &Block) -> (f32, f32) {
     let (mut low, mut high) = ([f32::INFINITY; BLOCK], [f32::NEG_INFINITY; BLOCK]);
-    // Without `f32::min` the compiler handles a whole line at once.
+    // Without `f32::min` and with plain indices, the compiler handles a whole
+    // line at once.
     for line in block.as_chunks::<BLOCK>().0 {
-        for ((low, high), &value) in low.iter_mut().zip(&mut high).zip(line) {
-            *low = if value < *low { value } else { *low };
-            *high = if value > *high { value } else { *high };
+        for x in 0..BLOCK {
+            low[x] = if line[x] < low[x] { line[x] } else { low[x] };
+        }
+        for x in 0..BLOCK {
+            high[x] = if line[x] > high[x] { line[x] } else { high[x] };
         }
     }
     (
@@ -914,7 +917,7 @@ impl Grid {
         if self.kind == Kind::Thirds {
             let goals = self.thirds_of(&slots);
             let count = self.coefficients;
-            shape.draw(luma, &Thirds { goals, count }, None)
+            shape.draw(luma, &Thirds { goals, count })
         } else {
             let count = self.coefficients;
             shape.draw(
@@ -923,7 +926,6 @@ impl Grid {
                     bits: &slots,
                     count,
                 },
-                None,
             )
         }
     }

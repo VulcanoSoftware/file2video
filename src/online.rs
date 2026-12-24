@@ -13,9 +13,10 @@
 //! is spread over a whole group: losing one picture is harmless too.
 //!
 //! The data lies over a background video, or over plain grey, which holds much
-//! more. The background moves on together with the pattern, about four times
-//! per second: a picture that stands still costs a website almost no bits, and
-//! that is what lets the pattern survive. Sites also make smaller versions; the reader scales those back.
+//! more. The background moves on together with the pattern, about twice per
+//! second: a picture that stands still costs a website almost no bits, and
+//! that is what lets the pattern survive. Sites also make smaller versions;
+//! the reader scales those back.
 
 use crate::avc::{self, Headers, Kind, Repeater};
 use crate::format::{Layout, filler, validate_resolution};
@@ -44,8 +45,12 @@ const CHIPS: usize = HEADER_BITS * COPIES;
 /// The header only uses the waves that every video has.
 const HEADER_WAVES: usize = 3;
 const VERSION: u8 = 1;
-/// Waves per block over grey.
-const PLAIN_WAVES: usize = 5;
+/// Waves per block. These five are the first ones in the order of VP9. That
+/// matters: with a gap, or with an end one place earlier, VP9 takes the same
+/// chance for a value that is always there as for one that never is, which
+/// costs up to four bits per block.
+pub const WAVES: u8 = 5;
+const MOST: usize = WAVES as usize;
 /// The default strength of the pattern.
 pub const INTENSITY: u8 = 40;
 /// Interval width of a wave per unit of intensity.
@@ -62,10 +67,14 @@ const QUALITY: f32 = 46.0;
 pub const SIDES: [usize; 6] = [360, 480, 720, 1080, 1440, 2160];
 /// The usual number of frames per second.
 pub const FPS: u8 = 30;
-/// Videos that take more seconds get larger pictures.
-const LONG: u64 = 3600;
+/// Videos that take more seconds get larger pictures: up to 1080p, and up to
+/// 2160p. The sound and the background then take fewer bytes as well, but
+/// the largest sizes have to be downloaded in one of those.
+const LONG: [u64; 2] = [600, 3600];
 /// The longest video that YouTube accepts, in seconds.
 pub const LONGEST: u64 = 12 * 3600;
+/// The quality of the sound, which websites encode again as well.
+const SOUND: &str = "64k";
 /// Frames that are searched for the start of the data.
 const SEARCH: usize = 48;
 const FIRST: usize = 4;
@@ -77,6 +86,8 @@ pub struct Header {
     pub height: usize,
     /// Over grey instead of over a video.
     pub plain: bool,
+    /// Waves per block that hold data.
+    pub waves: u8,
     pub intensity: u8,
     /// Frames per picture.
     pub hold: u8,
@@ -99,7 +110,11 @@ impl Header {
         let mut out = [0; HEADER_BYTES];
         out[..2].copy_from_slice(b"FO");
         out[2] = VERSION;
-        out[3] = u8::from(self.plain);
+        out[3] = match (self.plain, usize::from(self.waves)) {
+            (true, _) => 1,
+            (false, HEADER_WAVES) => 0,
+            (false, _) => 2,
+        };
         out[4] = self.intensity;
         out[5] = self.hold;
         out[6..8].copy_from_slice(&(self.width as u16).to_be_bytes());
@@ -120,12 +135,19 @@ impl Header {
             width: side(6),
             height: side(8),
             plain: data[3] == 1,
+            // Older versions used fewer over a video.
+            waves: if data[3] == 0 {
+                HEADER_WAVES as u8
+            } else {
+                WAVES
+            },
             intensity: data[4],
             hold: data[5],
             parity: data[10],
             words: number(12),
         };
         let valid = data[..3] == [b'F', b'O', VERSION]
+            && data[3] <= 2
             && checksum(&data[..20]) == number(20)
             && header.intensity > 0
             && (1..=127).contains(&header.parity)
@@ -136,11 +158,14 @@ impl Header {
     }
 
     fn waves(&self) -> usize {
-        if self.plain {
-            PLAIN_WAVES
-        } else {
-            HEADER_WAVES
-        }
+        usize::from(self.waves)
+    }
+
+    /// The darkest that a background may be, and how far from white it stays.
+    /// Closer to the end of the range a block has no room for its waves, and
+    /// then it takes extra values that make it lighter or darker anyway.
+    fn level(&self) -> u8 {
+        (self.step() / 4.0).min(80.0) as u8
     }
 
     fn blocks(&self) -> usize {
@@ -185,14 +210,12 @@ impl Header {
         format::ECC_SIZE as u64 + self.stream_bytes()
     }
 
-    /// Makes the pictures larger until the video takes no longer than
-    /// `LONG`, or they have the largest size.
+    /// Makes the pictures larger until the video is not `LONG`, or they have
+    /// the largest size.
     pub fn shorten(&mut self, fps: u8) {
         for side in SIDES {
-            if self.frames() <= LONG * u64::from(fps) {
-                return;
-            }
-            if side > self.width.min(self.height) {
+            let long = LONG[usize::from(side > 1080)] * u64::from(fps);
+            if self.frames() > long && side > self.width.min(self.height) {
                 (self.width, self.height) = scaled(self.width, self.height, side);
             }
         }
@@ -205,8 +228,9 @@ impl Header {
             width: 1920,
             height: 1080,
             plain,
-            intensity: INTENSITY,
-            hold: hold(FPS),
+            waves: WAVES,
+            intensity: strength(INTENSITY, plain),
+            hold: hold(FPS, plain),
             parity: PARITY,
             words: layout.words,
         };
@@ -226,9 +250,21 @@ impl Header {
     }
 }
 
-/// How many frames a picture lasts. Longer survives a lower bitrate.
-pub fn hold(fps: u8) -> u8 {
-    (f64::from(fps) * 0.267).round().max(1.0) as u8
+/// The intensity of every wave. Five waves over a video are as visible as the
+/// three of older versions when each is a little weaker.
+pub fn strength(intensity: u8, plain: bool) -> u8 {
+    if plain {
+        intensity
+    } else {
+        (f32::from(intensity) * 0.8).round().max(1.0) as u8
+    }
+}
+
+/// How many frames a picture lasts. Longer survives a lower bitrate, and takes
+/// hardly more bytes.
+pub fn hold(fps: u8, plain: bool) -> u8 {
+    let seconds = if plain { 0.267 } else { 0.467 };
+    (f64::from(fps) * seconds).round().max(1.0) as u8
 }
 
 /// The size for a video of `width` x `height`: one that websites keep.
@@ -262,9 +298,10 @@ struct Map {
     /// The places of the header bits, all copies one after the other, as
     /// (block, wave), and whether the bit is flipped there.
     header: Vec<(u32, u8, bool)>,
-    /// The other places, counted in waves.
-    data: Vec<u32>,
-    /// The place in the group of every bit of the code blocks.
+    /// Waves in a picture.
+    size: usize,
+    /// The place in the group of every bit of the code blocks, counted in
+    /// waves from the first picture.
     order: Vec<u32>,
 }
 
@@ -299,18 +336,16 @@ impl Map {
         let mut order: Vec<u32> = (0..(data.len() * GROUP) as u32).collect();
         Random::new(0x5bd1_e995).shuffle(&mut order);
         order.truncate(header.group_blocks() * BLOCK_BITS);
+        let size = free.len() as u32;
+        for place in &mut order {
+            let (picture, at) = (*place / data.len() as u32, *place as usize % data.len());
+            *place = picture * size + data[at];
+        }
         Self {
             header: places,
-            data,
+            size: free.len(),
             order,
         }
-    }
-
-    /// The picture in the group and the place in that picture.
-    fn place(&self, bit: usize) -> (usize, usize) {
-        let place = self.order[bit] as usize;
-        let picture = place / self.data.len();
-        (picture, self.data[place % self.data.len()] as usize)
     }
 }
 
@@ -321,20 +356,19 @@ fn draw_group(header: &Header, map: &Map, code: &Code, first: u32, data: &[u8]) 
         .zip(data.par_chunks(DATA_BYTES))
         .for_each(|(bits, data)| code.encode(data, bits));
     // Unused places also get noise, so that every picture looks the same.
-    let mut pictures: Vec<Vec<u8>> = (0..GROUP)
-        .map(|index| {
-            let noise = flips(0x7f4a_7c15 ^ index as u32);
-            noise
-                .take(header.blocks() * header.waves())
-                .map(u8::from)
-                .collect()
-        })
-        .collect();
-    for (bit, flip) in (0..bits.len()).zip(flips(0x9e37_79b9)) {
-        let (picture, place) = map.place(bit);
-        pictures[picture][place] = bits[bit] ^ u8::from(flip);
+    let mut pictures = vec![0; GROUP * map.size];
+    pictures
+        .par_chunks_mut(map.size)
+        .enumerate()
+        .for_each(|(index, picture)| {
+            for (bit, noise) in picture.iter_mut().zip(flips(0x7f4a_7c15 ^ index as u32)) {
+                *bit = u8::from(noise);
+            }
+        });
+    for ((bit, &place), flip) in bits.iter().zip(&map.order).zip(flips(0x9e37_79b9)) {
+        pictures[place as usize] = bit ^ u8::from(flip);
     }
-    for (index, picture) in (first..).zip(&mut pictures) {
+    for (index, picture) in (first..).zip(pictures.chunks_exact_mut(map.size)) {
         let text = header.write(index);
         for (chip, &(block, wave, flip)) in map.header.iter().enumerate() {
             let bit = chip % HEADER_BITS;
@@ -343,6 +377,9 @@ fn draw_group(header: &Header, map: &Map, code: &Code, first: u32, data: &[u8]) 
         }
     }
     pictures
+        .chunks_exact(map.size)
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 /// Draws a picture over a frame.
@@ -419,7 +456,7 @@ fn weigh(values: &mut [f32], waves: usize, step: f32, plain: bool) {
     let mut errors = values
         .par_chunks_mut(PART * waves)
         .map(|values| {
-            let mut errors = [0.0; PLAIN_WAVES];
+            let mut errors = [0.0; MOST];
             for values in values.chunks_exact_mut(waves) {
                 for (value, error) in values.iter_mut().zip(&mut errors) {
                     *value = certainty(*value / step, plain);
@@ -433,7 +470,7 @@ fn weigh(values: &mut [f32], waves: usize, step: f32, plain: bool) {
             errors
         })
         .reduce(
-            || [0.0; PLAIN_WAVES],
+            || [0.0; MOST],
             |a, b| std::array::from_fn(|wave| a[wave] + b[wave]),
         );
     let blocks = (values.len() / waves) as f32;
@@ -653,7 +690,9 @@ pub struct Reader {
     map: Map,
     code: Code,
     /// The certainties of the pictures of the current group, added up.
-    group: Vec<Vec<f32>>,
+    group: Vec<f32>,
+    /// Which bits of the code blocks are the other way around.
+    flips: Vec<bool>,
     /// The weighted certainties of the last frame, the picture that it shows,
     /// and whether that belongs to the next group.
     values: Vec<f32>,
@@ -676,6 +715,7 @@ impl Reader {
     pub fn new(pipe: Prefetch, header: Header, every: u8) -> Self {
         let places = header.blocks() * header.waves();
         let map = Map::new(&header);
+        let flips = flips(0x9e37_79b9).take(map.order.len()).collect();
         let (outgoing, incoming) = mpsc::sync_channel(3);
         let (spare, spares) = mpsc::channel();
         let measurer = Measurer {
@@ -693,7 +733,8 @@ impl Reader {
             spare,
             map,
             code: Code::new(),
-            group: vec![vec![0.0; places]; GROUP],
+            group: vec![0.0; places * GROUP],
+            flips,
             values: Vec::new(),
             picture: None,
             ahead: false,
@@ -715,9 +756,9 @@ impl Reader {
     }
 
     fn next_group(&mut self) -> io::Result<()> {
-        for picture in &mut self.group {
-            picture.fill(0.0);
-        }
+        self.group
+            .par_chunks_mut(1 << 16)
+            .for_each(|part| part.fill(0.0));
         let end = self.first + GROUP as u32;
         let mut waiting = std::mem::take(&mut self.ahead);
         loop {
@@ -727,7 +768,9 @@ impl Reader {
                     break;
                 }
                 if let Some(at) = picture.checked_sub(self.first) {
-                    let sums = self.group[at as usize].par_chunks_mut(1 << 14);
+                    let start = at as usize * self.map.size;
+                    let sums = &mut self.group[start..start + self.map.size];
+                    let sums = sums.par_chunks_mut(1 << 14);
                     sums.zip(self.values.par_chunks(1 << 14))
                         .for_each(|(sums, values)| {
                             for (sum, value) in sums.iter_mut().zip(values) {
@@ -759,9 +802,9 @@ impl Reader {
     }
 
     fn decode_group(&mut self) {
-        let flips: Vec<bool> = flips(0x9e37_79b9).take(self.map.order.len()).collect();
         self.buffer.resize(self.header.group_bytes(), 0);
-        let (map, group, code) = (&self.map, &self.group, &self.code);
+        let (order, flips) = (&self.map.order, &self.flips);
+        let (group, code) = (&self.group, &self.code);
         self.broken += self
             .buffer
             .par_chunks_mut(LANES * DATA_BYTES)
@@ -772,14 +815,11 @@ impl Reader {
                 let mut bits = vec![[1.0; LANES]; BLOCK_BITS];
                 for lane in 0..count {
                     let start = (index * LANES + lane) * BLOCK_BITS;
-                    for (bit, value) in bits.iter_mut().enumerate() {
-                        let (picture, place) = map.place(start + bit);
-                        let certainty = group[picture][place];
-                        value[lane] = if flips[start + bit] {
-                            -certainty
-                        } else {
-                            certainty
-                        };
+                    let places = order[start..][..BLOCK_BITS].iter();
+                    let places = places.zip(&flips[start..][..BLOCK_BITS]);
+                    for (value, (&place, &flip)) in bits.iter_mut().zip(places) {
+                        let certainty = group[place as usize];
+                        value[lane] = if flip { -certainty } else { certainty };
                     }
                 }
                 let mut data = [[0; DATA_BYTES]; LANES];
@@ -879,7 +919,7 @@ impl Frames {
     /// Draws a picture, which is frame `number` after the grey one.
     fn draw(&self, header: &Header, number: u32, bits: &[u8]) -> Vec<u8> {
         let (width, height) = (header.width, header.height);
-        let blocks = bits.as_chunks::<PLAIN_WAVES>().0;
+        let blocks = bits.as_chunks::<MOST>().0;
         match self {
             Self::H264 { quality, .. } => {
                 /// The order of the waves in H.264.
@@ -892,7 +932,7 @@ impl Frames {
             }
             Self::Vp9 { quality, .. } => {
                 /// The order of the waves in VP9, after the average.
-                const ORDER: [usize; PLAIN_WAVES] = [1, 0, 4, 2, 3];
+                const ORDER: [usize; MOST] = [1, 0, 4, 2, 3];
                 let columns = width.div_ceil(BLOCK);
                 let mut values = vec![0; columns * height.div_ceil(BLOCK) * AREA];
                 for (row, bits) in values
@@ -1087,17 +1127,17 @@ pub fn overlay<R: Read + Send>(
     let economy = Economy {
         fps: settings.fps,
         hold,
-        crf: overlay::QUALITY,
-        // Less than half of what the data takes. Websites keep even less.
-        limit: (size.0 * size.1) as u64 / 20,
-        // Websites cut a video at its key frames, which are four seconds apart.
-        interval: (u32::from(settings.fps) * 4).div_ceil(hold),
+        // The pattern hides what is missing.
+        crf: 60,
+        limit: 0,
+        level: header.level(),
+        // Every ten seconds, because key frames take most of the bytes.
+        interval: (u32::from(settings.fps) * 10).div_ceil(hold),
         pictures: header.pictures(),
-        meanings: 1 << header.waves(),
     };
     // Websites encode the sound again as well, and it takes as long as the
     // video, so it would be a quarter of the file at a higher quality.
-    let sound = settings.audio.then_some("96k");
+    let sound = settings.audio.then_some(SOUND);
     let (clean, muxer) = overlay::start(tools, path, size, &economy, sound, tmp.path(), dir)?;
     crate::details::runs_on_cpu();
     crate::details::show("Encoder", overlay::NAME);
@@ -1121,7 +1161,7 @@ pub fn overlay<R: Read + Send>(
         hold,
         |bits: &Vec<u8>, picture| {
             let aim = Bits { bits, count };
-            shape.draw(&picture.luma, &aim, picture.memo.as_ref())
+            shape.draw(&picture.luma, &aim)
         },
         |frames| Ok(progress.update(frames, 0)?),
         |send| {
@@ -1147,12 +1187,6 @@ impl Aim for Bits<'_> {
             *value = middle(*value, *bit == 1);
         }
     }
-
-    #[inline(always)]
-    fn meaning(&self, block: usize) -> Option<usize> {
-        let bits = &self.bits[block * self.count..][..self.count];
-        Some(bits.iter().fold(0, |sum, &bit| 2 * sum + usize::from(bit)))
-    }
 }
 
 /// Writes the Reed-Solomon stream as a video.
@@ -1170,7 +1204,7 @@ pub fn encode<R: Read + Send>(
         .background
         .map(|path| {
             let rate = format!("{}/{}", settings.fps, header.hold);
-            Background::start(tools, path, (width, height), &rate)
+            Background::start(tools, path, (width, height), &rate, header.level())
         })
         .transpose()?;
     let encoder = tools.select_encoder(settings.crf, &settings.preset)?;
@@ -1191,7 +1225,7 @@ pub fn encode<R: Read + Send>(
             cmd.args(["-stream_loop", "-1", "-i"])
                 .arg(local_path(path))
                 .args(["-map", "0:v", "-map", "1:a:0?", "-shortest"])
-                .args(["-c:a", "aac", "-b:a", "192k"]);
+                .args(["-c:a", "aac", "-b:a", SOUND]);
         }
     };
     let fps = settings.fps.to_string();
@@ -1319,6 +1353,7 @@ mod tests {
             width: 640,
             height: 360,
             plain,
+            waves: WAVES,
             intensity: 40,
             hold: 8,
             parity: 16,
@@ -1346,6 +1381,13 @@ mod tests {
             (header.height, hours)
         };
         assert_eq!(size(1_000_000).0, 1080);
+        let mut header = Header::usual(4_000_000, false).unwrap();
+        (header.width, header.height) = (1280, 720);
+        header.shorten(FPS);
+        assert_eq!(header.height, 720);
+        header.words *= 2;
+        header.shorten(FPS);
+        assert_eq!(header.height, 1080);
         assert_eq!(size(120_000_000).0, 1440);
         let (height, hours) = size(1 << 30);
         assert_eq!(height, 2160);

@@ -628,6 +628,26 @@ impl Coder {
         (self.low, self.range, self.waiting) = (low, range, waiting);
     }
 
+    /// A block of ones.
+    #[inline(always)]
+    fn put_ones(&mut self, ones: &Ones, values: &[i16], neighbours: usize) {
+        for (at, value) in values[1..=ONES].iter().enumerate() {
+            let step = if at == 0 { neighbours } else { at + 2 };
+            // One value adds at most 29 bits, seven for every answer.
+            if self.waiting >= 24 {
+                self.flush(3);
+            }
+            let step = ones.0[step][self.range as usize & 127][usize::from(*value < 0)];
+            let shift = step >> 8 & 0xff;
+            self.low = (self.low << shift) + (step >> 16);
+            self.waiting += shift as u32;
+            self.range = step as u32 & 0xff;
+        }
+        if self.waiting >= 40 {
+            self.flush(4);
+        }
+    }
+
     /// Moves `count` bytes to the output.
     #[inline(never)]
     fn flush(&mut self, count: u32) {
@@ -719,6 +739,108 @@ impl SmallSteps {
     }
 }
 
+/// The waves of a block over a video or over grey: the average brightness is
+/// zero, and the next values are all one or minus one.
+const ONES: usize = 5;
+
+#[inline(always)]
+fn are_ones(values: &[i16]) -> bool {
+    let Some((first, rest)) = values.split_first_chunk::<8>() else {
+        return false;
+    };
+    let mut wrong = 0;
+    for (value, one) in first.iter().zip(&Ones::BLOCK) {
+        wrong |= value.unsigned_abs() ^ one.unsigned_abs();
+    }
+    wrong == 0 && rest.iter().fold(0, |all, value| all | value) == 0
+}
+
+/// A block of ones, by how many of its neighbours are filled.
+struct Ones([[[u64; 2]; 128]; 3 + ONES - 1]);
+
+/// Writes down everything that a block says, to find out what `Ones` needs.
+#[derive(Default)]
+struct Recorder {
+    /// Everything up to and including the sign of a value. The rest comes
+    /// after the last one.
+    values: Vec<Vec<(usize, bool)>>,
+    rest: Vec<(usize, bool)>,
+}
+
+impl Sink for Recorder {
+    fn say(&mut self, chance: usize, bit: bool) {
+        self.rest.push((chance, bit));
+    }
+
+    fn say_large(&mut self, _: usize, _: usize, _: bool) {
+        unreachable!("the values are one");
+    }
+
+    fn say_fixed(&mut self, _: u8, _: bool) {
+        self.values.push(std::mem::take(&mut self.rest));
+    }
+
+    fn say_small(&mut self, _: &[i16], _: bool) {
+        unreachable!("only for blocks that end late");
+    }
+
+    fn say_ones(&mut self, values: &[i16], neighbours: usize) {
+        say_each(self, values, Ends::Early, neighbours);
+    }
+}
+
+impl Ones {
+    /// The values of such a block.
+    const BLOCK: [i16; AREA] = {
+        let mut out = [0; AREA];
+        let mut at = 1;
+        while at <= ONES {
+            out[at] = 1;
+            at += 1;
+        }
+        out
+    };
+
+    fn new(chances: &Chances) -> Self {
+        let mut out = [[[0; 2]; 128]; 3 + ONES - 1];
+        for neighbours in 0..3 {
+            let mut said = Recorder::default();
+            said.say_ones(&Self::BLOCK, neighbours);
+            for (index, value) in said.values.iter().enumerate() {
+                // Only the first value depends on the neighbours.
+                let step = if index == 0 { neighbours } else { index + 2 };
+                let rest = if index + 1 == ONES {
+                    &said.rest[..]
+                } else {
+                    &[]
+                };
+                for (range, steps) in (128..).zip(&mut out[step]) {
+                    for (sign, step) in steps.iter_mut().enumerate() {
+                        let mut coder = Coder {
+                            low: 0,
+                            range,
+                            waiting: 0,
+                            out: Vec::new(),
+                        };
+                        for &(chance, bit) in value {
+                            coder.put(chances[chance], bit);
+                        }
+                        coder.put(EVEN, sign == 1);
+                        for &(chance, bit) in rest {
+                            coder.put(chances[chance], bit);
+                        }
+                        debug_assert!(coder.out.is_empty());
+                        *step = coder.low << 16
+                            | u64::from(coder.waiting) << 8
+                            | u64::from(coder.range);
+                    }
+                }
+            }
+        }
+        Self(out)
+    }
+}
+
 /// Takes everything that a frame says, once to count it and once to write it.
 trait Sink {
     /// Something with a chance that the frame can choose.
@@ -730,12 +852,16 @@ trait Sink {
     /// Those have the same chances everywhere, which makes this much faster.
     /// `first` tells whether the first value was not zero.
     fn say_small(&mut self, values: &[i16], first: bool);
+    /// A block for which `are_ones` holds, next to some that are filled.
+    fn say_ones(&mut self, values: &[i16], neighbours: usize);
 }
 
 /// How often every answer occurs.
 struct Counts {
     chances: [[u32; 2]; CHANCES],
     large: [[[u32; 2]; 8]; 33],
+    /// Blocks of ones, by the number of filled neighbours.
+    ones: [u32; 3],
 }
 
 impl Counts {
@@ -743,7 +869,20 @@ impl Counts {
         Self {
             chances: [[0; 2]; CHANCES],
             large: [[[0; 2]; 8]; 33],
+            ones: [0; 3],
         }
+    }
+
+    /// Adds what the blocks of ones say.
+    fn settle(mut self) -> Self {
+        for (neighbours, times) in std::mem::take(&mut self.ones).into_iter().enumerate() {
+            let mut said = Recorder::default();
+            said.say_ones(&Ones::BLOCK, neighbours);
+            for (chance, bit) in said.values.concat().into_iter().chain(said.rest) {
+                self.chances[chance][usize::from(bit)] += times;
+            }
+        }
+        self
     }
 
     fn plus(mut self, other: &Self) -> Self {
@@ -842,12 +981,18 @@ impl Sink for Counts {
         self.chances[SMALL + 1][1] += some;
         self.chances[SMALL + 2][0] += some;
     }
+
+    #[inline(always)]
+    fn say_ones(&mut self, _: &[i16], neighbours: usize) {
+        self.ones[neighbours] += 1;
+    }
 }
 
 struct Writer<'a> {
     coder: Coder,
     chances: &'a Chances,
     steps: &'a SmallSteps,
+    ones: &'a Ones,
 }
 
 impl Sink for Writer<'_> {
@@ -870,6 +1015,11 @@ impl Sink for Writer<'_> {
     #[inline(always)]
     fn say_small(&mut self, values: &[i16], first: bool) {
         self.coder.put_small(self.steps, values, first);
+    }
+
+    #[inline(always)]
+    fn say_ones(&mut self, values: &[i16], neighbours: usize) {
+        self.coder.put_ones(self.ones, values, neighbours);
     }
 }
 
@@ -900,10 +1050,36 @@ fn is_small(group: usize) -> bool {
     group >= SMALL_GROUP && (group < 9 || group % 6 == 3 || group % 6 == 4)
 }
 
+/// The place of the last value that is not zero.
+#[inline(always)]
+fn last(values: &[i16]) -> Option<usize> {
+    let mut end = values.len();
+    // Most blocks end with many zeros, so eight at once.
+    while end >= 8
+        && values[end - 8..end]
+            .iter()
+            .fold(0, |all, value| all | value)
+            == 0
+    {
+        end -= 8;
+    }
+    values[..end].iter().rposition(|&value| value != 0)
+}
+
 /// Says the values of a block, which are in the order of `SCAN`.
 #[inline(always)]
 fn say_values<S: Sink>(sink: &mut S, values: &[i16], ends: Ends, neighbours: usize) {
-    let last = values.iter().rposition(|&value| value != 0);
+    if ends == Ends::Early && are_ones(values) {
+        sink.say_ones(values, neighbours);
+    } else {
+        say_each(sink, values, ends, neighbours);
+    }
+}
+
+/// The same, value by value.
+#[inline(always)]
+fn say_each<S: Sink>(sink: &mut S, values: &[i16], ends: Ends, neighbours: usize) {
+    let last = last(values);
     if ends == Ends::Alike
         && last.is_some()
         && values[1..].iter().all(|value| value.unsigned_abs() <= 1)
@@ -1479,7 +1655,7 @@ pub fn overlay(picture: &Picture) -> Vec<u8> {
     let tiles = Tiles::new(picture.width, picture.height);
     let mut counts = (0..tiles.count())
         .into_par_iter()
-        .map(|tile| Tile::say(Counts::new(), picture, tiles, tile))
+        .map(|tile| Tile::say(Counts::new(), picture, tiles, tile).settle())
         .reduce(Counts::new, |a, b| a.plus(&b));
     let alike = (0..33).filter(|&group| (picture.ends == Ends::Alike) && is_small(group));
     for group in alike.clone().skip(1) {
@@ -1490,6 +1666,7 @@ pub fn overlay(picture: &Picture) -> Vec<u8> {
         chances.copy_within(SMALL..SMALL + 3, VALUES + 3 * group);
     }
     let steps = SmallSteps::new([0, 1, 2].map(|at| chances[SMALL + at]));
+    let ones = Ones::new(&chances);
     let coded: Vec<Vec<u8>> = (0..tiles.count())
         .into_par_iter()
         .map(|tile| {
@@ -1497,6 +1674,7 @@ pub fn overlay(picture: &Picture) -> Vec<u8> {
                 coder: Coder::new(),
                 chances: &chances,
                 steps: &steps,
+                ones: &ones,
             };
             Tile::say(writer, picture, tiles, tile).coder.finish()
         })

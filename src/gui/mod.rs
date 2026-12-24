@@ -458,7 +458,7 @@ struct Create {
 fn online_estimate(size: u64, plain: bool, h264: bool) -> Option<(String, bool)> {
     let header = Header::usual(size, plain).ok()?;
     let seconds = header.frames().div_ceil(u64::from(online::FPS));
-    let factor = if plain { 2.4 } else { 8.0 } * if h264 { 2.0 } else { 1.0 };
+    let factor = if plain { 2.4 } else { 4.0 } * if h264 { 2.0 } else { 1.0 };
     let about = format!(
         "This file: up to {} of video and {}.",
         human_duration(seconds),
@@ -846,7 +846,7 @@ impl App {
                             "For small files: every MB takes about half a minute of video and 2.5 MB."
                         }
                         Style::Stealth => {
-                            "For small files: every MB takes about 50 seconds of 1080p video and 9 MB. The background moves about 4 times per second."
+                            "For small files: every MB takes about 50 seconds of 1080p video and 4 MB. The background moves about 2 times per second."
                         }
                     },
                 );
@@ -1294,7 +1294,7 @@ mod tests {
     #[test]
     fn the_window_warns_before_making_a_very_long_video() {
         let (text, warn) = online_estimate(1_000_000, false, false).unwrap();
-        assert!(!warn && text.contains("50s"), "{text}");
+        assert!(!warn && text.contains("53s"), "{text}");
         let (text, warn) = online_estimate(1 << 30, false, false).unwrap();
         assert!(
             warn && text.contains("3h") && text.contains("without it"),
