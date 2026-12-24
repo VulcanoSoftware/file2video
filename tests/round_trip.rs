@@ -1410,7 +1410,7 @@ fn optimise_measures_stealth_per_background_and_layer() {
         (count("measured = "), count("stealth = "))
     };
     assert_eq!(rows(), (0, 6));
-    success(cli(
+    let output = cli(
         dir,
         &[
             "benchmark",
@@ -1419,8 +1419,12 @@ fn optimise_measures_stealth_per_background_and_layer() {
             "off",
             "--preset",
             "ultrafast",
+            "--json",
         ],
-    ));
+    );
+    let answer = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(answer.starts_with("{\"ok\":true") && answer.lines().count() == 1);
+    success(output);
     assert_eq!(rows(), (4, 6));
 }
 
@@ -1532,6 +1536,23 @@ fn the_log_never_changes_a_file_of_the_job() {
         assert!(!output.status.success(), "{other}");
         assert_eq!(fs::read(dir.join(other)).unwrap(), before, "{other}");
     }
+    // Nor a file in a folder.
+    fs::create_dir_all(dir.join("album/sub")).unwrap();
+    fs::write(dir.join("album/sub/a.txt"), b"words").unwrap();
+    fs::hard_link(dir.join("album/sub/a.txt"), dir.join("run.log")).unwrap();
+    for log in ["album/sub/a.txt", "album/new.txt", "run.log"] {
+        let log = format!("--log={log}");
+        for command in [
+            &["encode", "album", "out.mp4", "--no-password"][..],
+            &["estimate", "album"],
+            &["verify", "out.mp4", "--original", "album"],
+        ] {
+            let text = failure(cli(dir, &[command, &[&log]].concat()));
+            assert!(text.contains("one of the files of this job"), "{text}");
+        }
+    }
+    assert_eq!(fs::read(dir.join("run.log")).unwrap(), b"words");
+    assert!(!dir.join("album/new.txt").exists());
     // Nor the file that the job makes, whether it exists already or not.
     #[cfg(unix)]
     std::os::unix::fs::symlink("new.mp4", dir.join("new.txt")).unwrap();
@@ -2485,4 +2506,59 @@ fn photos_take_less_room_and_do_not_change() {
     assert!(tree(&dir.join("out/album")) == original);
     let output = cli(dir, &["view", "all.mp4", "b.jpg", password[0], password[1]]);
     assert!(output.stdout == photo);
+}
+
+#[test]
+fn an_estimate_of_the_current_folder_works() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("a.txt"), "words").unwrap();
+    success(cli(temp.path(), &["estimate", "."]));
+    let text = failure(cli(
+        temp.path(),
+        &["encode", ".", "out.mp4", "--no-password"],
+    ));
+    assert!(text.contains("cannot go inside"), "{text}");
+}
+
+#[test]
+fn an_earlier_video_that_is_wrong_is_made_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(30_000_000);
+    fs::write(dir.join("a.bin"), &data).unwrap();
+    let encode = [
+        "encode",
+        "a.bin",
+        "a.mp4",
+        "--no-password",
+        "--split",
+        "1MB",
+    ];
+    // Stop the job when the first video is ready.
+    let resume = dir.join("a.mp4.file2video-resume");
+    let ready = || fs::read_to_string(&resume).is_ok_and(|text| text.contains("\ndone"));
+    let mut child = worker(dir, &encode);
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    while !ready() && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ready(), "it was too fast for this test");
+    let first = dir.join("a.part01of29.mp4");
+    let good = fs::read(&first).unwrap();
+    let mut wrong = good.clone();
+    let middle = wrong.len() / 2;
+    wrong[middle..middle + 50_000].fill(0);
+    fs::write(&first, &wrong).unwrap();
+    let verify = [&encode[..], &["--verify"]].concat();
+    let text = failure(cli(dir, &verify));
+    assert!(text.contains("does not give the file back"), "{text}");
+    // It is still there, for whoever wants to look at it.
+    assert!(fs::read(&first).unwrap() == wrong);
+    fs::remove_file(&first).unwrap();
+    success(cli(dir, &verify));
+    success(cli(dir, &["decode", "a.part01of29.mp4", "back.bin"]));
+    assert!(fs::read(dir.join("back.bin")).unwrap() == data);
 }

@@ -148,6 +148,10 @@ pub fn stderr(text: Arguments) {
 
 /// What `println!` does in this crate.
 pub fn stdout(text: Arguments) {
+    // The answer for a script has to be the only thing there.
+    if crate::report::active() {
+        return stderr(text);
+    }
     let text = text.to_string();
     let _ = writeln!(std::io::stdout(), "{text}");
     write(&text);

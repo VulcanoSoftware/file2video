@@ -737,11 +737,11 @@ impl Create {
     /// Forgets an earlier job for this video.
     fn start_over(&mut self) {
         let Some(output) = &self.output else { return };
-        if self.unfinished.is_some() {
+        let journal = journal::path_for(output);
+        let stays = std::fs::remove_file(&journal).is_err() && journal.exists();
+        if self.unfinished.is_some() || stays {
             let stem = output.file_stem().unwrap_or_default().to_string_lossy();
             self.output = Some(output.with_file_name(format!("{stem} (new).mp4")));
-        } else {
-            let _ = std::fs::remove_file(journal::path_for(output));
         }
         self.find_output();
     }
@@ -2876,6 +2876,13 @@ mod tests {
         app.create.start_over();
         assert!(!app.create.partial && !journal.exists());
         assert_eq!(app.create.output, Some(dir.join("notes.mp4")));
+        // Another name is needed when the old job cannot go away.
+        fs::create_dir(&journal).unwrap();
+        app.create.find_output();
+        assert!(app.create.partial);
+        app.create.start_over();
+        assert!(!app.create.partial);
+        assert_eq!(app.create.output, Some(dir.join("notes (new).mp4")));
     }
 
     #[cfg(unix)]

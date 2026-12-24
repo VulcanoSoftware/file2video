@@ -78,7 +78,7 @@ impl Source<'_> {
     /// The size, and something that changes when the files change.
     pub fn state(&self) -> Result<(u64, u128)> {
         if let Some(package) = self.package {
-            return Ok((package.size, package.state()));
+            return Ok((package.size, package.state()?));
         }
         let modified = fs::metadata(self.path)?
             .modified()

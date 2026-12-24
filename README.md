@@ -424,7 +424,7 @@ Checks whether every GPU can encode and offers to install the driver it needs. S
 
 ### Use in scripts
 
-With `--json`, the standard output has exactly one line with one JSON object, also after a failure. Messages and progress still go to the standard error, and the exit code is 0 only when `ok` is true.
+With `--json`, the standard output has exactly one line with one JSON object, also after a failure. Only a command line with a mistake in it gives no JSON: that is explained on the standard error, with exit code 2. Messages and progress still go to the standard error, and the exit code is 0 only when `ok` is true.
 
 ```sh
 ./file2video encode photos photos.mp4 --no-password --verify --json 2>/dev/null

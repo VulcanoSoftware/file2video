@@ -218,9 +218,10 @@ pub fn set_bytes(bytes: u64) {
 
 /// Leaves out the time that somebody spent typing a password, or during which
 /// the job stood still.
-pub fn pause(waited: Duration) {
+pub fn pause(since: Instant) {
     if let Some(run) = &mut *run() {
-        run.started += waited;
+        // The run may have begun during the pause.
+        run.started += since.max(run.started).elapsed();
         run.recent.clear();
     }
 }
@@ -564,6 +565,19 @@ mod tests {
         );
         // A job that takes no time at all must not show "inf".
         assert!(!rate(5, 0.0).contains("inf"));
+    }
+
+    #[test]
+    fn a_pause_from_before_a_run_does_not_count() {
+        let hour = Duration::from_secs(3600);
+        let Some(before) = Instant::now().checked_sub(hour) else {
+            return;
+        };
+        begin(None);
+        pause(before);
+        // Other tests may have replaced the run, but never one from the future.
+        let started = run().as_ref().map(|run| run.started);
+        assert!(started.is_none_or(|started| started <= Instant::now()));
     }
 
     #[test]

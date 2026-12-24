@@ -1,9 +1,11 @@
 //! The result of a job as JSON (`--json`), for scripts.
 //!
 //! The answer is one object on the standard output, also after a failure.
+//! Only a command that is written wrong gets no answer there.
 //! Everything that people read goes to the standard error, as always.
 
-use std::fmt::{self, Display, Formatter, Write};
+use std::fmt::{self, Display, Formatter, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -144,7 +146,9 @@ pub fn finish(error: Option<&str>) {
         all.push(("error", error.into()));
     }
     all.append(&mut fields());
-    println!("{}", Value::Object(all));
+    let answer = Value::Object(all).to_string();
+    let _ = writeln!(io::stdout(), "{answer}");
+    crate::log::note(format_args!("{answer}"));
 }
 
 #[cfg(test)]

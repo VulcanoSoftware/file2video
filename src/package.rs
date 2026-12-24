@@ -124,10 +124,23 @@ impl Package {
         })
     }
 
-    /// Changes when any file is added, removed or changed.
-    pub fn state(&self) -> u128 {
-        let hash = Sha256::digest(&self.list);
-        u128::from_be_bytes(hash[..16].try_into().unwrap())
+    /// Changes when any file is added, removed or changed, also after the
+    /// list was made.
+    pub fn state(&self) -> Result<u128> {
+        let mut hash = Sha256::new_with_prefix(&self.list);
+        for (item, source) in self.items.iter().zip(&self.sources) {
+            if item.folder {
+                continue;
+            }
+            let about = fs::metadata(source)
+                .with_context(|| format!("could not read {}", source.display()))?;
+            let modified = about.modified().ok();
+            let age = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            hash.update(about.len().to_be_bytes());
+            hash.update(age.map_or(0, |age| age.as_nanos()).to_be_bytes());
+        }
+        let hash = hash.finalize();
+        Ok(u128::from_be_bytes(hash[..16].try_into().unwrap()))
     }
 
     /// The part of the list that says nothing about the contents.

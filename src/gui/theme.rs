@@ -82,10 +82,13 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a / b).max(b / a)
 }
 
+/// The least contrast for text of this size (WCAG AA).
+const READABLE: f32 = 4.5;
+
 /// Black or white, whichever is easier to read on `background`.
 fn ink(background: Color32) -> Color32 {
     let white = contrast(Color32::WHITE, background);
-    if white >= 4.0 || white > contrast(Color32::BLACK, background) {
+    if white >= READABLE || white > contrast(Color32::BLACK, background) {
         Color32::WHITE
     } else {
         Color32::BLACK
@@ -147,27 +150,39 @@ impl Palette {
 
     /// Everything else follows from the background.
     fn on(panel: Color32) -> Self {
-        let text = ink(panel);
-        let dark = text == Color32::WHITE;
-        let step = |part| mix(panel, text, part);
+        let ink = ink(panel);
+        let dark = ink == Color32::WHITE;
+        let away = if dark { Color32::BLACK } else { Color32::WHITE };
+        let step = |part| mix(panel, ink, part);
+        let soft = step(0.9);
+        let text = if contrast(soft, panel) >= 7.0 {
+            soft
+        } else {
+            ink
+        };
+        // Closer to the text, unless that makes it hard to read.
+        let under = |part| match step(part) {
+            near if contrast(text, near) >= READABLE => near,
+            _ => mix(panel, away, part),
+        };
         Self {
             dark,
             panel,
             card: if dark {
-                step(0.06)
+                under(0.06)
             } else {
                 mix(panel, Color32::WHITE, 0.6)
             },
             outline: step(0.2),
-            text: step(0.9),
+            text,
             field: if dark {
                 mix(panel, Color32::BLACK, 0.4)
             } else {
-                step(0.04)
+                under(0.04)
             },
-            button: step(0.14),
-            strong_button: step(0.22),
-            hovered: step(0.2),
+            button: under(0.14),
+            strong_button: under(0.22),
+            hovered: under(0.2),
         }
     }
 
@@ -195,13 +210,15 @@ impl Palette {
         } else {
             egui::Visuals::light()
         };
+        let weak = mix(self.card, self.text, 0.65);
+        visuals.weak_text_color = Some(visible(weak, self.card, READABLE));
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.card;
         visuals.window_stroke.color = self.outline;
         visuals.extreme_bg_color = self.field;
         visuals.selection.bg_fill = accent;
         visuals.selection.stroke = Stroke::new(1.0, ink(accent));
-        visuals.hyperlink_color = visible(accent, self.card, 4.5);
+        visuals.hyperlink_color = visible(accent, self.card, READABLE);
         for widget in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,
@@ -335,17 +352,24 @@ mod tests {
 
     #[test]
     fn text_can_be_read_with_every_choice() {
-        let steps = [0, 51, 102, 128, 153, 204, 255];
+        let steps = [0, 51, 102, 112, 120, 128, 153, 204, 255];
         for r in steps {
             for g in steps {
                 for b in steps {
                     let color = Color32::from_rgb(r, g, b);
                     let own = Palette::on(color);
-                    for behind in [own.panel, own.card, own.field] {
+                    for behind in [
+                        own.panel,
+                        own.card,
+                        own.field,
+                        own.button,
+                        own.strong_button,
+                        own.hovered,
+                    ] {
                         let ratio = contrast(own.text, behind);
-                        assert!(ratio >= 3.0, "{color:?} {behind:?}: {ratio}");
+                        assert!(ratio >= READABLE, "{color:?} {behind:?}: {ratio}");
                     }
-                    assert!(contrast(ink(color), color) >= 4.0);
+                    assert!(contrast(ink(color), color) >= READABLE);
                     for card in [own.card, Palette::light().card, Palette::dark().card] {
                         assert!(contrast(visible(color, card, 3.0), card) >= 3.0);
                     }

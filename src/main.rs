@@ -2080,9 +2080,15 @@ impl Restoring<'_> {
         if single.is_none() {
             open_folder(from)?;
         }
-        fs::rename(from, &destination)
-            .with_context(|| format!("could not publish {}", destination.display()))?;
-        if single.is_none() {
+        let failed = || format!("could not publish {}", destination.display());
+        if single.is_some() {
+            // Never replaces a file that appeared in the meantime.
+            tempfile::TempPath::try_from_path(from)?
+                .persist_noclobber(&destination)
+                .with_context(failed)?;
+        } else {
+            // This can only replace a folder that is empty.
+            fs::rename(from, &destination).with_context(failed)?;
             // It has another name now, so there is nothing to clean up.
             let _ = folder.keep();
         }
@@ -2417,7 +2423,7 @@ fn decrypt_staged<R: ecc::Reread + Send>(
     } else {
         Zeroizing::default()
     };
-    details::pause(asked.elapsed());
+    details::pause(asked);
     let dir = job.dir();
     let looking = match &job.goal {
         Goal::Look { eye, .. } => Some(eye.clone()),
@@ -2647,7 +2653,7 @@ fn destination_for(
 }
 
 fn estimate(tools: &video::Tools, inputs: &[PathBuf], options: Encoding, ctx: &Ctx) -> Result<()> {
-    let package = package::from(inputs, Path::new("files.mp4"))?;
+    let package = package::from(inputs, Path::new(""))?;
     let source = Source {
         path: &inputs[0],
         package: package.as_ref(),
@@ -3025,6 +3031,15 @@ fn calibration_from(fingerprint: String, rows: &[Row], saved: &Path) -> Calibrat
     calibration
 }
 
+fn show_checked() {
+    eprintln!("Checked: the video gives exactly the same bytes back.");
+    details::fact(
+        Group::Result,
+        "Checked",
+        "read back, every byte is the same as in your file",
+    );
+}
+
 fn benchmark(
     tools: &video::Tools,
     input: Option<PathBuf>,
@@ -3287,21 +3302,51 @@ fn log_is_in_the_way(cli: &Cli, log: &Path) -> Result<bool> {
     if files(cli).into_iter().any(|file| same_file(file, log)) {
         return Ok(true);
     }
-    Ok(match &cli.command {
+    let (folders, videos) = match &cli.command {
         Operation::Encode { inputs, .. } | Operation::Estimate { inputs, .. } => {
-            let log = destination(log);
-            inputs.iter().filter(|input| input.is_dir()).any(|input| {
-                let folder = fs::canonicalize(input).ok();
-                log.as_ref()
-                    .zip(folder)
-                    .is_some_and(|(log, folder)| log.starts_with(folder))
-            })
+            (inputs.as_slice(), Vec::new())
         }
-        Operation::Decode { inputs, .. } | Operation::Verify { inputs, .. } => {
-            let videos = parts::videos(inputs)?;
-            videos.iter().any(|video| same_file(video, log))
+        Operation::Decode { inputs, .. } => (&[][..], parts::videos(inputs)?),
+        Operation::Verify {
+            inputs, original, ..
+        } => (original.as_slice(), parts::videos(inputs)?),
+        _ => return Ok(false),
+    };
+    let place = destination(log);
+    Ok(videos.iter().any(|video| same_file(video, log))
+        || folders
+            .iter()
+            .filter(|folder| folder.is_dir())
+            .any(|folder| {
+                let whole = fs::canonicalize(folder).ok();
+                let inside = place
+                    .as_ref()
+                    .zip(whole)
+                    .is_some_and(|(place, folder)| place.starts_with(folder));
+                inside || has_other_names(log) && is_in_folder(log, folder)
+            }))
+}
+
+/// Whether the same file may also be somewhere else, with a hard link.
+fn has_other_names(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(file).is_ok_and(|file| file.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    file.exists()
+}
+
+fn is_in_folder(file: &Path, folder: &Path) -> bool {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => is_in_folder(file, &path),
+            Ok(kind) if kind.is_file() => same_file(&path, file),
+            _ => false,
         }
-        _ => false,
     })
 }
 
@@ -3650,7 +3695,18 @@ impl Making<'_> {
                 if path.exists() {
                     worker::send("done", &[&path.display()]);
                     if verify && !plan.is_checked(index) {
-                        self.read_back(source, &path)?;
+                        details::step("Reading the video back");
+                        if let Err(error) = self.verify(source, &path) {
+                            if worker::cancelled() {
+                                return Err(error);
+                            }
+                            plan.forget(index)?;
+                            return Err(error.context(format!(
+                                "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
+                                path.display()
+                            )));
+                        }
+                        show_checked();
                         plan.done(index, true)?;
                     }
                     self.tell(source, &path, None, verify)?;
@@ -3734,12 +3790,7 @@ impl Making<'_> {
                 "the new video does not give the file back, and was removed; keep the file",
             ));
         }
-        eprintln!("Checked: the video gives exactly the same bytes back.");
-        details::fact(
-            Group::Result,
-            "Checked",
-            "read back, every byte is the same as in your file",
-        );
+        show_checked();
         Ok(())
     }
 

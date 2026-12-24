@@ -60,16 +60,19 @@ pub fn make(job: &Making, output: &Path) -> Result<()> {
         ctx: &quiet,
         ..*job
     };
+    // The video may have more pictures in a second than the preview.
+    let fps = job.settings.fps.or(job.ctx.config.fps).unwrap_or(0);
+    let enough = COUNT * usize::from(fps).max(RATE) / RATE;
     // How much fits in a second depends on everything that was chosen.
     let mut size = 20_000;
     for _ in 0..3 {
         crate::generate_bytes(&data, size)?;
         let _ = fs::remove_file(&video);
         let frames = making.one(data.as_path().into(), &video)?;
-        if frames >= COUNT as u64 {
+        if frames >= enough as u64 {
             break;
         }
-        size = size * (COUNT as u64 + 2) / frames.max(1);
+        size = size * (enough as u64 + 2) / frames.max(1);
     }
 
     let (width, height) = job.tools.dimensions(&video)?;
@@ -104,7 +107,7 @@ fn piece(
         .args([
             "-vf",
             &format!(
-                "scale={width}:{height}:flags=bicubic,crop={}:{},format=rgb24",
+                "fps={RATE},scale={width}:{height}:flags=bicubic,crop={}:{},format=rgb24",
                 shown.0, shown.1
             ),
         ])

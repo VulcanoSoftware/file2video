@@ -46,6 +46,8 @@ struct End {
     offset: u64,
     /// Pictures in the file.
     count: usize,
+    /// How many of the earlier pictures are still in their place.
+    kept: usize,
     synced: Instant,
     /// Writing failed, for example because the disk is full.
     broken: bool,
@@ -105,6 +107,7 @@ impl Journal {
         let end = End {
             offset,
             count: records.len(),
+            kept: records.len(),
             synced: Instant::now(),
             broken: false,
         };
@@ -157,6 +160,7 @@ impl Journal {
             let end = End {
                 offset: start.len() as u64,
                 count: 0,
+                kept: 0,
                 synced: Instant::now(),
                 broken: false,
             };
@@ -197,8 +201,9 @@ impl Journal {
 
     /// A picture of the earlier job, if it has the same background.
     pub fn get(&self, number: usize, below: &[u8]) -> Option<Vec<u8>> {
-        let record = self
-            .records
+        // Others took the place of the rest.
+        let kept = self.lock().kept;
+        let record = self.records[..kept]
             .get(number)
             .filter(|record| record.below == below.len())?;
         let mut data = vec![0; record.length];
@@ -210,13 +215,13 @@ impl Journal {
     /// that are there already stay, until one is different.
     pub fn put(&self, number: usize, data: &[u8], below: usize, old: bool) {
         let mut end = self.lock();
-        if end.broken || old {
+        if end.broken || old && number < end.kept {
             return;
         }
         let mut write = || -> io::Result<()> {
             if number < end.count {
                 end.offset = self.records[number].offset - HEAD as u64;
-                end.count = number;
+                (end.count, end.kept) = (number, number);
                 self.file.set_len(end.offset)?;
             }
             let mut record = Vec::with_capacity(HEAD + data.len());
@@ -342,6 +347,21 @@ mod tests {
         assert_eq!(journal.records.len(), 3);
         assert_eq!(journal.get(0, b"one").unwrap(), b"onedata");
         assert_eq!(journal.get(2, b"THR").unwrap(), b"THRnew");
+        // One picture could not be read, but the one behind it could.
+        journal.put(1, b"TWOagain", 3, false);
+        assert!(journal.get(2, b"").is_none());
+        journal.put(2, b"THRnew", 3, true);
+        journal.put(3, b"FOUr", 3, false);
+        drop(journal);
+        let journal = Journal::find(&output, "same")?.unwrap();
+        for (number, data) in [&b"onedata"[..], b"TWOagain", b"THRnew", b"FOUr"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(journal.get(number, &data[..3]).unwrap(), *data);
+        }
+        journal.put(1, b"TWOnew", 3, false);
+        journal.put(2, b"THRnew", 3, true);
         drop(journal);
         // Damage in the middle ends it there.
         let mut data = fs::read(&path)?;

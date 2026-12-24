@@ -67,7 +67,7 @@ pub fn attach() -> Result<()> {
                 }
                 "continue" => {
                     if let Some(since) = paused.take() {
-                        crate::details::pause(since.elapsed());
+                        crate::details::pause(since);
                     }
                     PAUSED.store(false, Ordering::Relaxed);
                 }

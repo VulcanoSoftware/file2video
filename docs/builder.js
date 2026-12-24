@@ -449,13 +449,20 @@
     return Math.max(1, Math.ceil((bNum("b-source-size") || 0) / each));
   }
 
+  // The list of files in a folder counts too, and only the encoder knows how
+  // long that is. A name without an ending is a folder, except when the file
+  // was chosen.
+  function isFolder() {
+    return !sourceFile && /^[^.]+$/.test(bVal("b-source-name").replace(/[\\/]+$/, "").replace(/^.*[\\/]/, "") || "a.b");
+  }
+
   function renderCommand() {
     const split = bVal("b-split") === "youtube" && !bEl("b-online").checked ? "" : bVal("b-split");
     const parts = ["file2video", "encode"];
     const src = sourceFile ? sourceFile.name : (bVal("b-source-name") || "input.bin");
     let out = bVal("b-output");
     if (!out) {
-      const base = src.replace(/\.[^.\/\\]+$/, "");
+      const base = src.replace(/[\\/]+$/, "").replace(/\.[^.\/\\]+$/, "");
       out = (base || "output") + ".mp4";
     }
     parts.push(quoteArg(src), quoteArg(out));
@@ -499,15 +506,16 @@
       parts.push("--password", quoteArg(bVal("b-password")));
     }
     // The other parts are found when they are next to the first one.
-    const count = split && split !== "youtube" ? partCount(split) : 1;
+    const unknown = split && (split === "youtube" || isFolder());
+    const count = split && !unknown ? partCount(split) : 1;
     const dot = out.lastIndexOf(".");
     const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
     const number = "1".padStart(String(count).length, "0");
     const video = count > 1 ? out.slice(0, end) + ".part" + number + "of" + count + out.slice(end) : out;
     const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
-    // Nobody knows beforehand how many videos YouTube needs, so there is no
-    // command that works as it is.
-    const decode = split === "youtube"
+    // Nobody knows beforehand how many videos YouTube or a folder needs, so
+    // there is no command that works as it is.
+    const decode = unknown
       ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
         + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password
       : "file2video decode " + quoteArg(video) + " " + quoteArg(src) + password;

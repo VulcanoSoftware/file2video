@@ -489,6 +489,15 @@ impl<'a> Plan<'a> {
         self.saved.done.get(&index).is_some_and(|done| done.checked)
     }
 
+    /// The video of this part is not good after all.
+    pub fn forget(&mut self, index: u32) -> Result<()> {
+        self.saved.done.remove(&index);
+        match &self.resume {
+            Some(resume) => self.saved.store(resume),
+            None => Ok(()),
+        }
+    }
+
     /// Remembers that a video is ready, and whether it was read back.
     pub fn done(&mut self, index: u32, checked: bool) -> Result<()> {
         let Some(resume) = &self.resume else {
@@ -720,6 +729,32 @@ mod tests {
         fs::write(resume_path(&dir.join("c.mp4")), "")?;
         assert_eq!(free_output(&dir.join("c.mp4")), dir.join("c.mp4"));
         assert_eq!(videos(&[dir.join(names[2])])?, [dir.join(names[2])]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_that_changes_between_two_videos_is_noticed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("album");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("a"), [7; 2500])?;
+        let output = temp.path().join("out.mp4");
+        let package = crate::package::from(std::slice::from_ref(&folder), &output)?;
+        let source = Source {
+            package: package.as_ref(),
+            ..folder.as_path().into()
+        };
+        let split = Some((Split::Size(1024), 1024));
+        let mut plan = Plan::new(source, &output, split, None)?;
+        plan.done(0, true)?;
+        // A video that turned out to be wrong is made again.
+        plan.forget(0)?;
+        assert!(!Plan::new(source, &output, split, None)?.is_done(0));
+        plan.done(0, true)?;
+        let file = OpenOptions::new().write(true).open(folder.join("a"))?;
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let error = plan.done(1, true).unwrap_err();
+        assert!(error.to_string().contains("changed while"), "{error:#}");
         Ok(())
     }
 
