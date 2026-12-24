@@ -1047,7 +1047,7 @@ mod tests {
     use std::process::Command;
 
     /// The brightness of a video that FFmpeg reads.
-    fn read(packets: &[Vec<u8>], (width, height): (usize, usize)) -> Vec<u8> {
+    fn read(packets: &[Vec<u8>], (width, height): (usize, usize)) -> Result<Vec<u8>> {
         let mut data = ivf_head((width, height), 30).unwrap();
         for (packet, time) in packets.iter().zip(0u64..) {
             data.extend_from_slice(&(packet.len() as u32).to_le_bytes());
@@ -1068,9 +1068,14 @@ mod tests {
                 "-",
             ])
             .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
-        output.stdout
+            .context("could not run FFmpeg")?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success() && said.is_empty(),
+            "FFmpeg: {}, {said:?}",
+            output.status
+        );
+        Ok(output.stdout)
     }
 
     #[test]
@@ -1185,12 +1190,17 @@ mod tests {
     }
 
     /// Compares what FFmpeg makes of a frame over grey with what is expected.
-    fn check(size: (usize, usize), luma: &[u8], intensity: i16) {
+    /// Gives the first difference.
+    fn check(size: (usize, usize), luma: &[u8], intensity: i16) -> Result<()> {
         let shape = Grid::thirds(size.0, size.1, intensity).unwrap().shape();
         let (values, parts) = shape.values(luma, &Thirds);
         let data = shape.draw(luma, &Thirds);
-        let seen = read(&[vp9::bundle(&[&vp9::grey(size.0, size.1), &data])], size);
-        assert_eq!(seen.len(), luma.len());
+        let seen = read(&[vp9::bundle(&[&vp9::grey(size.0, size.1), &data])], size)?;
+        ensure!(
+            seen.len() == luma.len(),
+            "{size:?}, {intensity}: {} pixels",
+            seen.len()
+        );
         let across = size.0.div_ceil(BLOCK);
         for (block, coded) in values.as_chunks::<AREA>().0.iter().enumerate() {
             let mut values = [0; AREA];
@@ -1204,19 +1214,24 @@ mod tests {
                 let (x, y) = (column + at % BLOCK, row + at / BLOCK);
                 if x < size.0 && y < size.1 {
                     let seen = f32::from(seen[y * size.0 + x]);
-                    assert_eq!(seen, *pixel, "{size:?}, {intensity}, block {block}");
+                    ensure!(
+                        seen == *pixel,
+                        "{size:?}, {intensity}, block {block}: {seen} is not {pixel}"
+                    );
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
     fn decoders_make_exactly_the_same_pixels() {
-        check((200, 104), &vec![128; 200 * 104], 40);
+        check((200, 104), &vec![128; 200 * 104], 40).unwrap();
         // Hard edges need large values and several qualities, and every size
         // is divided in another way.
         let sizes = (0..18).map(|at| (330 + 26 * at, 290 + 14 * (at * 5 % 18)));
-        sizes.collect::<Vec<_>>().into_par_iter().for_each(|size| {
+        // The message of a panic on another thread can get lost, so give it back.
+        let check_all = |size: (usize, usize)| -> Result<()> {
             let mut random = 7u32;
             let luma: Vec<u8> = (0..size.0 * size.1)
                 .map(|at| {
@@ -1230,8 +1245,11 @@ mod tests {
                 })
                 .collect();
             for intensity in [5, 12, 40] {
-                check(size, &luma, intensity);
+                check(size, &luma, intensity)?;
             }
-        });
+            Ok(())
+        };
+        let sizes: Vec<_> = sizes.collect();
+        sizes.into_par_iter().try_for_each(check_all).unwrap();
     }
 }
