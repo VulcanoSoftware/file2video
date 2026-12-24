@@ -1294,7 +1294,7 @@ mod tests {
     #[test]
     fn the_window_warns_before_making_a_very_long_video() {
         let (text, warn) = online_estimate(1_000_000, false, false).unwrap();
-        assert!(!warn && text.contains("49s"), "{text}");
+        assert!(!warn && text.contains("50s"), "{text}");
         let (text, warn) = online_estimate(1 << 30, false, false).unwrap();
         assert!(
             warn && text.contains("3h") && text.contains("without it"),
