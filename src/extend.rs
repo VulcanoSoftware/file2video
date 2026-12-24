@@ -10,7 +10,9 @@ use crate::payload::Source;
 use crate::turn::Turn;
 use crate::video::Gpu;
 use crate::{Config, DecodeOptions, Found, Goal, Making, Restored, Restoring};
-use crate::{decode, describe, details, free_path, parent, report, same_file, worker};
+use crate::{
+    decode, describe, details, free_path, parent, private_folder, report, same_file, worker,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -54,13 +56,22 @@ fn look(job: &Making, video: &Path) -> Result<(Found, Restored)> {
 }
 
 /// Puts the new video in the place of the old one. When that is impossible,
-/// both stay, and the new one gets another name.
-fn replace(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> Result<PathBuf> {
+/// both stay, and the new one gets another name. That also happens when it is
+/// not sure that this process is `alone`.
+fn replace(
+    new: &Path,
+    old: &Path,
+    before: (u64, Option<SystemTime>),
+    alone: bool,
+) -> Result<PathBuf> {
     let file = OpenOptions::new().write(true).open(new)?;
     // It must be on the disk before the old one goes away.
     file.sync_all().context("could not save the new video")?;
     drop(file);
     let replaced = match state(old) {
+        Ok(_) if !alone => Err(std::io::Error::other(
+            "this disk does not tell whether another program works on it",
+        )),
         Ok(now) if now == before => {
             let rights = fs::metadata(old)?.permissions();
             fs::rename(new, old).map(|()| {
@@ -167,7 +178,7 @@ impl Making<'_> {
             "a video cannot be added to itself"
         );
         // Another process that adds something must not work on the same video.
-        let _turn = Turn::wait(video)?;
+        let turn = Turn::wait(video)?;
         let before = state(video)?;
         details::step("Looking what is in the video");
         let (found, inside) = look(self, video)?;
@@ -181,10 +192,7 @@ impl Making<'_> {
         let new = package::Files::collect(inputs, video)?;
         new.fit(&inside.items)?;
 
-        let folder = tempfile::Builder::new()
-            .prefix(".file2video-")
-            .tempdir_in(parent(video))
-            .context("could not make a folder next to the video")?;
+        let folder = private_folder(parent(video))?;
         details::step("Taking the files out of the video");
         eprintln!("Taking the files out of {}...", video.display());
         let restoring = Restoring {
@@ -222,7 +230,7 @@ impl Making<'_> {
         let frames = job.report(source, &made)?;
         job.read_back(source, &made)
             .context("the old video is unchanged")?;
-        let place = replace(&made, video, before)?;
+        let place = replace(&made, video, before, turn.alone)?;
         details::file(details::Group::Output, &place);
         eprintln!("{} has {} now.", place.display(), package.count_text());
         worker::send("done", &[&place.display()]);
@@ -242,7 +250,7 @@ mod tests {
         fs::write(&new, "new one").unwrap();
         let before = state(&old).unwrap();
         fs::write(&old, "changed").unwrap();
-        let place = replace(&new, &old, before).unwrap();
+        let place = replace(&new, &old, before, true).unwrap();
         assert_eq!(place, temp.path().join("v (2).mp4"));
         assert_eq!(fs::read(&old).unwrap(), b"changed");
         assert_eq!(fs::read(&place).unwrap(), b"new one");
@@ -259,7 +267,12 @@ mod tests {
         assert_eq!(fs::read(&other).unwrap(), b"newer");
 
         fs::write(&new, "newer").unwrap();
-        assert_eq!(replace(&new, &old, state(&old).unwrap()).unwrap(), old);
+        let now = state(&old).unwrap();
+        let other = replace(&new, &old, now, false).unwrap();
+        assert_eq!(other, temp.path().join("v (4).mp4"));
+        assert_eq!(fs::read(&old).unwrap(), b"changed");
+        fs::write(&new, "newer").unwrap();
+        assert_eq!(replace(&new, &old, now, true).unwrap(), old);
         assert_eq!(fs::read(&old).unwrap(), b"newer");
         assert!(!new.exists());
     }

@@ -16,6 +16,8 @@ pub struct Turn {
     _file: File,
     #[cfg(unix)]
     path: PathBuf,
+    /// Whether the disk has locks. Otherwise nobody knows about others.
+    pub alone: bool,
 }
 
 /// The name says nothing about the letters, because some systems see no
@@ -27,9 +29,9 @@ fn lock_path(video: &Path) -> PathBuf {
     parent(video).join(format!(".file2video-lock-{short}"))
 }
 
-/// The locked file, or nothing when another process has it.
+/// The file and whether it is locked, or nothing when another process has it.
 #[cfg(unix)]
-fn take(path: &Path) -> io::Result<Option<File>> {
+fn take(path: &Path) -> io::Result<Option<(File, bool)>> {
     use std::fs::TryLockError;
     use std::os::unix::fs::MetadataExt;
     let mut options = OpenOptions::new();
@@ -41,19 +43,19 @@ fn take(path: &Path) -> io::Result<Option<File>> {
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => return Ok(None),
         // This disk has no locks.
-        Err(TryLockError::Error(_)) => return Ok(Some(file)),
+        Err(TryLockError::Error(_)) => return Ok(Some((file, false))),
         Ok(()) => {}
     }
     // The other process may have removed this file just before.
     let own = file.metadata()?;
     let same =
         std::fs::metadata(path).is_ok_and(|now| (now.dev(), now.ino()) == (own.dev(), own.ino()));
-    Ok(same.then_some(file))
+    Ok(same.then_some((file, true)))
 }
 
 /// Nobody else can open the file, and Windows removes it afterwards.
 #[cfg(windows)]
-fn take(path: &Path) -> io::Result<Option<File>> {
+fn take(path: &Path) -> io::Result<Option<(File, bool)>> {
     use std::os::windows::fs::OpenOptionsExt;
     const WRITE_AND_DELETE: u32 = 0x4000_0000 | 0x0001_0000;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -62,7 +64,7 @@ fn take(path: &Path) -> io::Result<Option<File>> {
     options.write(true).create(true).truncate(false);
     options.access_mode(WRITE_AND_DELETE).share_mode(0);
     match options.custom_flags(DELETE_ON_CLOSE).open(path) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => Ok(Some((file, true))),
         Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
         Err(error) => Err(error),
     }
@@ -76,11 +78,12 @@ impl Turn {
         let mut refused = 0;
         loop {
             match take(&path) {
-                Ok(Some(_file)) => {
+                Ok(Some((_file, alone))) => {
                     return Ok(Self {
                         _file,
                         #[cfg(unix)]
                         path,
+                        alone,
                     });
                 }
                 Ok(None) => {
@@ -145,6 +148,7 @@ mod tests {
         assert_eq!(turns.load(SeqCst), 20);
         // Another video never waits, and nothing stays.
         let turn = Turn::wait(&video).unwrap();
+        assert!(turn.alone);
         drop(Turn::wait(&temp.path().join("b.mp4")).unwrap());
         drop(turn);
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);

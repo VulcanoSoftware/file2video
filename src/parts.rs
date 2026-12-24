@@ -510,11 +510,15 @@ impl<'a> Plan<'a> {
             self.source.path.display()
         );
         self.saved.done.insert(index, Done { hash, checked });
-        if self.saved.done.len() as u64 == self.saved.count() {
-            return fs::remove_file(resume)
-                .with_context(|| format!("could not remove {}", resume.display()));
-        }
         self.saved.store(resume)
+    }
+
+    /// Nothing has to be remembered any more.
+    pub fn finish(&self) -> Result<()> {
+        let Some(resume) = &self.resume else {
+            return Ok(());
+        };
+        fs::remove_file(resume).with_context(|| format!("could not remove {}", resume.display()))
     }
 }
 
@@ -815,6 +819,9 @@ mod tests {
         change(7)?;
         let mut plan = start(1024, None)?;
         plan.done(2, false)?;
+        // Something can still go wrong after the last video.
+        assert!(resume.exists());
+        plan.finish()?;
         assert!(!resume.exists());
         // One video needs no numbers.
         let plan = start(1 << 20, None)?;

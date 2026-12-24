@@ -2605,12 +2605,19 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     wrong[middle..middle + 50_000].fill(0);
     fs::write(&first, &wrong).unwrap();
     let verify = [&encode[..], &["--verify"]].concat();
+    // Without the first video the rest is made, but the job is not ready.
+    fs::remove_file(&first).unwrap();
+    let text = failure(cli(dir, &verify));
+    assert!(text.contains("no longer there"), "{text}");
+    assert!(dir.join("a.part29of29.mp4").exists() && resume.exists());
+    fs::write(&first, &wrong).unwrap();
     let text = failure(cli(dir, &verify));
     assert!(text.contains("does not give the file back"), "{text}");
     // It is still there, for whoever wants to look at it.
     assert!(fs::read(&first).unwrap() == wrong);
     fs::remove_file(&first).unwrap();
     success(cli(dir, &verify));
+    assert!(!resume.exists());
     success(cli(dir, &["decode", "a.part01of29.mp4", "back.bin"]));
     assert!(fs::read(dir.join("back.bin")).unwrap() == data);
 }
@@ -2880,6 +2887,13 @@ fn a_video_opens_without_restoring_it() {
     assert_eq!(fs::read(second.join("a.txt")).unwrap(), b"first");
     assert!(path.join("a.txt").exists());
     assert_eq!(left(), 2);
+    // Other users of this computer cannot look inside.
+    #[cfg(unix)]
+    for entry in fs::read_dir(dir.join("cache/open")).unwrap() {
+        use std::os::unix::fs::PermissionsExt;
+        let about = entry.unwrap().metadata().unwrap();
+        assert!(!about.is_dir() || about.permissions().mode() & 0o777 == 0o700);
+    }
 
     child.stdin.take().unwrap().write_all(b"\n").unwrap();
     assert!(child.wait().unwrap().success());
@@ -2903,13 +2917,40 @@ fn a_video_opens_without_restoring_it() {
     assert!(!path.join("a.txt").exists());
     assert_eq!(left(), 0);
 
-    // Nothing stays when it goes wrong.
-    let wrong = Command::new(env!("CARGO_BIN_EXE_file2video"))
-        .current_dir(dir)
-        .env("FILE2VIDEO_CACHE", dir.join("cache"))
-        .args(["open", "a.mp4", "--password", "wrong"])
-        .output()
-        .unwrap();
-    assert!(!wrong.status.success());
+    // Nothing stays when it goes wrong, and the window hears nothing about
+    // the files that were there for a moment.
+    success(cli(
+        dir,
+        &["encode", "photos/a.txt", "b.mp4", "--password", "x"],
+    ));
+    let try_both = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .current_dir(dir)
+            .env("FILE2VIDEO_CACHE", dir.join("cache"))
+            .env("FILE2VIDEO_WORKER", "1")
+            .args(["open", "a.mp4", "b.mp4"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It stops as soon as this is closed.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"abc\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        failure(output)
+    };
+    let text = try_both();
+    assert!(text.contains("b.mp4") && !text.contains("@done"), "{text}");
     assert_eq!(left(), 0);
+
+    // Another user could replace the folder.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let everybody = fs::Permissions::from_mode(0o777);
+        fs::set_permissions(dir.join("cache"), everybody).unwrap();
+        let text = try_both();
+        assert!(text.contains("FILE2VIDEO_CACHE"), "{text}");
+    }
 }

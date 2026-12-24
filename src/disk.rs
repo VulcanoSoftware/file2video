@@ -7,7 +7,9 @@
 //! Everything goes away when it is closed. After a crash or a power cut the
 //! next start does that.
 
-use crate::{download, worker};
+use crate::{download, private_folder, worker};
+#[cfg(unix)]
+use anyhow::ensure;
 use anyhow::{Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
@@ -24,6 +26,21 @@ static CLOSE: AtomicBool = AtomicBool::new(false);
 
 fn place() -> PathBuf {
     download::cache_dir().join("open")
+}
+
+/// Restored files never go where another user can replace the folder.
+#[cfg(unix)]
+fn ensure_own(folder: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let about = fs::metadata(folder)?;
+    // SAFETY: this only asks for a number.
+    let own = about.uid() == unsafe { libc::geteuid() };
+    ensure!(
+        own && about.mode() & 0o002 == 0,
+        "other users can change {}, so the files would not be safe there; choose another folder with FILE2VIDEO_CACHE",
+        folder.display()
+    );
+    Ok(())
 }
 
 /// Lets nobody else make or remove folders.
@@ -129,9 +146,13 @@ impl Disk {
         let place = std::path::absolute(place())?;
         fs::create_dir_all(&place)
             .with_context(|| format!("could not make the folder {}", place.display()))?;
+        #[cfg(unix)]
+        for folder in [crate::parent(&place), &place] {
+            ensure_own(folder)?;
+        }
         let _alone = alone(&place)?;
         remove_unused(&place);
-        let folder = tempfile::Builder::new().tempdir_in(&place)?;
+        let folder = private_folder(&place)?;
         let lock = lock_file(&folder.path().join(LOCK))?;
         lock.lock()?;
         fs::create_dir(folder.path().join(FILES))?;
@@ -159,6 +180,8 @@ impl Disk {
         {
             root = entry.path();
         }
+        // Two processes must not choose the same letter.
+        let _alone = alone(&place())?;
         let Some(letter) = letters::add(&root) else {
             return Ok(root);
         };

@@ -585,6 +585,21 @@ fn temporary(dir: &Path) -> Result<NamedTempFile> {
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))
 }
 
+/// A temporary folder that only this user can open: there will be restored
+/// files in it.
+fn private_folder(dir: &Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".file2video-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(dir)
+        .with_context(|| format!("could not make a folder in {}", dir.display()))
+}
+
 fn mode_name(intra: bool, chroma: bool) -> &'static str {
     MODES
         .iter()
@@ -2146,11 +2161,7 @@ impl Restoring<'_> {
 
     /// A temporary folder for the files of a package, and who writes them.
     fn unpacker(&self) -> Result<(tempfile::TempDir, package::Unpacker)> {
-        let dir = self.dir();
-        let folder = tempfile::Builder::new()
-            .prefix(".file2video-")
-            .tempdir_in(dir)
-            .with_context(|| format!("could not make a folder in {}", dir.display()))?;
+        let folder = private_folder(self.dir())?;
         let unpacker = package::Unpacker::new(Some(folder.path().to_owned()), self.only());
         Ok((folder, unpacker))
     }
@@ -3560,7 +3571,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 found: OnceLock::new(),
             };
-            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+            restore_all(&tools, &parts::videos(&inputs)?, &job, true)?;
         }
         Operation::Open { inputs, password } => {
             ensure!(
@@ -3578,7 +3589,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 found: OnceLock::new(),
             };
-            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+            restore_all(&tools, &parts::videos(&inputs)?, &job, false)?;
             let path = disk.show()?;
             worker::send("open", &[&path.display()]);
             if !worker::active() {
@@ -3611,7 +3622,7 @@ fn run(cli: Cli) -> Result<()> {
                 goal: Goal::Check(original),
                 found: OnceLock::new(),
             };
-            restore_all(&tools, &parts::videos(&inputs)?, &job)?;
+            restore_all(&tools, &parts::videos(&inputs)?, &job, true)?;
         }
         Operation::Info { input, password } => {
             if !report::active() {
@@ -3856,7 +3867,7 @@ impl Making<'_> {
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
             gone.join(", ")
         );
-        Ok(())
+        plan.finish()
     }
 
     /// Adds a video to the JSON answer.
@@ -4056,7 +4067,13 @@ fn restore_one(tools: &video::Tools, input: &Path, job: &Restoring) -> Result<Re
 }
 
 /// Restores or checks videos in any order, and puts parts together.
-fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Result<()> {
+/// `stays` is false for files that go away again.
+fn restore_all(
+    tools: &video::Tools,
+    videos: &[PathBuf],
+    job: &Restoring,
+    stays: bool,
+) -> Result<()> {
     let mut problems = Vec::new();
     // One part of every file that is not complete yet.
     let mut sets: Vec<(format::Part, Option<String>)> = Vec::new();
@@ -4123,7 +4140,9 @@ fn restore_all(tools: &video::Tools, videos: &[PathBuf], job: &Restoring) -> Res
                 }
                 report::add("files", file);
             }
-            worker::send("done", &[&path.display()]);
+            if stays {
+                worker::send("done", &[&path.display()]);
+            }
         }
     }
     for (part, name) in sets {
