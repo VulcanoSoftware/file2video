@@ -1969,6 +1969,50 @@ fn an_example_shows_the_pattern() {
     }
 }
 
+#[test]
+fn both_sides_of_an_example_show_the_same_moment() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // The example comes from the middle, and must keep moving after that.
+    let picture = "testsrc2=size=320x240:rate=30:duration=4";
+    success(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", picture])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "bg.mp4"])
+            .output()
+            .unwrap(),
+    );
+    let arguments = "encode bg.mp4 out.ppm --no-password --preview --stealth bg.mp4 \
+        --stealth-dense --stealth-intensity 10 --fps 60";
+    success(cli(dir, &arguments.split_whitespace().collect::<Vec<_>>()));
+    let data = fs::read(dir.join("out.ppm")).unwrap();
+    let start = b"P6\n528 220\n255\n".len();
+    let length = start + 528 * 220 * 3;
+    // Also a whole second, although the video has twice as many pictures.
+    assert_eq!(data.len(), 30 * length);
+    let half = |number: usize, right: usize| -> Vec<u8> {
+        let rows = data[number * length + start..][..length - start].chunks(528 * 3);
+        rows.flat_map(|row| row[right * 264 * 3..][..264 * 3].to_vec())
+            .collect()
+    };
+    let difference = |a: &[u8], b: &[u8]| -> f64 {
+        let sum: u64 = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        sum as f64 / a.len() as f64
+    };
+    // At half the speed, picture 28 on the right would be 14 on the left.
+    let right = half(28, 1);
+    let (same, other) = (
+        difference(&half(28, 0), &right),
+        difference(&half(14, 0), &right),
+    );
+    assert!(same < 0.7 * other, "{same} {other}");
+}
+
 fn stdout(output: Output) -> String {
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     success(output);
