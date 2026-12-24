@@ -72,6 +72,7 @@ More that the window can do:
 - **When it is ready** and you are in another window, you get a notification (on Windows the button in the taskbar flashes). While a job runs you can also tick *Shut the computer down when everything is ready*. That only happens when everything worked, and you have a minute to stop it.
 - **What is in it?** and **Only check it** look into a video without restoring it.
 - **The queue:** drag files by the dots in front of them to change the order, or select the dots and use the arrow keys.
+- **Several videos at the same time:** when the computer has enough processor threads and memory, the window makes up to four videos of the queue at once. Measured with 4 threads, that makes small files twice as fast and stealth videos 1.1 to 1.3 times. Large files with a compact video still go one by one, because they wait for the disk, and so does everything with *Keep the computer usable* or a log file.
 - **Speed:** while a job runs, a graph shows how fast it goes. Point at it to see the numbers.
 - **Colours:** choose light, dark, black, sand or your own background, and a colour for the buttons. The window remembers it.
 - **Tour:** the first time, a short tour shows where everything is. You can skip it and open it again with *Tour*.

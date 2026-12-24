@@ -171,6 +171,19 @@ impl Facts {
         Some(sum)
     }
 
+    /// The size of the pictures of a stealth video.
+    pub fn background(&mut self, create: &Create, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let path = create.background.as_ref();
+        match self.get(
+            Role::Background,
+            path.filter(|_| create.style == Style::Stealth)?,
+            ctx,
+        )? {
+            Fact::Background { width, height } => Some((width, height)),
+            _ => None,
+        }
+    }
+
     /// The expectation for all chosen files, or nothing when it is not known.
     pub fn forecast(&mut self, create: &Create, ctx: &egui::Context) -> Option<Forecast> {
         let background = match (create.style, &create.background) {

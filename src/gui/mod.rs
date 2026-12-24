@@ -7,6 +7,7 @@ mod forecast;
 mod graph;
 mod job;
 mod secret;
+mod side;
 mod theme;
 mod tour;
 mod viewer;
@@ -21,6 +22,7 @@ use forecast::Facts;
 use graph::Graph;
 use job::{Detail, Job, Outcome, Stage};
 use secret::Strength;
+use side::{Computer, Side};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1256,6 +1258,11 @@ struct App {
     /// A problem with the last chosen file.
     notice: Option<String>,
     job: Option<Job>,
+    /// More videos of the queue that are made at the same time.
+    sides: Vec<Side>,
+    /// Whether the time of the job says nothing, because others worked too.
+    crowded: bool,
+    computer: Computer,
     task: Task,
     outcome: Option<Outcome>,
     /// The speed of the last job.
@@ -1334,6 +1341,9 @@ impl App {
             dialog: None,
             notice: None,
             job: None,
+            sides: Vec::new(),
+            crowded: false,
+            computer: Computer::this(),
             task: Task::Create,
             outcome: None,
             finished: Vec::new(),
@@ -1596,6 +1606,7 @@ impl App {
         if let Outcome::Cancelled = outcome {
             // Parts that are ready stay.
             create.find_output();
+            self.stop_sides();
             self.shut_down = false;
             return;
         }
@@ -1604,7 +1615,7 @@ impl App {
             return;
         }
         let input = create.input.clone().unwrap_or_default();
-        let whole = create.unfinished.is_none() && !create.partial;
+        let whole = create.unfinished.is_none() && !create.partial && !self.crowded;
         if let (Outcome::Done { .. }, Some(took), Some(size), true) =
             (&outcome, took, self.size, whole)
         {
@@ -1621,7 +1632,16 @@ impl App {
                 _ => None,
             },
         });
-        if create.waiting.is_empty() || create.together || self.closing {
+        if self.closing {
+            self.stop_sides();
+            self.settle(outcome, ctx);
+            return;
+        }
+        if create.waiting.is_empty() && !self.sides.is_empty() {
+            self.show_side(0);
+            return;
+        }
+        if create.waiting.is_empty() || create.together {
             self.settle(outcome, ctx);
             return;
         }
@@ -1651,6 +1671,9 @@ impl App {
             Tab::Create => {
                 // Another program may have taken the name in the meantime.
                 self.create.find_output();
+                let taken = self.taken();
+                self.create.avoid(&taken);
+                self.crowded = !taken.is_empty();
                 let calibration = download::cache_dir().join(crate::calibrate::FILE_NAME);
                 (self.create.arguments(&calibration), &self.create.password)
             }
@@ -2091,7 +2114,7 @@ impl App {
             true => 0,
             false => self.create.waiting.len(),
         };
-        let files = self.finished.len() + 1 + waiting;
+        let files = self.finished.len() + 1 + self.sides.len() + waiting;
         if self.task == Task::Create && files > 1 {
             let input = self.create.input.as_deref().map(name_of);
             title = format!(
@@ -2169,6 +2192,9 @@ impl App {
                 let pause = if job.is_paused() { "Continue" } else { "Pause" };
                 if ui.add_enabled(!busy, egui::Button::new(pause)).clicked() {
                     job.pause(!job.is_paused());
+                    for side in &mut self.sides {
+                        side.job.pause(job.is_paused());
+                    }
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                     job.cancel();
@@ -2184,7 +2210,10 @@ impl App {
                 );
             }
         });
-        cards(ui, job.details());
+        self.show_sides(ui);
+        if let Some(job) = &self.job {
+            cards(ui, job.details());
+        }
     }
 
     /// Shows how the job ended; true when the user is done with it. Can also
@@ -2525,6 +2554,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.follow_sides(&ctx);
         if self.job.is_some() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = !self.closing;
@@ -3168,6 +3198,75 @@ printf '@done\t%s\n' "$3" >&2"#;
         app.ended(done(), None, &ctx);
         assert_eq!(app.create.input.as_ref(), Some(&files[1]));
         assert_ne!(app.log_file.as_ref(), Some(&log));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn several_files_are_done_at_the_same_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        app.computer = Computer {
+            threads: 4,
+            memory: None,
+        };
+        // Tells when it starts and stops, and asks something for one file.
+        let program = dir.join("worker");
+        let script = r#"#!/bin/sh
+cd "$(dirname "$0")"
+read -r password
+echo start >> log
+case "$2" in *5.txt) printf '@ask\tMay I?\tPlease\n' >&2; read -r answer; echo "$answer" >> answer;; esac
+sleep 0.3
+case "$2" in *3.txt) echo "Error: broken" >&2; echo stop >> log; exit 1;; esac
+echo made > "$3"
+echo stop >> log
+printf '@done\t%s\n' "$3" >&2"#;
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        app.program = program;
+        let mut files: Vec<_> = (0..9).map(|n| dir.join(format!("{n}.txt"))).collect();
+        // This one would get the same name.
+        files.insert(1, dir.join("1.jpg"));
+        for file in &files {
+            fs::write(file, "x").unwrap();
+        }
+        app.dropped_all(files);
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        let since = Instant::now();
+        while app.outcome.is_none() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            frame(&mut app, &ctx, Vec::new());
+            if let Some(job) = app.job.as_mut().filter(|job| job.question().is_some()) {
+                job.answer(true);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.sides.is_empty() && app.create.waiting.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("answer")).unwrap(), "yes\n");
+        let mut names: Vec<_> = app.finished.iter().map(|file| &file.name[..]).collect();
+        names.sort();
+        let mut all: Vec<_> = (0..9).map(|n| format!("{n}.txt")).collect();
+        all.insert(1, "1.jpg".to_owned());
+        assert_eq!(names, all);
+        let failed: Vec<_> = app
+            .finished
+            .iter()
+            .filter(|file| file.problem.is_some())
+            .collect();
+        assert!(failed.len() == 1 && failed[0].name == "3.txt");
+        for name in ["0", "1", "1 (2)", "2", "4", "5", "6", "7", "8"] {
+            assert!(dir.join(format!("{name}.mp4")).exists(), "{name}");
+        }
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        let (mut now, mut most) = (0, 0);
+        for line in log.lines() {
+            now += if line == "start" { 1 } else { -1 };
+            most = most.max(now);
+        }
+        assert!((2..=4).contains(&most), "{most} at the same time");
     }
 
     /// Draws the window and clicks on a label, as soon as it is there.

@@ -51,6 +51,62 @@ pub fn free(folder: &Path) -> Option<u64> {
     (worked != 0).then_some(available)
 }
 
+/// The memory that programs can still use. `None` when the system does not
+/// say; macOS only tells how much there is, so half of that counts.
+pub fn memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("MemAvailable:"))?;
+        let kilobytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kilobytes * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut size = 0u64;
+        let mut length = size_of::<u64>();
+        // SAFETY: the name ends with a zero, and the answer fits in `size`.
+        let failed = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut size).cast(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (failed == 0).then_some(size / 2)
+    }
+    #[cfg(windows)]
+    {
+        /// `MEMORYSTATUSEX`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Status {
+            length: u32,
+            load: u32,
+            total: u64,
+            available: u64,
+            others: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+        }
+        let mut status = Status {
+            length: size_of::<Status>() as u32,
+            ..Status::default()
+        };
+        // SAFETY: `status` has the layout and the length that Windows expects.
+        let worked = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (worked != 0).then_some(status.available)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    None
+}
+
 /// Fails when `need` bytes for `what` cannot fit in this folder.
 pub fn ensure(folder: &Path, need: u64, what: &str) -> Result<()> {
     if let Some(free) = free(folder) {
@@ -73,6 +129,12 @@ fn check(folder: &Path, need: u64, free: u64, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_tells_how_much_memory_is_free() {
+        let free = memory().expect("this system tells");
+        assert!((1 << 20..1 << 50).contains(&free), "{free}");
+    }
 
     #[test]
     fn a_full_disk_is_noticed() {
