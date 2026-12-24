@@ -915,7 +915,8 @@ fn the_dense_layer_is_small_over_many_frames() {
         ),
         (&["--preset", "veryfast"], 283, 5_000_000),
         (&["--stealth-gaps", "--h264"], 326, 5_000_000),
-        (&[], frames, 2_600_000),
+        // Newer versions of FFmpeg need up to 1% more for the background.
+        (&[], frames, 2_700_000),
     ] {
         let _ = fs::remove_file(dir.join("video.mp4"));
         let _ = fs::remove_file(dir.join("restored.bin"));
@@ -1460,6 +1461,8 @@ fn a_closed_window_cancels_the_job_and_leaves_no_files() {
             "encode",
             "payload.bin",
             "video.mp4",
+            // A regular video would be ready before the window is closed.
+            "--cells",
             "--gpu",
             "off",
             "--no-password",
