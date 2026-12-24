@@ -143,13 +143,27 @@
         [width, height] = bgMeta.width >= bgMeta.height ? [other, side] : [side, other];
       }
     }
-    const waves = stealth ? 3 : 5;
-    const blocks = Math.floor(width / 8) * Math.floor(height / 8);
-    if (blocks * 3 < 5376) return null;
-    const bytes = Math.floor((blocks * waves - 2688) * 8 / 8192) * 512;
-    const hold = Math.max(1, Math.round(fps * 0.267));
-    return { width, height, blocks, waves, pictureBytes: bytes / 8,
-      frames: Math.ceil(words * 255 / bytes) * 8 * hold };
+    const chosen = bNum("b-width") !== null && bNum("b-height") !== null;
+    const layout = () => {
+      const waves = stealth ? 3 : 5;
+      const blocks = Math.floor(width / 8) * Math.floor(height / 8);
+      if (blocks * 3 < 5376) return null;
+      const bytes = Math.floor((blocks * waves - 2688) * 8 / 8192) * 512;
+      const hold = Math.max(1, Math.round(fps * 0.267));
+      return { width, height, blocks, waves, pictureBytes: bytes / 8,
+        frames: Math.ceil(words * 255 / bytes) * 8 * hold };
+    };
+    let best = layout();
+    // Long videos get larger pictures.
+    for (const side of [360, 480, 720, 1080, 1440, 2160]) {
+      const short = Math.min(width, height);
+      if (chosen || !best || best.frames <= 3600 * fps) break;
+      if (side <= short) continue;
+      const other = Math.round(side * Math.max(width, height) / short / 2) * 2;
+      [width, height] = width >= height ? [other, side] : [side, other];
+      best = layout();
+    }
+    return best;
   }
 
   // Keep in step with Grid::total_frames() in src/lattice.rs.
@@ -300,11 +314,11 @@
         return;
       }
       frames = layout.frames;
-      est = size * (usesVp9() ? (stealth ? 9 : 2.4) : (stealth ? 25 : 4.2));
+      est = size * (usesVp9() ? (stealth ? 8 : 2.4) : (stealth ? 25 : 4.2));
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600) addWarn(true, "Longer than 12 hours, the most that YouTube accepts. Split the file.");
+      if (frames / fps > 12 * 3600) addWarn(true, "Longer than 12 hours, the most that YouTube accepts. Split the file, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);

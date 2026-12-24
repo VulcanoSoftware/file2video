@@ -18,7 +18,7 @@ use crate::format::{
     validate_resolution,
 };
 use crate::lattice;
-use crate::overlay::{self, Clean, Economy, Muxer};
+use crate::overlay::{self, Economy};
 use crate::video::{Encoder, Gpu, Process, Progress, Tools, local_path};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -1030,14 +1030,23 @@ pub(crate) fn overlay<R: Read + Send>(
         .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
     let size = grid.frame_bytes();
     let economy = Economy {
-        rate: &settings.fps.to_string(),
+        fps: settings.fps,
+        hold: 1,
         crf: overlay::QUALITY,
         limit: (size * 8) as u64 * u64::from(settings.fps) * 8 / 100,
         interval: 250,
+        pictures: total,
+        meanings: 0,
     };
-    let clean = Clean::start(tools, background, (width, height), &economy)?;
-    let sound = settings.audio.then_some(background);
-    let muxer = Muxer::start(tools, (width, height), settings.fps, sound, tmp.path())?;
+    let (clean, muxer) = overlay::start(
+        tools,
+        background,
+        (width, height),
+        &economy,
+        settings.audio.then_some("192k"),
+        tmp.path(),
+        dir,
+    )?;
     crate::details::runs_on_cpu();
     crate::details::show("Encoder", overlay::NAME);
     let shape = grid.shape();
@@ -1046,7 +1055,7 @@ pub(crate) fn overlay<R: Read + Send>(
         clean,
         muxer,
         1,
-        |payload: &Vec<u8>, luma| grid.overlay(&shape, luma, payload),
+        |payload: &Vec<u8>, picture| grid.overlay(&shape, &picture.luma, payload),
         |frames| Ok(progress.update(frames, frames * size as u64)?),
         |send| {
             let mut waiting = [&MARKER[..], &transport_header].concat();

@@ -76,26 +76,26 @@ fn probe_cpu() -> Option<String> {
 }
 
 fn memory() -> Option<String> {
+    memory_bytes().map(|bytes| gigabytes(&bytes.to_string()))
+}
+
+/// The memory of this computer.
+pub(crate) fn memory_bytes() -> Option<u64> {
     if cfg!(target_os = "linux") {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()?
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let value = info
             .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))
-            .map(|value| {
-                let kib: u64 = value
-                    .trim()
-                    .trim_end_matches(" kB")
-                    .trim()
-                    .parse()
-                    .unwrap_or(0);
-                gigabytes(&(kib * 1024).to_string())
-            })
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        let kib: u64 = value.trim().trim_end_matches(" kB").trim().parse().ok()?;
+        Some(kib * 1024)
     } else if cfg!(target_os = "macos") {
-        command_output(Command::new("sysctl").arg("-n").arg("hw.memsize"))
-            .map(|value| gigabytes(value.trim()))
+        command_output(Command::new("sysctl").arg("-n").arg("hw.memsize"))?
+            .trim()
+            .parse()
+            .ok()
     } else if cfg!(windows) {
         let mut command = powershell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory");
-        command_output(&mut command).map(|value| gigabytes(value.trim()))
+        command_output(&mut command)?.trim().parse().ok()
     } else {
         None
     }

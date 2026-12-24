@@ -323,6 +323,62 @@ impl Tools {
         Ok((stream.width, stream.height))
     }
 
+    /// Whether the frames of a video come in groups of `hold`, of which all
+    /// but the first only repeat it, as file2video writes them.
+    pub fn repeats(&self, input: &Path, hold: u8) -> bool {
+        let count = 4 * usize::from(hold);
+        let out = Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS, "-select_streams", "v:0"])
+            .args(["-show_entries", "packet=size"])
+            .args(["-read_intervals", &format!("%+#{count}")])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let Ok(out) = out else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sizes: Vec<&str> = text.split_whitespace().collect();
+        hold > 1
+            && sizes.len() == count
+            && (0..)
+                .zip(sizes)
+                .all(|(at, size)| (size == "1") == (at % usize::from(hold) != 0))
+    }
+
+    /// Whether a video has sound.
+    pub fn has_sound(&self, input: &Path) -> bool {
+        Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS, "-select_streams", "a:0"])
+            .args(["-show_entries", "stream=codec_name"])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| !out.stdout.trim_ascii().is_empty())
+    }
+
+    /// How long a video takes in seconds, when that is known.
+    pub fn duration(&self, input: &Path) -> Option<f64> {
+        let out = Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS])
+            .args(["-show_entries", "format=duration"])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let seconds: f64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    }
+
     /// Reads the properties of the first video stream.
     pub fn probe(&self, input: &Path) -> Result<Stream> {
         let probe = self.probe_path();
@@ -642,15 +698,27 @@ impl Tools {
     }
 
     /// Gives the brightness of a video, or only of its first `frames` frames,
-    /// at another size.
+    /// at another size. Only gives one of `every` frames.
     pub fn decode_scaled(
         &self,
         input: &Path,
         (width, height): (usize, usize),
         frames: Option<usize>,
+        every: u8,
     ) -> Result<Process> {
-        let filter = format!("scale={width}:{height}:flags=bicubic,format=yuv420p,extractplanes=y");
-        self.decode_with(input, Some(&filter), frames)
+        let skip = match every {
+            0 | 1 => String::new(),
+            _ => format!("select=not(mod(n\\,{every})),"),
+        };
+        let filter =
+            format!("{skip}scale={width}:{height}:flags=bicubic,format=yuv420p,extractplanes=y");
+        // FFmpeg gives every frame to another thread. Most of them only repeat
+        // the previous one here, so few of the threads would have work.
+        let mut tools = self.clone();
+        if every > 1 && tools.threads == 0 {
+            tools.threads = 32;
+        }
+        tools.decode_with(input, Some(&filter), frames)
     }
 
     fn decode_with(

@@ -4,6 +4,8 @@
 
 mod job;
 
+use crate::online::{self, Header};
+use crate::video::{human_duration, size_text};
 use crate::{details, download};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use job::{Job, Outcome, Stage};
@@ -451,6 +453,31 @@ struct Create {
     output: Option<PathBuf>,
 }
 
+/// What becomes of a file of `size` bytes in a video for websites, and whether
+/// that is a bad idea.
+fn online_estimate(size: u64, plain: bool, h264: bool) -> Option<(String, bool)> {
+    let header = Header::usual(size, plain).ok()?;
+    let seconds = header.frames().div_ceil(u64::from(online::FPS));
+    let factor = if plain { 2.4 } else { 8.0 } * if h264 { 2.0 } else { 1.0 };
+    let about = format!(
+        "This file: up to {} of video and {}.",
+        human_duration(seconds),
+        size_text((size as f64 * factor) as u64)
+    );
+    if seconds > online::LONGEST {
+        let text = format!("{about} That is too long for YouTube, which accepts 12 hours.");
+        return Some((text, true));
+    }
+    // Without this option the video is hardly larger than the file.
+    let large = size > 50_000_000;
+    let advice = if large {
+        " Only choose this if a website has to compress the video: without it, the video is many times smaller and faster to make."
+    } else {
+        ""
+    };
+    Some((about + advice, large))
+}
+
 impl Create {
     /// What still has to be chosen, or `None` when the video can be made.
     fn missing(&self) -> Option<&'static str> {
@@ -823,6 +850,20 @@ impl App {
                         }
                     },
                 );
+                let size = create
+                    .input
+                    .as_deref()
+                    .and_then(|path| path.metadata().ok());
+                let plain = create.style == Style::Compact;
+                let estimate =
+                    size.and_then(|size| online_estimate(size.len(), plain, create.h264));
+                match estimate {
+                    Some((text, true)) => {
+                        ui.label(RichText::new(text).small().color(DANGER));
+                    }
+                    Some((text, false)) => hint(ui, &text),
+                    None => {}
+                }
             }
         });
         // The other videos are always both the smallest and the fastest.
@@ -1249,6 +1290,19 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_warns_before_making_a_very_long_video() {
+        let (text, warn) = online_estimate(1_000_000, false, false).unwrap();
+        assert!(!warn && text.contains("49s"), "{text}");
+        let (text, warn) = online_estimate(1 << 30, false, false).unwrap();
+        assert!(
+            warn && text.contains("3h") && text.contains("without it"),
+            "{text}"
+        );
+        let (text, warn) = online_estimate(8_000_000_000, false, false).unwrap();
+        assert!(warn && text.contains("too long for YouTube"), "{text}");
+    }
     use std::fs;
 
     fn app(dir: &Path) -> App {

@@ -14,10 +14,14 @@ use crate::video::{Prefetch, Process, Tools, local_path};
 use crate::vp9::{self, Ends, Quality, SCAN};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, RwLock};
+use tempfile::TempPath;
 
 /// Waves that carry data, and how precise they must be.
 pub(crate) struct Shape {
@@ -127,6 +131,87 @@ pub(crate) trait Aim: Sync {
     /// Moves the strengths of the waves of a block, counted in steps, to the
     /// nearest ones with the right meaning.
     fn aim(&self, block: usize, values: &mut [f32]);
+
+    /// Which of the few possible meanings the waves of a block get, when a
+    /// `Memo` can remember the values for each.
+    fn meaning(&self, _block: usize) -> Option<usize> {
+        None
+    }
+}
+
+/// The values for blocks of one background picture that were drawn before.
+///
+/// A short background returns so often that all blocks are soon known. It does
+/// not matter which thread fills in an entry, because all find the same values.
+pub(crate) struct Memo {
+    meanings: usize,
+    /// Most blocks only have values for the first few waves, which fit in the
+    /// entry. For the others it says where their values are in `large`.
+    entries: Vec<AtomicU64>,
+    large: RwLock<Vec<[i8; AREA]>>,
+    /// The most blocks in `large`.
+    room: usize,
+}
+
+impl Memo {
+    /// The number of values in an entry, after the average brightness.
+    const VALUES: usize = 3;
+    const KNOWN: u64 = 1 << 63;
+    const LARGE: u64 = 1 << 62;
+
+    /// `bytes` is the most memory for the blocks with many values.
+    fn new(meanings: usize, blocks: usize, bytes: u64) -> Self {
+        Self {
+            meanings,
+            entries: (0..blocks * meanings).map(|_| AtomicU64::new(0)).collect(),
+            large: RwLock::default(),
+            room: (bytes / AREA as u64) as usize,
+        }
+    }
+
+    fn entry(&self, block: usize, meaning: usize) -> &AtomicU64 {
+        debug_assert!(meaning < self.meanings);
+        &self.entries[block * self.meanings + meaning]
+    }
+
+    /// Fills in the values, in the order of `SCAN`, and returns the quality.
+    fn recall(&self, entry: &AtomicU64, values: &mut [i16; AREA]) -> Option<u8> {
+        let entry = entry.load(Ordering::Acquire);
+        if entry & Self::KNOWN == 0 {
+            return None;
+        }
+        if entry & Self::LARGE != 0 {
+            let large = self.large.read().expect("a thread stopped");
+            *values = large[entry as u32 as usize].map(i16::from);
+        } else {
+            for at in 0..Self::VALUES {
+                values[1 + at] = (entry >> (16 * at)) as i16;
+            }
+        }
+        Some((entry >> 48) as u8)
+    }
+
+    fn remember(&self, entry: &AtomicU64, values: &[i16; AREA], part: u8) {
+        let mut new = Self::KNOWN | u64::from(part) << 48;
+        let (known, rest) = values[1..].split_at(Self::VALUES);
+        if values[0] == 0 && rest.iter().all(|&value| value == 0) {
+            for (at, &value) in known.iter().enumerate() {
+                new |= u64::from(value as u16) << (16 * at);
+            }
+        } else {
+            let small = values.map(|value| value as i8);
+            if small.map(i16::from) != *values {
+                return;
+            }
+            let mut large = self.large.write().expect("a thread stopped");
+            if large.len() >= self.room {
+                return;
+            }
+            new |= Self::LARGE | large.len() as u64;
+            large.push(small);
+        }
+        entry.store(new, Ordering::Release);
+    }
 }
 
 /// How many times to look for better values for a block.
@@ -135,7 +220,7 @@ const TRIES: usize = 96;
 impl Shape {
     /// The values for all blocks of a picture, for `vp9::Picture`, and the
     /// numbers of the qualities they are for.
-    pub fn values(&self, luma: &[u8], aim: &impl Aim) -> (Vec<i16>, Vec<u8>) {
+    pub fn values(&self, luma: &[u8], aim: &impl Aim, memo: Option<&Memo>) -> (Vec<i16>, Vec<u8>) {
         let (width, height) = self.size;
         let columns = width.div_ceil(BLOCK);
         let mut out = vec![0; columns * height.div_ceil(BLOCK) * AREA];
@@ -148,18 +233,18 @@ impl Shape {
                 #[cfg(target_arch = "x86_64")]
                 if std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: the processor has these instructions.
-                    unsafe { self.row_avx2(row, strip, aim, out, parts) };
+                    unsafe { self.row_avx2(row, strip, aim, memo, out, parts) };
                     return;
                 }
-                self.row(row, strip, aim, out, parts);
+                self.row(row, strip, aim, memo, out, parts);
             });
         (out, parts)
     }
 
     /// The frame that draws the waves over the hidden picture, of which `luma`
     /// is the brightness.
-    pub fn draw(&self, luma: &[u8], aim: &impl Aim) -> Vec<u8> {
-        let (values, parts) = self.values(luma, aim);
+    pub fn draw(&self, luma: &[u8], aim: &impl Aim, memo: Option<&Memo>) -> Vec<u8> {
+        let (values, parts) = self.values(luma, aim, memo);
         vp9::overlay(&vp9::Picture {
             width: self.size.0,
             height: self.size.1,
@@ -178,19 +263,36 @@ impl Shape {
         row: usize,
         strip: &[u8],
         aim: &impl Aim,
+        memo: Option<&Memo>,
         out: &mut [i16],
         parts: &mut [u8],
     ) {
-        self.row(row, strip, aim, out, parts);
+        self.row(row, strip, aim, memo, out, parts);
     }
 
     /// The values for one row of blocks.
     #[inline(always)]
-    fn row(&self, row: usize, strip: &[u8], aim: &impl Aim, out: &mut [i16], parts: &mut [u8]) {
+    fn row(
+        &self,
+        row: usize,
+        strip: &[u8],
+        aim: &impl Aim,
+        memo: Option<&Memo>,
+        out: &mut [i16],
+        parts: &mut [u8],
+    ) {
         let width = self.size.0;
         let across = width / BLOCK;
         let blocks = out.as_chunks_mut::<AREA>().0[..across].iter_mut();
         for (column, (out, part)) in blocks.zip(parts).enumerate() {
+            let number = row * across + column;
+            let entry = memo
+                .zip(aim.meaning(number))
+                .map(|(memo, meaning)| (memo, memo.entry(number, meaning)));
+            if let Some(known) = entry.and_then(|(memo, entry)| memo.recall(entry, out)) {
+                *part = known;
+                continue;
+            }
             let mut clean = [0; AREA];
             let lines = strip.chunks_exact(width);
             for (y, line) in lines.enumerate() {
@@ -202,7 +304,7 @@ impl Shape {
             let mut values = [0; AREA];
             for (index, quality) in self.qualities.iter().enumerate() {
                 let right;
-                (values, right) = self.block(&clean, *quality, aim, row * across + column);
+                (values, right) = self.block(&clean, *quality, aim, number);
                 *part = index as u8;
                 if right {
                     break;
@@ -210,6 +312,9 @@ impl Shape {
             }
             for at in 0..AREA {
                 out[at] = values[usize::from(SCAN[at]) % AREA] as i16;
+            }
+            if let Some((memo, entry)) = entry {
+                memo.remember(entry, out, *part);
             }
         }
     }
@@ -359,11 +464,25 @@ impl Shape {
     }
 }
 
+/// A picture of the background.
+pub(crate) struct Picture {
+    hidden: Vec<u8>,
+    pub luma: Vec<u8>,
+    pub memo: Option<Memo>,
+}
+
 /// The clean background, both as hidden frames and as brightness.
 pub(crate) struct Clean {
     frames: Receiver<io::Result<Vec<u8>>>,
     luma: Prefetch,
-    length: usize,
+    size: (usize, usize),
+    /// The first round, when it fits in memory.
+    kept: Option<Vec<Arc<Picture>>>,
+    meanings: usize,
+    /// The bytes for special blocks per picture, see `Memo`.
+    room: u64,
+    round: u64,
+    number: u64,
     // The programs stop when this goes away.
     _encoder: Process,
     _decoder: Process,
@@ -374,32 +493,177 @@ pub(crate) struct Clean {
 pub(crate) const QUALITY: u8 = 40;
 /// What the user sees as the encoder.
 pub(crate) const NAME: &str = "libvpx-vp9 for the background, built in for the data";
+/// Samples per second of the sound, and samples per packet of AAC.
+const SAMPLES: u64 = 48_000;
+const PACKET: u64 = 1024;
+
+/// The most memory for pictures of the background.
+fn budget() -> u64 {
+    let all = crate::diag::memory_bytes().unwrap_or(4 << 30);
+    (all / 8).clamp(256 << 20, 3 << 30)
+}
 
 /// How the background is stored.
-pub(crate) struct Economy<'a> {
-    /// Frames per second, which may be a fraction.
-    pub rate: &'a str,
+pub(crate) struct Economy {
+    /// Frames per second.
+    pub fps: u8,
+    /// Frames for which a picture stays.
+    pub hold: u32,
     pub crf: u8,
     /// The most bits per second.
     pub limit: u64,
-    /// Frames between two key frames.
+    /// Pictures between two key frames.
     pub interval: u32,
+    /// Pictures in the whole video.
+    pub pictures: u64,
+    /// The number of meanings that the waves of a block can have together, if
+    /// there are only a few.
+    pub meanings: usize,
+}
+
+impl Economy {
+    /// The number of pictures after which the background starts again, for a
+    /// background of `seconds`. Everything after that is a copy, so it only
+    /// has to be read and encoded once.
+    ///
+    /// The sound of a round has to be a whole number of packets, or it would
+    /// slowly get out of step. So a round can hold the background a few times,
+    /// and end a fraction of a second early or late.
+    fn round(&self, seconds: f64) -> Option<u64> {
+        let samples = SAMPLES * u64::from(self.hold);
+        let packet = PACKET * u64::from(self.fps);
+        let unit = packet / gcd(samples, packet);
+        let once = seconds * f64::from(self.fps) / f64::from(self.hold);
+        let late = |round: u64, times: u32| (round as f64 - once * f64::from(times)).abs();
+        let (round, _) = (1..=8)
+            .map(|times| {
+                let units = (once * f64::from(times) / unit as f64).round().max(1.0);
+                let round = units as u64 * unit;
+                let late = late(round, times) * f64::from(self.hold) / f64::from(self.fps);
+                // Short rounds are best, if they end at about the right time.
+                (round, late.max(0.3) * f64::from(times).sqrt())
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (round < self.pictures).then_some(round)
+    }
+
+    /// The packets of sound in a round.
+    fn packets(&self, round: u64) -> u64 {
+        round * SAMPLES * u64::from(self.hold) / (PACKET * u64::from(self.fps))
+    }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Sends the encoded background on to the decoder, and hides it. `store` gets
+/// the first round when it has to be sent again and again.
+fn relay(
+    coded: impl Read,
+    mut pipe: impl Write,
+    width: usize,
+    mut store: Option<File>,
+    ready: &mpsc::Sender<io::Result<Vec<u8>>>,
+) -> io::Result<()> {
+    let mut coded = io::BufReader::with_capacity(1 << 20, coded);
+    let mut head = [0; 32];
+    coded.read_exact(&mut head)?;
+    pipe.write_all(&head)?;
+    let mut time = 0u64;
+    // Returns whether anyone still wants more.
+    let mut send = |frame: &[u8]| -> io::Result<bool> {
+        let hidden = vp9::hide(frame, width)
+            .ok_or_else(|| io::Error::other("unknown kind of VP9 stream"))?;
+        if ready.send(Ok(hidden)).is_err() {
+            return Ok(false);
+        }
+        pipe.write_all(&(frame.len() as u32).to_le_bytes())?;
+        pipe.write_all(&time.to_le_bytes())?;
+        pipe.write_all(frame)?;
+        pipe.flush()?;
+        time += 1;
+        Ok(true)
+    };
+    let mut sizes = Vec::new();
+    while let Some(size) = next_size(&mut coded)? {
+        let mut frame = vec![0; size];
+        coded.read_exact(&mut frame)?;
+        if let Some(store) = &mut store {
+            store.write_all(&frame)?;
+            sizes.push(size);
+        }
+        if !send(&frame)? {
+            return Ok(());
+        }
+    }
+    let Some(mut store) = store.filter(|_| !sizes.is_empty()) else {
+        return Ok(());
+    };
+    loop {
+        store.seek(SeekFrom::Start(0))?;
+        let mut stored = io::BufReader::with_capacity(1 << 20, &store);
+        for &size in &sizes {
+            let mut frame = vec![0; size];
+            stored.read_exact(&mut frame)?;
+            if !send(&frame)? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The size of the next frame, or nothing at the end.
+fn next_size(coded: &mut impl BufRead) -> io::Result<Option<usize>> {
+    if coded.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut head = [0; 12];
+    coded.read_exact(&mut head)?;
+    let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    Ok(Some(size as usize))
 }
 
 impl Clean {
+    /// `dir` is for temporary files, and `round` is the number of pictures
+    /// after which the background starts again.
     pub fn start(
         tools: &Tools,
         path: &Path,
         (width, height): (usize, usize),
         economy: &Economy,
+        round: Option<u64>,
+        dir: &Path,
     ) -> Result<Self> {
+        let length = width * height;
+        let blocks = width.div_ceil(BLOCK) * height.div_ceil(BLOCK);
+        // The hidden frames are far smaller than the brightness.
+        let fits = |meanings: usize, budget: u64| {
+            let needs = (length + blocks * meanings * size_of::<AtomicU64>()) as u64;
+            round.is_some_and(|round| round.saturating_mul(needs) <= budget)
+        };
+        let budget = if round.is_some() { budget() } else { 0 };
+        let keep = fits(0, budget);
+        let meanings = if fits(economy.meanings, budget) {
+            economy.meanings
+        } else {
+            0
+        };
+        let store = (round.is_some() && !keep)
+            .then(|| tempfile::tempfile_in(dir))
+            .transpose()
+            .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
         let mut cmd = tools.command();
         let scale = format!("scale={width}:{height}:flags=bicubic,setsar=1,format=yuv420p");
+        let rate = format!("{}/{}", economy.fps, economy.hold);
         cmd.args(["-stream_loop", "-1", "-i"])
             .arg(local_path(path))
-            .args(["-an", "-sn", "-dn", "-vf", &scale, "-r", economy.rate])
+            .args(["-an", "-sn", "-dn", "-vf", &scale, "-r", &rate])
             .args(tools.frame_sync_cfr_args()?)
             .stdin(Stdio::null());
+        if let Some(round) = round {
+            cmd.args(["-frames:v", &round.to_string()]);
+        }
         cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"])
             .args(["-deadline", "realtime", "-cpu-used", "8"])
             .args(["-crf", &economy.crf.to_string()])
@@ -432,59 +696,113 @@ impl Clean {
             .stdout
             .take()
             .context("missing FFmpeg stdout")?;
-        let mut pipe = decoder.child.stdin.take().context("missing FFmpeg stdin")?;
+        let pipe = decoder.child.stdin.take().context("missing FFmpeg stdin")?;
 
         // The brightness arrives later than the frame it belongs to, so there
         // is no limit here; the pipes hold back the encoder.
         let (ready, frames) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut coded = io::BufReader::with_capacity(1 << 20, coded);
-            let mut relay = || -> io::Result<()> {
-                let mut head = [0; 32];
-                coded.read_exact(&mut head)?;
-                pipe.write_all(&head)?;
-                loop {
-                    let mut head = [0; 12];
-                    coded.read_exact(&mut head)?;
-                    let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-                    let mut frame = vec![0; size as usize];
-                    coded.read_exact(&mut frame)?;
-                    let hidden = vp9::hide(&frame, width)
-                        .ok_or_else(|| io::Error::other("unknown kind of VP9 stream"))?;
-                    if ready.send(Ok(hidden)).is_err() {
-                        return Ok(());
-                    }
-                    pipe.write_all(&head)?;
-                    pipe.write_all(&frame)?;
-                    pipe.flush()?;
-                }
-            };
-            if let Err(error) = relay() {
+            if let Err(error) = relay(coded, pipe, width, store, &ready) {
                 let _ = ready.send(Err(error));
             }
         });
         Ok(Self {
             frames,
             luma: Prefetch::new(luma),
-            length: width * height,
+            size: (width, height),
+            kept: keep.then(Vec::new),
+            meanings,
+            room: budget / 2 / round.unwrap_or(1),
+            round: round.unwrap_or(u64::MAX),
+            number: 0,
             _encoder: encoder,
             _decoder: decoder,
         })
     }
 
-    /// The next picture: the hidden frame and its brightness.
-    pub fn next(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let frame = self
+    pub fn next(&mut self) -> Result<Arc<Picture>> {
+        let place = (self.number % self.round) as usize;
+        self.number += 1;
+        if let Some(picture) = self.kept.as_ref().and_then(|kept| kept.get(place)) {
+            return Ok(picture.clone());
+        }
+        let hidden = self
             .frames
             .recv()
             .context("the background encoder stopped")?
             .context("could not read the encoded background")?;
-        let mut luma = vec![0; self.length];
+        let mut luma = vec![0; self.size.0 * self.size.1];
         self.luma
             .read_exact(&mut luma)
             .context("could not read the encoded background")?;
-        Ok((frame, luma))
+        let memo = (self.kept.is_some() && self.meanings > 0).then(|| {
+            let blocks = self.size.0.div_ceil(BLOCK) * self.size.1.div_ceil(BLOCK);
+            Memo::new(self.meanings, blocks, self.room)
+        });
+        let picture = Arc::new(Picture { hidden, luma, memo });
+        if let Some(kept) = &mut self.kept {
+            kept.push(picture.clone());
+        }
+        Ok(picture)
     }
+}
+
+/// The sound of a background.
+pub(crate) struct Sound<'a> {
+    pub path: &'a Path,
+    /// Bits per second.
+    pub rate: &'a str,
+}
+
+/// Encodes the sound of one round, which is then repeated without encoding it
+/// again.
+fn sound_round(
+    tools: &Tools,
+    sound: &Sound,
+    economy: &Economy,
+    round: u64,
+    dir: &Path,
+) -> Result<TempPath> {
+    let file = tempfile::Builder::new()
+        .prefix(".file2video-")
+        .suffix(".aac")
+        .tempfile_in(dir)
+        .with_context(|| format!("could not create a temporary file in {}", dir.display()))?
+        .into_temp_path();
+    let mut cmd = tools.command();
+    cmd.args(["-y", "-stream_loop", "-1", "-i"])
+        .arg(local_path(sound.path))
+        .args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0"])
+        .args(["-ar", &SAMPLES.to_string(), "-ac", "2"])
+        .args(["-c:a", "aac", "-b:a", sound.rate])
+        .args(["-frames:a", &economy.packets(round).to_string()])
+        .args(["-f", "adts"])
+        .arg(local_path(&file))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    tools.spawn(cmd)?.finish()?;
+    Ok(file)
+}
+
+/// Starts everything that writes a video over a background.
+pub(crate) fn start(
+    tools: &Tools,
+    path: &Path,
+    size: (usize, usize),
+    economy: &Economy,
+    sound: Option<&str>,
+    output: &Path,
+    dir: &Path,
+) -> Result<(Clean, Muxer)> {
+    let round = tools
+        .duration(path)
+        .and_then(|seconds| economy.round(seconds));
+    let clean = Clean::start(tools, path, size, economy, round, dir)?;
+    let sound = sound
+        .filter(|_| tools.has_sound(path))
+        .map(|rate| Sound { path, rate });
+    let muxer = Muxer::start(tools, size, economy, sound, round, output, dir)?;
+    Ok((clean, muxer))
 }
 
 /// The start of a simple file with VP9 frames.
@@ -504,24 +822,37 @@ pub(crate) struct Muxer {
     pipe: io::BufWriter<std::process::ChildStdin>,
     process: Process,
     frames: u64,
+    /// FFmpeg reads the sound from here until it is done.
+    _sound: Option<TempPath>,
 }
 
 impl Muxer {
-    /// `sound` is a video that repeats until the frames end.
-    pub fn start(
+    /// The sound repeats until the frames end.
+    fn start(
         tools: &Tools,
-        (width, height): (usize, usize),
-        fps: u8,
-        sound: Option<&Path>,
+        size: (usize, usize),
+        economy: &Economy,
+        sound: Option<Sound>,
+        round: Option<u64>,
         output: &Path,
+        dir: &Path,
     ) -> Result<Self> {
         let mut cmd = tools.command();
         cmd.args(["-y", "-f", "ivf", "-i", "pipe:0"]);
-        if let Some(path) = sound {
-            cmd.args(["-stream_loop", "-1", "-i"])
-                .arg(local_path(path))
-                .args(["-map", "0:v", "-map", "1:a:0?", "-shortest"])
-                .args(["-c:a", "aac", "-b:a", "192k"]);
+        let mut ready = None;
+        if let Some(sound) = &sound {
+            cmd.args(["-stream_loop", "-1"]);
+            let codec = if let Some(round) = round {
+                let file = sound_round(tools, sound, economy, round, dir)?;
+                cmd.args(["-f", "aac", "-i"]).arg(local_path(&file));
+                ready = Some(file);
+                ["-c:a", "copy"].as_slice()
+            } else {
+                cmd.arg("-i").arg(local_path(sound.path));
+                &["-c:a", "aac", "-b:a", sound.rate]
+            };
+            cmd.args(["-map", "0:v", "-map", "1:a:0", "-shortest"])
+                .args(codec);
         }
         cmd.args(["-c:v", "copy", "-movflags", "+faststart", "-f", "mp4"])
             .arg(local_path(output))
@@ -530,11 +861,12 @@ impl Muxer {
         let mut process = tools.spawn(cmd)?;
         let pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
         let mut pipe = io::BufWriter::with_capacity(1 << 20, pipe);
-        pipe.write_all(&ivf_head((width, height), fps)?)?;
+        pipe.write_all(&ivf_head(size, economy.fps)?)?;
         Ok(Self {
             pipe,
             process,
             frames: 0,
+            _sound: ready,
         })
     }
 
@@ -570,7 +902,7 @@ pub(crate) fn lay<T: Send + Sync>(
     mut clean: Clean,
     mut muxer: Muxer,
     hold: u32,
-    draw: impl Fn(&T, &[u8]) -> Vec<u8> + Sync + Send,
+    draw: impl Fn(&T, &Picture) -> Vec<u8> + Sync + Send,
     mut show: impl FnMut(u64) -> Result<()> + Send,
     feed: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
 ) -> Result<u64> {
@@ -584,8 +916,7 @@ pub(crate) fn lay<T: Send + Sync>(
             loop {
                 let mut group = Vec::with_capacity(batch);
                 for data in incoming.iter().take(batch) {
-                    let (frame, luma) = clean.next()?;
-                    group.push((data, frame, luma));
+                    group.push((data, clean.next()?));
                 }
                 if group.is_empty() || prepared.send(group).is_err() {
                     return Ok(());
@@ -596,7 +927,7 @@ pub(crate) fn lay<T: Send + Sync>(
             for group in batches {
                 let frames = group
                     .par_iter()
-                    .map(|(data, frame, luma)| vp9::bundle(&[frame, &draw(data, luma)]))
+                    .map(|(data, picture)| vp9::bundle(&[&picture.hidden, &draw(data, picture)]))
                     .collect();
                 if finished.send(frames).is_err() {
                     return;
@@ -666,6 +997,75 @@ mod tests {
         output.stdout
     }
 
+    #[test]
+    fn a_round_has_whole_packets_of_sound() {
+        for (fps, hold) in [
+            (30, 8),
+            (30, 1),
+            (24, 6),
+            (25, 7),
+            (60, 16),
+            (50, 1),
+            (15, 4),
+        ] {
+            for seconds in [0.4, 3.0, 7.3, 20.0, 61.7, 600.1] {
+                let economy = Economy {
+                    fps,
+                    hold,
+                    crf: 40,
+                    limit: 1,
+                    interval: 1,
+                    pictures: 1 << 40,
+                    meanings: 0,
+                };
+                let round = economy.round(seconds).unwrap();
+                let hold = u64::from(hold);
+                assert_eq!(round * hold * SAMPLES % (PACKET * u64::from(fps)), 0);
+                let sound = economy.packets(round) * PACKET * u64::from(fps);
+                assert_eq!(sound, round * hold * SAMPLES);
+                // It ends about where the background does.
+                let time = (round * hold) as f64 / f64::from(fps);
+                let times = (time / seconds).round().max(1.0);
+                let late = (time - times * seconds).abs();
+                assert!(
+                    late < 1.1 || seconds < 1.0,
+                    "{fps} {hold} {seconds}: {late}"
+                );
+                let short = Economy {
+                    pictures: round,
+                    ..economy
+                };
+                assert_eq!(short.round(seconds), None);
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_are_remembered() {
+        let memo = Memo::new(8, 2, 64);
+        let mut small = [0; AREA];
+        small[1..4].copy_from_slice(&[-300, 0, 7]);
+        let mut large = [0; AREA];
+        (large[0], large[63]) = (-128, 127);
+        let mut other = large;
+        other[5] = 1;
+        let places = [(0, 3, small, 1), (1, 7, large, 2)];
+        for (block, meaning, values, part) in places {
+            let entry = memo.entry(block, meaning);
+            assert_eq!(memo.recall(entry, &mut [0; AREA]), None);
+            memo.remember(entry, &values, part);
+        }
+        for (block, meaning, values, part) in places {
+            let mut found = [0; AREA];
+            let entry = memo.entry(block, meaning);
+            assert_eq!(memo.recall(entry, &mut found), Some(part));
+            assert_eq!(found, values);
+        }
+        // There is no room for another large one.
+        memo.remember(memo.entry(0, 0), &other, 0);
+        assert_eq!(memo.recall(memo.entry(0, 0), &mut [0; AREA]), None);
+    }
+
     struct Thirds;
 
     impl Aim for Thirds {
@@ -680,8 +1080,8 @@ mod tests {
     /// Compares what FFmpeg makes of a frame over grey with what is expected.
     fn check(size: (usize, usize), luma: &[u8], intensity: i16) {
         let shape = Grid::thirds(size.0, size.1, intensity).unwrap().shape();
-        let (values, parts) = shape.values(luma, &Thirds);
-        let data = shape.draw(luma, &Thirds);
+        let (values, parts) = shape.values(luma, &Thirds, None);
+        let data = shape.draw(luma, &Thirds, None);
         let seen = read(&[vp9::bundle(&[&vp9::grey(size.0, size.1), &data])], size);
         assert_eq!(seen.len(), luma.len());
         let across = size.0.div_ceil(BLOCK);

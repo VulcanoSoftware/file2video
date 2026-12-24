@@ -239,13 +239,23 @@ impl Work {
 }
 
 /// Runs three things at the same time.
+///
+/// `a` may wait for other threads, so it stays on this one. As a task for the
+/// shared threads it could be picked up by one that is halfway through the work
+/// that `a` waits for, and then nothing would ever move again.
 fn together<A: Send, B: Send, C: Send>(
     a: impl FnOnce() -> A + Send,
     b: impl FnOnce() -> B + Send,
     c: impl FnOnce() -> C + Send,
 ) -> (A, B, C) {
-    let (a, (b, c)) = rayon::join(a, || rayon::join(b, c));
-    (a, b, c)
+    let (mut second, mut third) = (None, None);
+    let first = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| second = Some(b()));
+        scope.spawn(|_| third = Some(c()));
+        a()
+    });
+    let done = "a task of the scope did not run";
+    (first, second.expect(done), third.expect(done))
 }
 
 /// Reads a file as what is stored in the video: room for the header, and then

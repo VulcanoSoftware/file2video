@@ -21,7 +21,7 @@ use crate::avc::{self, Headers, Kind, Repeater};
 use crate::format::{Layout, filler, validate_resolution};
 use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Random};
-use crate::overlay::{self, Aim, Clean, Economy, Muxer, Shape};
+use crate::overlay::{self, Aim, Economy, Shape};
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
@@ -60,6 +60,12 @@ const QUALITY: f32 = 46.0;
 /// The heights (or widths, for upright video) that websites use. A video of
 /// another size would come back in one of these.
 pub const SIDES: [usize; 6] = [360, 480, 720, 1080, 1440, 2160];
+/// The usual number of frames per second.
+pub const FPS: u8 = 30;
+/// Videos that take more seconds get larger pictures.
+const LONG: u64 = 3600;
+/// The longest video that YouTube accepts, in seconds.
+pub const LONGEST: u64 = 12 * 3600;
 /// Frames that are searched for the start of the data.
 const SEARCH: usize = 48;
 const FIRST: usize = 4;
@@ -177,6 +183,35 @@ impl Header {
 
     pub fn protected(&self) -> u64 {
         format::ECC_SIZE as u64 + self.stream_bytes()
+    }
+
+    /// Makes the pictures larger until the video takes no longer than
+    /// `LONG`, or they have the largest size.
+    pub fn shorten(&mut self, fps: u8) {
+        for side in SIDES {
+            if self.frames() <= LONG * u64::from(fps) {
+                return;
+            }
+            if side > self.width.min(self.height) {
+                (self.width, self.height) = scaled(self.width, self.height, side);
+            }
+        }
+    }
+
+    /// The video for a file of `size` bytes, when nothing is chosen.
+    pub fn usual(size: u64, plain: bool) -> Result<Self> {
+        let layout = Layout::compact(size + format::CRYPTO_SIZE as u64, usize::from(PARITY))?;
+        let mut header = Self {
+            width: 1920,
+            height: 1080,
+            plain,
+            intensity: INTENSITY,
+            hold: hold(FPS),
+            parity: PARITY,
+            words: layout.words,
+        };
+        header.shorten(FPS);
+        Ok(header)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -505,7 +540,7 @@ pub fn detect(
     }
     for (width, height) in sizes {
         crate::worker::check()?;
-        let mut process = tools.decode_scaled(input, (width, height), Some(count))?;
+        let mut process = tools.decode_scaled(input, (width, height), Some(count), 1)?;
         let mut pipe = process
             .child
             .stdout
@@ -628,6 +663,7 @@ pub struct Reader {
     buffer: Vec<u8>,
     pos: usize,
     frames: u64,
+    every: u8,
     bytes: u64,
     ended: bool,
     /// Code blocks that could not be repaired.
@@ -636,7 +672,8 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(pipe: Prefetch, header: Header) -> Self {
+    /// Every frame stands for `every` frames of the video.
+    pub fn new(pipe: Prefetch, header: Header, every: u8) -> Self {
         let places = header.blocks() * header.waves();
         let map = Map::new(&header);
         let (outgoing, incoming) = mpsc::sync_channel(3);
@@ -664,6 +701,7 @@ impl Reader {
             buffer: Vec::new(),
             pos: 0,
             frames: 0,
+            every,
             bytes: 0,
             ended: false,
             broken: 0,
@@ -708,7 +746,7 @@ impl Reader {
                 self.picture = picture;
                 let _ = self.spare.send(std::mem::replace(&mut self.values, values));
             }
-            self.frames += 1;
+            self.frames += u64::from(self.every);
             // A website may have added frames.
             let frame = self.frames.min(self.progress.total());
             self.progress.update(frame, self.bytes)?;
@@ -1047,16 +1085,20 @@ pub fn overlay<R: Read + Send>(
     let tmp = temporary(dir)?;
     let hold = u32::from(header.hold);
     let economy = Economy {
-        rate: &format!("{}/{hold}", settings.fps),
+        fps: settings.fps,
+        hold,
         crf: overlay::QUALITY,
         // Less than half of what the data takes. Websites keep even less.
         limit: (size.0 * size.1) as u64 / 20,
         // Websites cut a video at its key frames, which are four seconds apart.
         interval: (u32::from(settings.fps) * 4).div_ceil(hold),
+        pictures: header.pictures(),
+        meanings: 1 << header.waves(),
     };
-    let clean = Clean::start(tools, path, size, &economy)?;
-    let sound = settings.background.filter(|_| settings.audio);
-    let muxer = Muxer::start(tools, size, settings.fps, sound, tmp.path())?;
+    // Websites encode the sound again as well, and it takes as long as the
+    // video, so it would be a quarter of the file at a higher quality.
+    let sound = settings.audio.then_some("96k");
+    let (clean, muxer) = overlay::start(tools, path, size, &economy, sound, tmp.path(), dir)?;
     crate::details::runs_on_cpu();
     crate::details::show("Encoder", overlay::NAME);
     let quality = Quality::new(header.step() / 2.0);
@@ -1077,7 +1119,10 @@ pub fn overlay<R: Read + Send>(
         clean,
         muxer,
         hold,
-        |bits: &Vec<u8>, luma| shape.draw(luma, &Bits { bits, count }),
+        |bits: &Vec<u8>, picture| {
+            let aim = Bits { bits, count };
+            shape.draw(&picture.luma, &aim, picture.memo.as_ref())
+        },
         |frames| Ok(progress.update(frames, 0)?),
         |send| {
             each_group(&header, layout, stream, |group, _| {
@@ -1101,6 +1146,12 @@ impl Aim for Bits<'_> {
         for (value, bit) in values.iter_mut().zip(&self.bits[block * self.count..]) {
             *value = middle(*value, *bit == 1);
         }
+    }
+
+    #[inline(always)]
+    fn meaning(&self, block: usize) -> Option<usize> {
+        let bits = &self.bits[block * self.count..][..self.count];
+        Some(bits.iter().fold(0, |sum, &bit| 2 * sum + usize::from(bit)))
     }
 }
 
@@ -1285,6 +1336,25 @@ mod tests {
             damaged[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(Header::parse(&damaged), None);
         }
+    }
+
+    #[test]
+    fn long_videos_get_larger_pictures() {
+        let size = |bytes| {
+            let header = Header::usual(bytes, false).unwrap();
+            let hours = header.frames() as f64 / f64::from(FPS) / 3600.0;
+            (header.height, hours)
+        };
+        assert_eq!(size(1_000_000).0, 1080);
+        assert_eq!(size(120_000_000).0, 1440);
+        let (height, hours) = size(1 << 30);
+        assert_eq!(height, 2160);
+        assert!((3.0..4.0).contains(&hours), "{hours}");
+        // Upright videos keep their shape.
+        let mut header = Header::usual(1 << 30, false).unwrap();
+        (header.width, header.height) = (720, 1280);
+        header.shorten(FPS);
+        assert_eq!((header.width, header.height), (2160, 3840));
     }
 
     #[test]

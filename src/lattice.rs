@@ -914,7 +914,7 @@ impl Grid {
         if self.kind == Kind::Thirds {
             let goals = self.thirds_of(&slots);
             let count = self.coefficients;
-            shape.draw(luma, &Thirds { goals, count })
+            shape.draw(luma, &Thirds { goals, count }, None)
         } else {
             let count = self.coefficients;
             shape.draw(
@@ -923,6 +923,7 @@ impl Grid {
                     bits: &slots,
                     count,
                 },
+                None,
             )
         }
     }

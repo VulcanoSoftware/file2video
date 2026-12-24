@@ -738,7 +738,7 @@ fn encode_online(
     let payload = Payload::open(input, Effort::Thorough, dir)?;
     let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
-    let header = online::Header {
+    let mut header = online::Header {
         width,
         height,
         plain,
@@ -747,7 +747,11 @@ fn encode_online(
         parity,
         words: layout.words,
     };
+    if chosen.is_none() {
+        header.shorten(fps);
+    }
     header.check()?;
+    let (width, height) = (header.width, header.height);
     let (start, mut staged) = stage(payload, password.as_ref(), dir)?;
     drop(password);
     let frames = header.frames();
@@ -760,6 +764,11 @@ fn encode_online(
                 None => "without a background".to_owned(),
             },
             video::human_duration(frames.div_ceil(u64::from(fps)))
+        );
+    }
+    if frames.div_ceil(u64::from(fps)) > online::LONGEST {
+        eprintln!(
+            "Warning: YouTube accepts videos of at most 12 hours. Split the file, or leave out --online if no website has to compress this video: that is far smaller and faster."
         );
     }
     details::begin(Some(size));
@@ -1753,13 +1762,18 @@ fn decode_online(
         header.width, header.height
     );
     let size = (header.width, header.height);
-    let mut process = tools.decode_scaled(input, size, None)?;
+    let every = if tools.repeats(input, header.hold) {
+        header.hold
+    } else {
+        1
+    };
+    let mut process = tools.decode_scaled(input, size, None, every)?;
     let pipe = process
         .child
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
-    let mut reader = online::Reader::new(video::Prefetch::new(pipe), header);
+    let mut reader = online::Reader::new(video::Prefetch::new(pipe), header, every);
     let parity = usize::from(header.parity);
     let codec = ecc::Codec::new(parity);
     let restored = (|| {
