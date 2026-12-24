@@ -471,7 +471,7 @@ fn online_estimate(size: u64, plain: bool, h264: bool) -> Option<(String, bool)>
     // Without this option the video is hardly larger than the file.
     let large = size > 50_000_000;
     let advice = if large {
-        " Only choose this if a website has to compress the video: without it, the video is many times smaller and faster to make."
+        " Only choose this if a website has to compress the video: without it, the video is two to three times smaller and ready much sooner."
     } else {
         ""
     };
@@ -790,7 +790,7 @@ impl App {
                 Style::Stealth => {
                     hint(
                         ui,
-                        "Hides your file in a video you choose. The result is usually 10 to 20% larger than your file.",
+                        "Hides your file in a video you choose. The result is usually 7 to 16% larger than your file.",
                     );
                     if file_area(
                         ui,
@@ -807,7 +807,7 @@ impl App {
                     );
                     hint(
                         ui,
-                        "A stronger pattern is easier to see, but usually gives a smaller video.",
+                        "A stronger pattern is easier to see. A subtle one makes the video a little larger.",
                     );
                     ui.checkbox(&mut create.sound, "Keep the sound of the background video");
                     ui.add_enabled(
