@@ -23,6 +23,10 @@ def workflow_run(owner="owner"):
             "head_repository": {"full_name": f"{owner}/repo", "owner": {"login": owner}}}
 
 
+def job(platform, conclusion, steps):
+    return {"name": f"Build and test ({platform})", "conclusion": conclusion, "steps": steps}
+
+
 class CommentTests(unittest.TestCase):
     def post(self, pull_sha, comments=""):
         calls = []
@@ -34,6 +38,8 @@ class CommentTests(unittest.TestCase):
                 return json.dumps([{"number": 45, "head": {"sha": pull_sha}}])
             if "/artifacts" in path:
                 return json.dumps({"artifacts": [artifact(1, "linux-x86_64")]})
+            if "/jobs" in path:
+                return json.dumps({"jobs": [job("macos-aarch64", "cancelled", [])]})
             if path.endswith("/runs/7"):
                 return json.dumps(workflow_run())
             return comments
@@ -67,6 +73,16 @@ class CommentTests(unittest.TestCase):
         body = comment.render(URL, workflow_run("fork"), {}, True)
         self.assertEqual(body.count("Build or tests failed"), 6)
         self.assertIn("[!WARNING]", body)
+
+    def test_a_build_that_never_started_did_not_fail(self):
+        waiting = comment.never_started([
+            job("macos-aarch64", "cancelled", []), job("macos-x86_64", "cancelled", [{}]),
+            job("linux-x86_64", "failure", [{}]), job("windows-x86_64", "success", [{}]),
+        ])
+        self.assertEqual(waiting, {"macos-aarch64"})
+        body = comment.render(URL, workflow_run(), {}, False, waiting)
+        self.assertEqual(body.count("no machine free"), 1)
+        self.assertEqual(body.count("Build or tests failed"), 5)
 
     def test_creates_one_comment_and_then_updates_it(self):
         [created] = self.post(SHA)

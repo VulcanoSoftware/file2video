@@ -59,7 +59,16 @@ def newest_builds(artifacts):
     return builds
 
 
-def render(repo_url, run, builds, fork):
+def never_started(jobs):
+    """The platforms whose job was cancelled because GitHub had no machine free."""
+    return {
+        platform for platform in PLATFORMS for job in jobs
+        if job["name"] == f"Build and test ({platform})"
+        and job["conclusion"] == "cancelled" and not job["steps"]
+    }
+
+
+def render(repo_url, run, builds, fork, waiting=()):
     sha, run_url = run["head_sha"], f"{repo_url}/actions/runs/{run['id']}"
     lines = [
         MARKER,
@@ -74,6 +83,8 @@ def render(repo_url, run, builds, fork):
         if build := builds.get(platform):
             size = f"{build['size_in_bytes'] / 1e6:.1f} MB"
             cell = f"[**⬇️ Download**]({run_url}/artifacts/{build['id']}) ({size})"
+        elif platform in waiting:
+            cell = f"⏳ [Not built: GitHub had no machine free]({run_url})"
         else:
             cell = f"❌ [Build or tests failed]({run_url})"
         lines.append(f"| {system} | {processor} | {cell} |")
@@ -130,7 +141,9 @@ def main():
         print(f"{run['head_sha']} is not the latest commit of an open pull request")
         return
     artifacts = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/artifacts?per_page=100"))
-    body = render(repo_url, run, newest_builds(artifacts["artifacts"]), head["full_name"] != repo)
+    jobs = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/jobs?per_page=100"))
+    body = render(repo_url, run, newest_builds(artifacts["artifacts"]), head["full_name"] != repo,
+                  never_started(jobs["jobs"]))
     for number in numbers:
         if args.dry_run:
             print(f"Pull request {number}:\n{body}")

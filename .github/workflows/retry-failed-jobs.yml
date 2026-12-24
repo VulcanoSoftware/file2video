@@ -27,8 +27,8 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
-          if (( RUN_ATTEMPT >= 3 )); then
-            echo "Run is already on attempt $RUN_ATTEMPT of 3; not retrying again"
+          if (( RUN_ATTEMPT >= 6 )); then
+            echo "Run is already on attempt $RUN_ATTEMPT of 6; not retrying again"
             echo "retry=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -51,7 +51,11 @@ jobs:
 
       - name: Wait for runner capacity
         if: steps.detect.outputs.retry == 'true'
-        run: sleep 300
+        env:
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        # A shortage can last for hours, so wait longer after every attempt.
+        run: |
+          sleep "$(( RUN_ATTEMPT < 3 ? RUN_ATTEMPT * 300 : 900 ))"
 
       - name: Re-run failed jobs
         if: steps.detect.outputs.retry == 'true'
