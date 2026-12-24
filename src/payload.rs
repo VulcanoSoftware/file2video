@@ -4,6 +4,7 @@
 use crate::format::{self, Metadata, Method, Part, SMALL};
 use crate::look;
 use crate::package::{self, Package, Unpacker};
+use crate::photos;
 use crate::video::size_text;
 use anyhow::{Context, Result, ensure};
 use liblzma::read::XzDecoder;
@@ -101,10 +102,30 @@ impl Source<'_> {
     }
 
     /// Roughly how small it becomes, as a part of its size.
-    pub fn estimate(&self) -> Result<f64> {
+    pub fn estimate(&self, photos: bool) -> Result<f64> {
         let mut piece = self.open()?;
         let size = piece.length;
-        estimate(&mut piece, size)
+        let part = estimate(&mut piece, size)?;
+        let photos = if photos { self.photos()? } else { Vec::new() };
+        if !photos::is_worth_it(&photos, size) {
+            return Ok(part);
+        }
+        let bytes: u64 = photos.iter().map(|photo| photo.end - photo.start).sum();
+        Ok(part - (1.0 - photos::RATIO) * bytes as f64 / size as f64)
+    }
+
+    /// Where the whole photos are.
+    fn photos(&self) -> Result<Vec<Range<u64>>> {
+        let size = self.size()?;
+        let start = self.part.map_or(0, |(part, _)| part.offset);
+        Ok(match self.package {
+            Some(package) => package.photos(start..start + size),
+            None => {
+                let name = self.path.file_name().and_then(|name| name.to_str());
+                let whole = size == self.total()? && photos::is_photo(name.unwrap_or(""), size);
+                Vec::from_iter(whole.then_some(0..size))
+            }
+        })
     }
 
     /// The hash of the bytes themselves.
@@ -223,6 +244,8 @@ pub struct Payload {
     pub size: u64,
     /// How the file was made smaller.
     pub method: Method,
+    /// Whether the photos were made smaller before that.
+    pub photos: bool,
     metadata: Vec<u8>,
     contents: Contents,
 }
@@ -242,16 +265,18 @@ impl Read for Contents {
 }
 
 /// How a file of `original` bytes is in the video.
-pub fn stored_text(size: u64, original: u64, method: Method) -> String {
-    match method {
-        Method::Stored => "the file itself, without compression".to_owned(),
-        _ => format!(
-            "{}, {:.0}% of the file, compressed with {}",
-            size_text(size),
-            100.0 * size as f64 / original.max(1) as f64,
-            method.name()
-        ),
-    }
+pub fn stored_text(size: u64, original: u64, method: Method, photos: bool) -> String {
+    let with = match (method, photos) {
+        (Method::Stored, false) => return "the file itself, without compression".to_owned(),
+        (Method::Stored, true) => "Lepton for photos".to_owned(),
+        (method, true) => format!("Lepton for photos and {}", method.name()),
+        (method, false) => method.name().to_owned(),
+    };
+    format!(
+        "{}, {:.0}% of the file, compressed with {with}",
+        size_text(size),
+        100.0 * size as f64 / original.max(1) as f64,
+    )
 }
 
 /// The size of the file at `path`, which must be an ordinary file.
@@ -285,26 +310,54 @@ pub fn estimate(file: &mut (impl Read + Seek), size: u64) -> Result<f64> {
 
 impl Payload {
     /// `dir` is for a temporary file.
-    pub fn open(source: Source, effort: Effort, dir: &Path) -> Result<Self> {
+    pub fn open(source: Source, effort: Effort, photos: bool, dir: &Path) -> Result<Self> {
         let mut contents = source.open()?;
         let original = contents.length;
         let mut metadata = source.metadata()?;
-        let mut stored = original;
-        let mut chosen = Method::Stored;
-        let mut smaller = None;
-        if effort != Effort::None && estimate(&mut contents, original)? < WORTH {
-            crate::details::step("Compressing the file");
-            let (mut packed, method) = if effort == Effort::Thorough && original <= SMALL {
-                squeeze(&mut contents, original, dir)?
-            } else {
-                let packed = compress(&mut contents, original, effort, dir)?;
-                (packed, Method::Zstandard)
-            };
+        let photos = match photos && effort != Effort::None {
+            true => source.photos()?,
+            false => Vec::new(),
+        };
+        let mut smaller_photos = false;
+        if photos::is_worth_it(&photos, original) {
+            crate::details::step("Making the photos smaller");
+            let packed = photos::pack(&mut contents, original, &photos, dir)?;
             let size = packed.metadata()?.len();
             if (size as f64) < original as f64 * WORTH {
                 eprintln!(
-                    "Compressed the file from {} to {} first.",
+                    "Made the photos smaller without changing them: from {} to {}.",
                     size_text(original),
+                    size_text(size)
+                );
+                format::mark_photos(&mut metadata, size);
+                contents = Piece {
+                    file: Body::File(packed),
+                    start: 0,
+                    end: size,
+                    at: 0,
+                    length: size,
+                };
+                smaller_photos = true;
+            }
+            contents.rewind()?;
+        }
+        let before = contents.length;
+        let mut stored = before;
+        let mut chosen = Method::Stored;
+        let mut smaller = None;
+        if effort != Effort::None && estimate(&mut contents, before)? < WORTH {
+            crate::details::step("Compressing the file");
+            let (mut packed, method) = if effort == Effort::Thorough && before <= SMALL {
+                squeeze(&mut contents, before, dir)?
+            } else {
+                let packed = compress(&mut contents, before, effort, dir)?;
+                (packed, Method::Zstandard)
+            };
+            let size = packed.metadata()?.len();
+            if (size as f64) < before as f64 * WORTH {
+                eprintln!(
+                    "Compressed the file from {} to {} first.",
+                    size_text(before),
                     size_text(size)
                 );
                 packed.rewind()?;
@@ -322,6 +375,7 @@ impl Payload {
             original,
             size,
             method: chosen,
+            photos: smaller_photos,
             metadata,
             contents: smaller.map_or(Contents::Plain(contents), Contents::Packed),
         })
@@ -454,6 +508,8 @@ pub enum Target {
     Package(Box<Unpacker>),
     /// Somebody looks at the file, and nothing is written.
     Look(look::Shared),
+    /// Makes the photos whole again for one of the others.
+    Photos(Box<photos::Unpack>),
 }
 
 /// The file that a video was made of.
@@ -554,6 +610,7 @@ impl Write for Target {
             Self::Package(unpacker) => unpacker
                 .push(data)
                 .map_err(|error| io::Error::other(format!("{error:#}")))?,
+            Self::Photos(photos) => photos.push(data)?,
             Self::Look(eye) => look::with(eye, |eye| eye.data(data))
                 .map_err(|error| io::Error::other(format!("{error:#}")))?,
         }
@@ -667,9 +724,18 @@ impl<'a> Restorer<'a> {
                     show("File", &crate::details::exact_size(metadata.original));
                     show(
                         "Stored as",
-                        &stored_text(self.size, metadata.original, metadata.method),
+                        &stored_text(
+                            self.size,
+                            metadata.original,
+                            metadata.method,
+                            metadata.photos.is_some(),
+                        ),
                     );
-                    let size = metadata.original;
+                    if metadata.photos.is_some() {
+                        let photos = photos::Unpack::new(file, metadata.original);
+                        file = Target::Photos(Box::new(photos));
+                    }
+                    let size = metadata.unpacked();
                     self.output = Some(match metadata.method {
                         Method::Stored => Output::Plain(file),
                         Method::Zstandard => {
@@ -749,6 +815,10 @@ impl<'a> Restorer<'a> {
             Some(Output::Plain(file)) => Some(file),
             None => self.file,
         };
+        let target = match target {
+            Some(Target::Photos(photos)) => Some(photos.finish()?),
+            other => other,
+        };
         match target {
             Some(Target::Compare(mut original)) => ensure!(original.is_done()?, DIFFERENT),
             Some(Target::Package(unpacker)) => self.done.single = unpacker.finish()?,
@@ -773,7 +843,7 @@ mod tests {
         let path = dir.path().join("name.bin");
         fs::write(&path, data)?;
         Ok((
-            Payload::open(path.as_path().into(), effort, dir.path())?,
+            Payload::open(path.as_path().into(), effort, true, dir.path())?,
             dir,
         ))
     }
@@ -853,7 +923,7 @@ mod tests {
         for effort in [Effort::None, Effort::Fast, Effort::Thorough] {
             fs::write(&path, &data)?;
             let mut stored = Vec::new();
-            let payload = Payload::open(source, effort, dir.path())?;
+            let payload = Payload::open(source, effort, true, dir.path())?;
             payload.into_reader().read_to_end(&mut stored)?;
             let check = |path: &Path| -> Result<Option<Part>> {
                 let target = Target::Compare(Original::new(path.into()));

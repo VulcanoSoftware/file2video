@@ -334,6 +334,9 @@ pub struct Part {
 const PARTIAL: u8 = 0x10;
 /// Marks a payload with several files (see `package.rs`).
 const PACKAGE: u8 = 0x20;
+/// Marks contents with smaller photos (see `photos.rs`).
+const PHOTOS: u8 = 0x40;
+const FLAGS: u8 = PARTIAL | PACKAGE | PHOTOS;
 const PART_SIZE: usize = 40;
 pub const MAX_PARTS: u32 = 9999;
 
@@ -398,6 +401,13 @@ pub fn mark_package(metadata: &mut [u8]) {
     metadata[8] |= PACKAGE;
 }
 
+/// Says that there are smaller photos in the contents, which are `size` bytes
+/// before they are compressed further.
+pub fn mark_photos(metadata: &mut Vec<u8>, size: u64) {
+    metadata[8] |= PHOTOS;
+    metadata.extend_from_slice(&size.to_be_bytes());
+}
+
 /// How the contents of a file are compressed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Method {
@@ -425,7 +435,7 @@ pub const SMALL: u64 = 32 << 20;
 
 /// Says how the contents of the file are compressed.
 pub fn mark_compressed(metadata: &mut [u8], method: Method) {
-    metadata[8] = metadata[8] & (PARTIAL | PACKAGE) | method as u8;
+    metadata[8] = metadata[8] & FLAGS | method as u8;
 }
 
 /// What is in front of the contents of a file.
@@ -441,6 +451,15 @@ pub struct Metadata<'a> {
     pub part: Option<Part>,
     /// Whether there are several files in it.
     pub package: bool,
+    /// The size with smaller photos, which is what `method` compressed.
+    pub photos: Option<u64>,
+}
+
+impl Metadata<'_> {
+    /// The size of the contents after `method` is undone.
+    pub fn unpacked(&self) -> u64 {
+        self.photos.unwrap_or(self.original)
+    }
 }
 
 /// Reads the start of a payload of `size` bytes. Called only on the first
@@ -454,9 +473,10 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
             original: size,
             part: None,
             package: false,
+            photos: None,
         });
     }
-    let method = match first[8] & !(PARTIAL | PACKAGE) {
+    let method = match first[8] & !FLAGS {
         1 => Method::Stored,
         2 => Method::Zstandard,
         3 => Method::Xz,
@@ -466,13 +486,20 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
     let n = usize::from(u16_at(first, 12));
     let named = META_SIZE + n;
     let partial = first[8] & PARTIAL != 0;
-    let offset = named + if partial { PART_SIZE } else { 0 };
+    let known = named + if partial { PART_SIZE } else { 0 };
+    let smaller = first[8] & PHOTOS != 0;
+    let offset = known + if smaller { 8 } else { 0 };
     let original = u64_at(first, 14);
     ensure!(
-        (1..=MAX_NAME).contains(&n)
-            && offset <= first.len()
-            && (method != Method::Stored || size - offset as u64 == original)
-            && (!matches!(method, Method::Xz | Method::Ppmd) || original <= SMALL),
+        (1..=MAX_NAME).contains(&n) && offset <= first.len(),
+        "invalid file metadata lengths"
+    );
+    let photos = smaller.then(|| u64_at(first, known));
+    let unpacked = photos.unwrap_or(original);
+    ensure!(
+        unpacked <= original
+            && (method != Method::Stored || size - offset as u64 == unpacked)
+            && (!matches!(method, Method::Xz | Method::Ppmd) || unpacked <= SMALL),
         "invalid file metadata lengths"
     );
     let name = std::str::from_utf8(&first[META_SIZE..named])?;
@@ -481,7 +508,7 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
         "invalid path in stored filename"
     );
     let part = partial
-        .then(|| Part::parse(&first[named..offset], original))
+        .then(|| Part::parse(&first[named..known], original))
         .transpose()?;
     Ok(Metadata {
         name: Some(name),
@@ -490,6 +517,7 @@ pub fn parse_metadata(first: &[u8], size: u64) -> Result<Metadata<'_>> {
         original,
         part,
         package: first[8] & PACKAGE != 0,
+        photos,
     })
 }
 

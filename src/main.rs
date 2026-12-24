@@ -34,6 +34,7 @@ mod overlay;
 mod package;
 mod parts;
 mod payload;
+mod photos;
 mod play;
 mod preview;
 mod report;
@@ -423,6 +424,10 @@ struct Encoding {
     /// as large. Options such as --crf, --preset and --gpu imply this.
     #[arg(long, num_args(0..=1), default_missing_value = "true")]
     h264: Option<bool>,
+    /// Make JPEG photos about 20% smaller. They come back byte for byte, but
+    /// it takes time. Videos with --cells never do this (default: true).
+    #[arg(long, num_args(0..=1), default_missing_value = "true", value_name = "BOOL")]
+    photos: Option<bool>,
     /// Automatically pick the best measured backend and frame mode for this
     /// machine (default: off, or set by the config file).
     #[arg(long, value_enum, value_name = "TARGET")]
@@ -443,6 +448,11 @@ impl Encoding {
             None if cells => Kdf::Pbkdf2(600_000),
             None => Kdf::ARGON2,
         }
+    }
+
+    /// Whether to make photos smaller.
+    fn photos(&self, config: &Config) -> bool {
+        self.photos.or(config.photos).unwrap_or(true)
     }
 
     /// Whether nobody chose a size for the video.
@@ -646,7 +656,7 @@ fn show_input(
         details::fact(Group::Input, "Contents", &package.count_text());
         details::fact(Group::Input, "Size", &details::exact_size(package.size));
     }
-    let stored = payload::stored_text(size, original, payload.method);
+    let stored = payload::stored_text(size, original, payload.method, payload.photos);
     details::fact(Group::Input, "Stored as", &stored);
     let encryption = match password {
         Some((_, kdf)) => format!("AES-256-GCM, the key takes {kdf}"),
@@ -762,7 +772,7 @@ fn encode(
     let password = password.for_encoding(no_password, options.kdf(ctx.config, !direct))?;
     let dir = parent(output);
     let effort = if direct { Effort::Fast } else { Effort::None };
-    let payload = Payload::open(source, effort, dir)?;
+    let payload = Payload::open(source, effort, options.photos(ctx.config), dir)?;
     let (size, plain_size) = (payload.original, payload.size);
     let encrypted_size = plain_size + CRYPTO_SIZE as u64;
     let layout = if settings.compact {
@@ -1028,7 +1038,7 @@ fn encode_online(
     source.size()?;
     let password = password.for_encoding(no_password, options.kdf(config, false))?;
     let dir = parent(output);
-    let payload = Payload::open(source, Effort::Thorough, dir)?;
+    let payload = Payload::open(source, Effort::Thorough, options.photos(config), dir)?;
     let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
     header.words = layout.words;
@@ -1242,7 +1252,7 @@ fn encode_stealth(
     source.size()?;
     let password = password.for_encoding(no_password, options.kdf(ctx.config, false))?;
     let dir = parent(output);
-    let payload = Payload::open(source, Effort::Thorough, dir)?;
+    let payload = Payload::open(source, Effort::Thorough, options.photos(ctx.config), dir)?;
     let size = payload.original;
     // VP9 is smaller, but only `overlay` can write it.
     let vp9 = options.vp9(ctx.config, tools);
@@ -2569,7 +2579,12 @@ fn describe_payload<R: ecc::Reread + Send>(
     }
     show(
         "Stored as",
-        &payload::stored_text(header.size, metadata.original, metadata.method),
+        &payload::stored_text(
+            header.size,
+            metadata.original,
+            metadata.method,
+            metadata.photos.is_some(),
+        ),
     );
     if !metadata.package {
         if metadata.part.is_none() {
@@ -2723,7 +2738,7 @@ fn estimate_direct(source: Source, options: &Encoding, ctx: &Ctx) -> Result<()> 
     let parity = chosen.map_or(direct::PARITY, usize::from);
     let size = source.total()?;
     let metadata = source.metadata()?.len() as u64;
-    let part = source.estimate()?.min(1.0);
+    let part = source.estimate(options.photos(ctx.config))?.min(1.0);
     let packed = (size as f64 * part).ceil() as u64;
     let encrypted = packed
         .checked_add(metadata + CRYPTO_SIZE as u64)

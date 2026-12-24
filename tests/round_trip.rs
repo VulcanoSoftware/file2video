@@ -2440,3 +2440,49 @@ fn the_window_gets_pictures_to_play_a_video() {
     let expected = (seconds - 0.5) * fps;
     assert!((pictures - expected).abs() <= 2.0, "{pictures} {expected}");
 }
+
+#[test]
+fn photos_take_less_room_and_do_not_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("album")).unwrap();
+    for name in ["album/a.jpg", "album/b.jpg"] {
+        let made = Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("mandelbrot=size=1280x960,noise=alls=12:all_seed=3")
+            .args(["-frames:v", "1", "-q:v", "2", name])
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    fs::write(dir.join("album/c.bin"), noise(30_000)).unwrap();
+    let original = tree(&dir.join("album"));
+    let photo = fs::read(dir.join("album/a.jpg")).unwrap();
+    let password = ["--password", "secret"];
+    for (input, output, photos) in [
+        ("album/a.jpg", "one.mp4", "true"),
+        ("album/a.jpg", "one-off.mp4", "false"),
+        ("album", "all.mp4", "true"),
+        ("album", "all-off.mp4", "false"),
+    ] {
+        let mut arguments = vec!["encode", input, output, "--photos", photos, "--verify"];
+        arguments.extend(password);
+        success(cli(dir, &arguments));
+    }
+    let size = |name: &str| fs::metadata(dir.join(name)).unwrap().len() as f64;
+    assert!(size("all.mp4") < size("all-off.mp4") * 0.92);
+    success(cli(
+        dir,
+        &["decode", "one.mp4", "one.jpg", password[0], password[1]],
+    ));
+    assert!(fs::read(dir.join("one.jpg")).unwrap() == photo);
+    fs::create_dir(dir.join("out")).unwrap();
+    success(cli(
+        dir,
+        &["decode", "all.mp4", "out", password[0], password[1]],
+    ));
+    assert!(tree(&dir.join("out/album")) == original);
+    let output = cli(dir, &["view", "all.mp4", "b.jpg", password[0], password[1]]);
+    assert!(output.stdout == photo);
+}

@@ -5,6 +5,7 @@
 //! is written, and `Unpacker` writes the files while the video is read.
 
 use crate::look;
+use crate::photos;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -133,6 +134,19 @@ impl Package {
     pub fn extras(&self) -> Range<u64> {
         let end = self.list.len();
         (end - EXTRA * self.items.len()) as u64..end as u64
+    }
+
+    /// Where the photos are that are whole within `range`, from its start.
+    pub fn photos(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let files = self.items.iter().zip(&self.starts);
+        files
+            .filter(|(item, start)| {
+                photos::is_photo(&item.path, item.size)
+                    && **start >= range.start
+                    && **start + item.size <= range.end
+            })
+            .map(|(item, start)| start - range.start..start - range.start + item.size)
+            .collect()
     }
 
     /// "12 files" or "one file".

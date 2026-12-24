@@ -65,7 +65,7 @@ fn read_file(path: &Path) -> Result<Fact> {
         package: package.as_ref(),
         ..path.into()
     };
-    let (size, part) = (source.total()?, source.estimate()?);
+    let (size, part) = (source.total()?, source.estimate(true)?);
     let part = if part < payload::WORTH { part } else { 1.0 };
     Ok(Fact::File { size, part })
 }
