@@ -71,10 +71,15 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         # Somebody can have started a new attempt during the wait.
         run: |
-          # When that is not known, GitHub itself refuses to rerun a run that
-          # is still going.
-          current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt) ||
-            current=$RUN_ATTEMPT
+          for pause in 0 10 30 60 120; do
+            sleep "$pause"
+            current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt) && break
+            current=unknown
+          done
+          if [[ "$current" == unknown ]]; then
+            echo "::error::GitHub does not tell the current attempt; re-run the failed jobs by hand"
+            exit 1
+          fi
           if [[ "$current" != "$RUN_ATTEMPT" ]]; then
             echo "The run is on attempt $current already; this was about attempt $RUN_ATTEMPT"
             exit 0
