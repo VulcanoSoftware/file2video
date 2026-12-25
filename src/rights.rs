@@ -180,7 +180,10 @@ pub fn is_closed(folder: &Path) -> Result<bool> {
     }
     #[cfg(windows)]
     {
-        Ok(windows::List::of(folder)?.is_some_and(|list| list.is_own()))
+        // Windows can also make up an answer for a disk without lists: that
+        // everybody may do everything.
+        let own = windows::List::of_owner(true)?;
+        Ok(windows::List::of(folder)?.is_some_and(|list| list.is_same(&own)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -395,13 +398,6 @@ mod windows {
             } else {
                 Err(Error::last_os_error())
             }
-        }
-
-        /// Whether it was given to the file itself. Windows can also make up
-        /// an answer for a disk without lists: that everybody may do
-        /// everything.
-        pub fn is_own(&self) -> bool {
-            self.protected && !self.list.is_null()
         }
 
         /// No list at all means that everybody may do everything.
