@@ -3220,10 +3220,9 @@ fn all_direct(videos: &[PathBuf]) -> Result<bool> {
 
 /// Describes a finished or given video, if possible without FFmpeg.
 fn describe(tools: &video::Tools, path: &Path) -> Result<video::Stream> {
-    let index = File::open(path)
-        .ok()
-        .and_then(|file| mp4::Index::read(&file));
-    match index {
+    let file =
+        payload::open_file(path).with_context(|| format!("could not read {}", path.display()))?;
+    match mp4::Index::read(&file) {
         Some(index) => {
             format::validate_resolution(index.width, index.height)?;
             Ok(video::Stream {
@@ -3833,22 +3832,26 @@ impl Making<'_> {
                     let verify = verify || !plan.is_same(index, parts::video_state(&path));
                     if verify {
                         details::step("Reading the video back");
-                        let seen = parts::Seen::new(&path)?;
-                        if let Err(error) = self.verify(source, &path) {
-                            if worker::cancelled() {
-                                return Err(error);
-                            }
-                            plan.forget(index)?;
-                            return Err(error.context(format!(
-                                "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
-                                path.display()
-                            )));
-                        }
-                        let state = match seen.unchanged(&path) {
+                        let read = || {
+                            let seen = parts::Seen::new(&path)?;
+                            self.verify(source, &path).map_err(|error| {
+                                if worker::cancelled() {
+                                    return error;
+                                }
+                                error.context(format!(
+                                    "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
+                                    path.display()
+                                ))
+                            })?;
+                            seen.unchanged(&path)
+                        };
+                        let state = match read() {
                             Ok(state) => state,
                             Err(error) => {
                                 // An earlier check says nothing any more.
-                                plan.forget(index)?;
+                                if !worker::cancelled() {
+                                    plan.forget(index)?;
+                                }
                                 return Err(error);
                             }
                         };

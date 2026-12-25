@@ -330,17 +330,9 @@ pub struct Seen {
 impl Seen {
     pub fn new(path: &Path) -> Result<Self> {
         let open = || {
-            let mut options = File::options();
-            options.read(true);
-            // A pipe would wait for somebody who writes in it.
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-            let file = options.open(path)?;
+            let file = crate::payload::open_file(path)?;
             let about = file.metadata()?;
-            if !about.is_file() {
-                return Err(io::Error::other("this is not a normal file"));
-            }
-            Ok(Self {
+            Ok::<_, io::Error>(Self {
                 file,
                 exact: exact(&about),
                 state: state_of(&about),

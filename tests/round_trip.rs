@@ -2659,6 +2659,13 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     );
     assert!(fs::read(&second).unwrap() == good);
     fs::write(&second, &kept).unwrap();
+    // It was right before, but that says nothing about what is there now.
+    let third = dir.join("a.part03of29.mp4");
+    fs::remove_file(&third).unwrap();
+    fs::create_dir(&third).unwrap();
+    let text = failure(cli(dir, &verify));
+    assert!(text.contains("a.part03of29.mp4"), "{text}");
+    fs::remove_dir(&third).unwrap();
     fs::write(&first, &wrong).unwrap();
     let mut child = worker(dir, &verify);
     let mut stdin = child.stdin.take().unwrap();
@@ -2672,9 +2679,45 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert!(fs::read(&first).unwrap() == wrong);
     fs::remove_file(&first).unwrap();
     success(cli(dir, &verify));
-    assert!(!resume.exists());
+    assert!(!resume.exists() && third.exists());
     success(cli(dir, &["decode", "a.part01of29.mp4", "back.bin"]));
     assert!(fs::read(dir.join("back.bin")).unwrap() == data);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_instead_of_a_video_does_not_block() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("data.bin"), "data").unwrap();
+    let pipe = dir.join("pipe.mp4");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is a valid string that lives long enough.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    for arguments in [
+        &["verify", "pipe.mp4"][..],
+        &["info", "pipe.mp4"],
+        &["view", "pipe.mp4"],
+        &["search", "pipe.mp4", "word"],
+        &["decode", "pipe.mp4", "back.bin"],
+        &["encode", "data.bin", "pipe.mp4", "--add"],
+    ] {
+        let mut child = worker(dir, arguments);
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() > 60 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{arguments:?} waits for the pipe");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = failure(child.wait_with_output().unwrap());
+        assert!(text.contains("regular file"), "{arguments:?}: {text}");
+    }
 }
 
 /// The names in a folder, also of hidden files.

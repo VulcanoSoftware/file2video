@@ -40,7 +40,7 @@ type Check = fn() -> std::io::Result<()>;
 /// The hash of a whole video.
 fn hash(video: &Path, check: Check) -> Result<[u8; 32]> {
     let problem = || format!("could not read {}", video.display());
-    let mut file = fs::File::open(video).with_context(problem)?;
+    let mut file = crate::payload::open_file(video).with_context(problem)?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
     loop {

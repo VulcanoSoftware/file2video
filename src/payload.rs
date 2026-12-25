@@ -287,6 +287,20 @@ pub fn file_size(path: &Path) -> Result<u64> {
     Ok(metadata.len())
 }
 
+/// Opens an ordinary file. A pipe with its name would wait for somebody who
+/// writes in it, so that is refused instead.
+pub fn open_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("this is not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Roughly how small the file becomes, as a part of its size.
 pub fn estimate(file: &mut (impl Read + Seek), size: u64) -> Result<f64> {
     if size == 0 {

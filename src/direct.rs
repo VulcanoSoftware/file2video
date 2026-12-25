@@ -363,7 +363,7 @@ pub struct Frames {
 impl Frames {
     /// `None` for files that need FFmpeg.
     pub fn open(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
+        let file = crate::payload::open_file(path).ok()?;
         let index = mp4::Index::read(&file)?;
         let (width, height) = (index.width, index.height);
         let possible = !index.vp9
