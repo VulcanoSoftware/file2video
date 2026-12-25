@@ -68,7 +68,7 @@ pub fn make(job: &Making, output: &Path) -> Result<()> {
     for _ in 0..3 {
         crate::generate_bytes(&data, size)?;
         let _ = fs::remove_file(&video);
-        let frames = making.one(data.as_path().into(), &video)?;
+        let frames = making.one(data.as_path().into(), &video)?.frames;
         if frames >= enough as u64 {
             break;
         }

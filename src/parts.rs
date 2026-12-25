@@ -301,9 +301,11 @@ impl Saved {
     }
 }
 
+pub type State = (u64, u128);
+
 /// The size and the date of a video. A date that cannot be written down does
 /// not count, so that the video is read back.
-fn video_state(path: &Path) -> Option<(u64, u128)> {
+pub fn video_state(path: &Path) -> Option<State> {
     let about = fs::metadata(path).ok()?;
     let age = about.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some((about.len(), age.as_nanos()))
@@ -516,9 +518,9 @@ impl<'a> Plan<'a> {
 
     /// Whether the file with the name of this video is the one that was made,
     /// and not another one that came there later.
-    pub fn is_same(&self, index: u32) -> bool {
+    pub fn is_same(&self, index: u32, now: Option<State>) -> bool {
         let made = self.saved.done.get(&index).and_then(|done| done.video);
-        made.is_some() && made == video_state(&self.path(index))
+        made.is_some() && made == now
     }
 
     /// The video of this part is not good after all.
@@ -530,8 +532,10 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Remembers that a video is ready, and whether it was read back.
-    pub fn done(&mut self, index: u32, checked: bool) -> Result<()> {
+    /// Remembers that a video is ready, and whether it was read back. `video`
+    /// is from before that and before anybody else could find it, because
+    /// another file can have its name by now.
+    pub fn done(&mut self, index: u32, checked: bool, video: Option<State>) -> Result<()> {
         let Some(resume) = &self.resume else {
             return Ok(());
         };
@@ -544,7 +548,7 @@ impl<'a> Plan<'a> {
         let done = Done {
             hash,
             checked,
-            video: video_state(&self.path(index)),
+            video,
         };
         self.saved.done.insert(index, done);
         self.saved.store(resume)
@@ -709,6 +713,14 @@ pub fn videos(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now(plan: &Plan, index: u32) -> Option<State> {
+        video_state(&plan.path(index))
+    }
+
+    fn same(plan: &Plan) -> bool {
+        plan.is_same(1, now(plan, 1))
+    }
     use std::fs::OpenOptions;
 
     #[test]
@@ -792,14 +804,14 @@ mod tests {
         };
         let split = Some((Split::Size(1024), 1024));
         let mut plan = Plan::new(source, &output, split, None)?;
-        plan.done(0, true)?;
+        plan.done(0, true, now(&plan, 0))?;
         // A video that turned out to be wrong is made again.
         plan.forget(0)?;
         assert!(!Plan::new(source, &output, split, None)?.is_done(0));
-        plan.done(0, true)?;
+        plan.done(0, true, now(&plan, 0))?;
         let file = OpenOptions::new().write(true).open(folder.join("a"))?;
         file.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-        let error = plan.done(1, true).unwrap_err();
+        let error = plan.done(1, true, now(&plan, 1)).unwrap_err();
         assert!(error.to_string().contains("changed while"), "{error:#}");
         Ok(())
     }
@@ -823,33 +835,38 @@ mod tests {
         let parts: Vec<_> = (0..3).map(|index| plan.part(index).unwrap()).collect();
         assert_eq!(parts[2].0.offset, 2048);
         assert_eq!(parts.iter().map(|part| part.1).sum::<u64>(), 2500);
-        plan.done(1, true)?;
+        plan.done(1, true, now(&plan, 1))?;
         let split = Split::Size(1024);
         assert_eq!(unfinished(Some(&input), &output), Some((split, 1, 3)));
         // Another file with the name of the video.
         let video = plan.path(1);
-        assert!(!plan.is_same(1));
+        assert!(!same(&plan));
         fs::write(&video, "video")?;
-        plan.done(1, true)?;
-        assert!(start(1024, None)?.is_same(1));
+        plan.done(1, true, now(&plan, 1))?;
+        assert!(same(&start(1024, None)?));
         fs::write(&video, "other video")?;
-        assert!(!start(1024, None)?.is_same(1));
+        assert!(!same(&start(1024, None)?));
+        // It came just after the video was ready.
+        let made = now(&plan, 1);
+        fs::write(&video, "yet another video")?;
+        plan.done(1, true, made)?;
+        assert!(!same(&start(1024, None)?));
         // A date before 1970 says nothing.
         let ancient = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
         let file = OpenOptions::new().write(true).open(&video)?;
         file.set_modified(ancient)?;
-        plan.done(1, true)?;
-        assert!(!plan.is_same(1));
+        plan.done(1, true, now(&plan, 1))?;
+        assert!(!same(&plan));
         file.set_modified(std::time::SystemTime::now())?;
         drop(file);
-        plan.done(1, true)?;
-        assert!(plan.is_same(1));
+        plan.done(1, true, now(&plan, 1))?;
+        assert!(same(&plan));
         // Earlier versions did not know.
         let text = fs::read_to_string(resume_path(&output))?;
         let (known, _) = text.split_once("checked").unwrap();
         fs::write(resume_path(&output), format!("{known}checked\n"))?;
         let earlier = start(1024, None)?;
-        assert!(earlier.is_done(1) && earlier.is_checked(1) && !earlier.is_same(1));
+        assert!(earlier.is_done(1) && earlier.is_checked(1) && !same(&earlier));
         fs::remove_file(&video)?;
         // Half a line, from a computer that stopped.
         let resume = resume_path(&output);
@@ -860,7 +877,7 @@ mod tests {
         assert!(again.is_done(1) && again.is_checked(1) && !again.is_done(0));
         assert_eq!(again.part(0), plan.part(0));
         // What comes after that line must not become a part of it.
-        again.done(0, false)?;
+        again.done(0, false, now(&again, 0))?;
         let again = start(1024, None)?;
         assert!(again.is_done(0) && !again.is_checked(0));
         // Another file with the same size and date.
@@ -882,10 +899,10 @@ mod tests {
         fs::write(&input, [7; 2501])?;
         assert!(start(1024, None).is_err());
         assert_eq!(unfinished(Some(&input), &output), None);
-        assert!(plan.done(0, false).is_err());
+        assert!(plan.done(0, false, now(&plan, 0)).is_err());
         change(7)?;
         let mut plan = start(1024, None)?;
-        plan.done(2, false)?;
+        plan.done(2, false, now(&plan, 2))?;
         // Something can still go wrong after the last video.
         assert!(resume.exists());
         plan.finish()?;

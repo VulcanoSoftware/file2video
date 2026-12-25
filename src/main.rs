@@ -632,10 +632,19 @@ fn free_path(path: &Path) -> PathBuf {
     free
 }
 
-fn publish(file: NamedTempFile, path: &Path) -> Result<()> {
+/// Gives a new file its name. Also says how it was before anybody else could
+/// find it.
+fn publish(file: NamedTempFile, path: &Path) -> Result<Option<parts::State>> {
+    let state = parts::video_state(file.path());
     file.persist_noclobber(path)
         .with_context(|| format!("could not publish {}", path.display()))?;
-    Ok(())
+    Ok(state)
+}
+
+/// A new video.
+struct Made {
+    frames: u64,
+    state: Option<parts::State>,
 }
 
 /// Encrypts or scrambles the file into a temporary file. An encoder that fails
@@ -796,7 +805,7 @@ fn encode(
     no_password: bool,
     options: Encoding,
     ctx: &Ctx,
-) -> Result<u64> {
+) -> Result<Made> {
     let (settings, mut parity) = options.resolve(ctx.config)?;
     let direct = !options.cells(ctx.config, tools.gpu);
     if direct {
@@ -843,8 +852,8 @@ fn encode(
         details::show("Encoder", "none needed, the bytes are the pixels");
         let stream = seal(payload, password.as_ref(), None)?;
         let written = direct::encode(shape, settings.fps, parity, layout, dir, stream)?;
-        publish(written, output)?;
-        return Ok(frames);
+        let state = publish(written, output)?;
+        return Ok(Made { frames, state });
     }
 
     let mut tools = tools.clone();
@@ -932,8 +941,8 @@ fn encode(
             }
         }
     };
-    publish(written, output)?;
-    Ok(frames)
+    let state = publish(written, output)?;
+    Ok(Made { frames, state })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1052,7 +1061,7 @@ fn encode_online(
     no_password: bool,
     options: Encoding,
     ctx: &Ctx,
-) -> Result<u64> {
+) -> Result<Made> {
     let config = ctx.config;
     let background = layer.map(|layer| layer.background);
     let plain = background.is_none();
@@ -1174,11 +1183,11 @@ fn encode_online(
             stream,
             journal.as_ref(),
         )?;
-        publish(written, output)?;
+        let state = publish(written, output)?;
         if let Some(journal) = journal {
             journal.remove();
         }
-        return Ok(frames);
+        return Ok(Made { frames, state });
     }
     // The pattern hardly changes, so a processor is fast enough, and x264
     // makes far smaller videos than a GPU at this quality.
@@ -1209,11 +1218,11 @@ fn encode_online(
         start.as_slice().chain(&mut staged),
         journal.as_ref(),
     )?;
-    publish(written, output)?;
+    let state = publish(written, output)?;
     if let Some(journal) = journal {
         journal.remove();
     }
-    Ok(frames)
+    Ok(Made { frames, state })
 }
 
 /// The stealth options of `encode`, before the config defaults apply.
@@ -1240,7 +1249,7 @@ fn encode_stealth(
     no_password: bool,
     options: Encoding,
     ctx: &Ctx,
-) -> Result<u64> {
+) -> Result<Made> {
     // The looping background's audio is muxed into the output by default so
     // the stealth video looks (and sounds) like the original footage; an
     // explicit flag or config default drops it and saves the AAC bitrate.
@@ -1527,11 +1536,11 @@ fn encode_stealth(
         }
     }
     let tmp = tmp.expect("a stealth write attempt succeeded");
-    publish(tmp, output)?;
+    let state = publish(tmp, output)?;
     if let Some(journal) = journal {
         journal.remove();
     }
-    Ok(frames)
+    Ok(Made { frames, state })
 }
 
 /// Recognises a background video, also after a restart.
@@ -1748,7 +1757,7 @@ fn measure_stealth(
         let video_path = temp.path().join(format!("{name}-{}.mp4", encoder.crf));
         let restored = video_path.with_extension("bin");
         let started = Instant::now();
-        let frames = encode_stealth(
+        let Made { frames, .. } = encode_stealth(
             &run_tools,
             payload.as_path().into(),
             &video_path,
@@ -2987,7 +2996,7 @@ fn run_matrix(
                 bench,
                 &quiet,
             )
-            .map(|frames| {
+            .map(|Made { frames, .. }| {
                 let encode_time = started.elapsed().as_secs_f64();
                 let mp4 = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
                 let decode_started = Instant::now();
@@ -3753,8 +3762,8 @@ struct Making<'a> {
 }
 
 impl Making<'_> {
-    /// Makes one video, and returns the number of frames.
-    fn one(&self, source: Source, output: &Path) -> Result<u64> {
+    /// Makes one video.
+    fn one(&self, source: Source, output: &Path) -> Result<Made> {
         let settings = self.settings.clone();
         let (tools, password, ctx) = (self.tools, self.password, self.ctx);
         let open = self.no_password;
@@ -3820,7 +3829,8 @@ impl Making<'_> {
                     // Also when that was done before: it must be about the
                     // videos that are here now. Another file can have the name
                     // of a video that was moved away.
-                    let verify = verify || !plan.is_same(index);
+                    let now = parts::video_state(&path);
+                    let verify = verify || !plan.is_same(index, now);
                     if verify {
                         details::step("Reading the video back");
                         if let Err(error) = self.verify(source, &path) {
@@ -3834,7 +3844,7 @@ impl Making<'_> {
                             )));
                         }
                         show_checked();
-                        plan.done(index, true)?;
+                        plan.done(index, true, now)?;
                     }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
@@ -3856,19 +3866,20 @@ impl Making<'_> {
             }
             // The computer stopped after the video was ready, but before that
             // was written down.
+            let now = parts::video_state(&path);
             if count > 1 && path.exists() && self.verify(source, &path).is_ok() {
-                plan.done(index, true)?;
+                plan.done(index, true, now)?;
                 worker::send("done", &[&path.display()]);
                 self.tell(source, &path, None, true)?;
                 continue;
             }
-            let frames = self.report(source, &path)?;
+            let made = self.report(source, &path)?;
             if verify {
                 self.read_back(source, &path)?;
             }
-            plan.done(index, verify)?;
+            plan.done(index, verify, made.state)?;
             worker::send("done", &[&path.display()]);
-            self.tell(source, &path, Some(frames), verify)?;
+            self.tell(source, &path, Some(made.frames), verify)?;
         }
         ensure!(
             gone.is_empty(),
@@ -3943,9 +3954,10 @@ impl Making<'_> {
     }
 
     /// Makes one video and tells about it.
-    fn report(&self, source: Source, output: &Path) -> Result<u64> {
+    fn report(&self, source: Source, output: &Path) -> Result<Made> {
         let start = Instant::now();
-        let frames = self.one(source, output)?;
+        let made = self.one(source, output)?;
+        let frames = made.frames;
         let video = describe(self.tools, output).ok();
         details::finish(start.elapsed());
         let video_size = fs::metadata(output)?.len();
@@ -3976,7 +3988,7 @@ impl Making<'_> {
                 &details::bit_rate(video_size, seconds),
             );
         }
-        Ok(frames)
+        Ok(made)
     }
 }
 

@@ -116,6 +116,17 @@ impl Before {
         })
     }
 
+    /// Fails when the files did not come out of this video. The new video must
+    /// never have less protection than what is in it.
+    fn ensure_same(&self, video: &Path, sealed: bool, restored: bool) -> Result<()> {
+        ensure!(
+            sealed == restored && state(video)? == self.state,
+            "nothing was added to {}, because {CHANGED}; start again",
+            video.display()
+        );
+        Ok(())
+    }
+
     /// Whether a video in a private folder has the same contents and date, and
     /// keeps them. That is not known when the job is cancelled halfway, so
     /// then the answer is no.
@@ -443,12 +454,7 @@ impl Making<'_> {
             found: OnceLock::new(),
         };
         let restored = decode(job.tools, video, &restoring)?;
-        // The new video must never have less protection than what is in it.
-        ensure!(
-            restored.sealed == inside.sealed && state(video)? == before.state,
-            "{} is unchanged, because {CHANGED}; start again",
-            video.display()
-        );
+        before.ensure_same(video, inside.sealed, restored.sealed)?;
         let (Some(old), Some(name)) = (restored.path, restored.name) else {
             bail!("nothing can be added to this video, because it has no names in it");
         };
@@ -470,7 +476,7 @@ impl Making<'_> {
             .prefix("new-")
             .tempdir_in(folder.path())?;
         let made = made.path().join(video.file_name().unwrap_or_default());
-        let frames = job.report(source, &made)?;
+        let frames = job.report(source, &made)?.frames;
         job.read_back(source, &made)
             .context("the old video is unchanged")?;
         let (place, kept) = replace(&made, video, &before, turn.alone, &mut folder)?;
@@ -592,6 +598,21 @@ mod tests {
             ("too late".into(), "last".into())
         );
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn nothing_is_added_when_another_video_came() {
+        let temp = tempfile::tempdir().unwrap();
+        let video = temp.path().join("v.mp4");
+        fs::write(&video, "old").unwrap();
+        let before = Before::new(&video).unwrap();
+        for sealed in [false, true] {
+            assert!(before.ensure_same(&video, sealed, sealed).is_ok());
+            assert!(before.ensure_same(&video, sealed, !sealed).is_err());
+        }
+        fs::write(&video, "other").unwrap();
+        let error = before.ensure_same(&video, false, false).unwrap_err();
+        assert!(error.to_string().contains(CHANGED), "{error:#}");
     }
 
     #[test]

@@ -3200,7 +3200,7 @@ mod tests {
         let split = Split::Size(2048);
         let mut plan =
             parts::Plan::new(input.as_path().into(), &output, Some((split, 2048)), None).unwrap();
-        plan.done(0, false).unwrap();
+        plan.done(0, false, None).unwrap();
         app.dropped(input);
         assert_eq!(app.create.unfinished, Some((1, 3)));
         assert_eq!(app.create.split, Some(split));
