@@ -28,18 +28,35 @@ fn place() -> PathBuf {
     download::cache_dir().join("open")
 }
 
-/// Restored files never go where another user can replace the folder.
+/// Restored files never go where another user can replace the folder. This
+/// also looks at the cache, which has the folder in it.
 #[cfg(unix)]
-fn ensure_own(folder: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let about = fs::metadata(folder)?;
-    // SAFETY: this only asks for a number.
-    let own = about.uid() == unsafe { libc::geteuid() };
-    ensure!(
-        own && about.mode() & 0o002 == 0,
-        "other users can change {}, so the files would not be safe there; choose another folder with FILE2VIDEO_CACHE",
-        folder.display()
-    );
+fn ensure_own(place: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let chosen = std::env::var_os("FILE2VIDEO_CACHE").is_some();
+    for (folder, ours) in [(crate::parent(place), !chosen), (place, true)] {
+        let about = fs::metadata(folder)?;
+        // SAFETY: this only asks for a number.
+        let own = about.uid() == unsafe { libc::geteuid() };
+        let open = about.mode() & 0o022 != 0;
+        if own && open && ours {
+            // Made by an earlier version, where new folders are open to a group.
+            let rights = fs::Permissions::from_mode(about.mode() & 0o7755);
+            fs::set_permissions(folder, rights)?;
+            continue;
+        }
+        ensure!(
+            own && !open,
+            "other users can change {}, so the files would not be safe there; make it a folder that only you can change, or choose another one with FILE2VIDEO_CACHE",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+/// Windows keeps the cache in the folder of the user.
+#[cfg(not(unix))]
+fn ensure_own(_: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -64,6 +81,7 @@ fn lock_file(path: &Path) -> Result<File> {
 pub fn tidy() {
     let place = place();
     if place.is_dir()
+        && ensure_own(&place).is_ok()
         && let Ok(_alone) = alone(&place)
     {
         remove_unused(&place);
@@ -77,7 +95,14 @@ fn remove_unused(place: &Path) {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let Ok(mut lock) = lock_file(&folder.join(LOCK)) else {
+        let lock = folder.join(LOCK);
+        if !lock.is_file() {
+            // Nothing is in it when it was stopped before the lock was there.
+            // Anything else is not from this program.
+            let _ = fs::remove_dir(&folder);
+            continue;
+        }
+        let Ok(mut lock) = lock_file(&lock) else {
             continue;
         };
         if lock.try_lock().is_ok() {
@@ -144,12 +169,9 @@ pub struct Disk {
 impl Disk {
     pub fn new() -> Result<Self> {
         let place = std::path::absolute(place())?;
-        fs::create_dir_all(&place)
+        download::make_folder(&place)
             .with_context(|| format!("could not make the folder {}", place.display()))?;
-        #[cfg(unix)]
-        for folder in [crate::parent(&place), &place] {
-            ensure_own(folder)?;
-        }
+        ensure_own(&place)?;
         let _alone = alone(&place)?;
         remove_unused(&place);
         let folder = private_folder(&place)?;

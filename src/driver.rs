@@ -118,7 +118,7 @@ fn remember_declined(offer: &str) {
     }
     let file = declined_file();
     let text = fs::read_to_string(&file).unwrap_or_default();
-    let _ = file.parent().map(fs::create_dir_all);
+    let _ = file.parent().map(crate::download::make_folder);
     let _ = fs::write(&file, format!("{text}{offer}\n"));
     eprintln!(
         "file2video will not ask this again; run \"file2video drivers\" to change your mind."
@@ -618,7 +618,7 @@ mod platform {
         UPDATES.get_or_init(|| {
             eprintln!("Looking for a better graphics driver on Windows Update...");
             let found = lines(SEARCH).unwrap_or_default();
-            let _ = fs::create_dir_all(crate::download::cache_dir());
+            let _ = crate::download::make_folder(&crate::download::cache_dir());
             let _ = fs::write(checked_file(), "");
             found
                 .into_iter()

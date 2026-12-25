@@ -2948,9 +2948,59 @@ fn a_video_opens_without_restoring_it() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let everybody = fs::Permissions::from_mode(0o777);
-        fs::set_permissions(dir.join("cache"), everybody).unwrap();
-        let text = try_both();
-        assert!(text.contains("FILE2VIDEO_CACHE"), "{text}");
+        for mode in [0o777, 0o775] {
+            fs::set_permissions(dir.join("cache"), fs::Permissions::from_mode(mode)).unwrap();
+            let text = try_both();
+            assert!(text.contains("FILE2VIDEO_CACHE"), "{text}");
+        }
     }
+}
+
+/// Many Linux systems give a group write access to every new folder.
+#[cfg(unix)]
+#[test]
+fn nobody_else_can_replace_the_folder_of_an_open_video() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("a.txt"), "first").unwrap();
+    success(cli(dir, &["encode", "a.txt", "a.mp4", "--no-password"]));
+    let open = |name: &str, folder: &str| {
+        let output = Command::new("sh")
+            .current_dir(dir)
+            .args(["-c", "umask 002; exec \"$0\" open a.mp4 --no-download"])
+            .arg(env!("CARGO_BIN_EXE_file2video"))
+            .env_remove("FILE2VIDEO_CACHE")
+            .env(name, dir.join(folder))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"\n")?;
+                child.wait_with_output()
+            });
+        success(output.unwrap());
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    open("FILE2VIDEO_CACHE", "chosen");
+    for folder in ["chosen", "chosen/open"] {
+        assert_eq!(mode(&dir.join(folder)) & 0o022, 0, "{folder}");
+    }
+
+    // An earlier version left the usual folder open to the group. What is not
+    // from this program stays.
+    let cache = dir.join("usual/file2video");
+    let strange = cache.join("open/strange");
+    fs::create_dir_all(&strange).unwrap();
+    fs::create_dir(cache.join("open/empty")).unwrap();
+    fs::write(strange.join("keep.txt"), "keep").unwrap();
+    for folder in [cache.join("open"), cache.clone()] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    open("XDG_CACHE_HOME", "usual");
+    assert_eq!((mode(&cache), mode(&cache.join("open"))), (0o755, 0o755));
+    assert_eq!(names(&cache.join("open")), ["lock", "strange"]);
+    assert_eq!(fs::read(strange.join("keep.txt")).unwrap(), b"keep");
 }

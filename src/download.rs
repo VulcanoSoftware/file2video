@@ -140,7 +140,7 @@ pub fn install() -> Result<PathBuf> {
             );
         }
     }
-    fs::create_dir_all(&cache).with_context(|| {
+    make_folder(&cache).with_context(|| {
         format!(
             "could not create the FFmpeg cache directory {}",
             cache.display()
@@ -285,6 +285,16 @@ pub fn cache_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("file2video")
+}
+
+/// Makes a folder of the cache. Also where new folders are open to a group,
+/// nobody else may replace what is in it.
+pub fn make_folder(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+    builder.create(path)
 }
 
 fn executable(name: &str) -> String {

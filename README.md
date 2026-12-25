@@ -182,7 +182,7 @@ A JPEG photo is compressed already, so ordinary compression gains nothing. file2
 ```
 
 - The videos are called `disk.part1of4.mp4` and so on. Every one is a normal video that can be restored in any order. Files over 64 GB, too large for one video, can be stored this way.
-- **After an interruption** (cancelled, a crash, no power), give the same command again. Videos that are ready stay, and only the one that was being made starts again. A small file, `disk.mp4.file2video-resume`, remembers how far the job is until everything is ready. It contains no password, only a way to recognise it that is as hard to guess as the password of the videos.
+- **After an interruption** (cancelled, a crash, no power), give the same command again. Videos that are ready stay, and only the one that was being made starts again. A small file, `disk.mp4.file2video-resume`, remembers how far the job is until everything is ready. A video that you already moved away is not made again. It contains no password, only a way to recognise it that is as hard to guess as the password of the videos.
 - The file must not change in between, and the size and the password must be the same.
 - **To restore**, give one of the videos when all of them are in one folder with their own names. Otherwise name them all, or their folder: `decode a.mp4 b.mp4 c.mp4 recovered`. When some are missing, the others are restored and wait as hidden files (`.file2video-…`) in the output folder; run `decode` for the missing ones and the file is complete. These hidden files are not encrypted.
 - **One video continues halfway** when it is a stealth video or a video for websites in VP9 (the default), or a grey video for websites. While it is made, the finished pictures are also kept in `disk.mp4.file2video-partial`, so there must be room for about twice the video. That only happens for jobs of more than about half a minute, and the file disappears when the video is ready. Like the video, it is encrypted. Give the same command with the same file, password and options to continue, or delete that file to start again.
@@ -440,7 +440,7 @@ Shows the files of a video, read-only, until you press Enter: `file2video open p
 | Windows | A drive letter, such as `Z:`, in Explorer | None |
 | Linux and macOS | A folder | None; a real disk would need FUSE (on macOS: macFUSE) and could not do more |
 
-The files are unpacked and checked first, in a folder in the cache that only you can open. So opening takes as long as restoring, and the files need that space in the meantime. They are removed when you close it, and after a crash or a power cut the next time you use `open` or start the window. Removed files can sometimes be recovered from a disk, so keep this in mind for secret files on a disk without encryption.
+The files are unpacked and checked first, in a folder in the cache that only you can open. `open` refuses a cache that you do not own or that others can change; the folders above it, and on Windows a location chosen with `FILE2VIDEO_CACHE`, are up to you. So opening takes as long as restoring, and the files need that space in the meantime. They are removed when you close it, and after a crash or a power cut the next time you use `open` or start the window. Removed files can sometimes be recovered from a disk, so keep this in mind for secret files on a disk without encryption.
 
 ### `verify <INPUT>...`
 

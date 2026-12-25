@@ -319,7 +319,7 @@ impl Settings {
             hex(look.background),
             if self.toured { "seen" } else { "new" },
         );
-        let _ = fs::create_dir_all(folder);
+        let _ = crate::download::make_folder(folder);
         let _ = fs::write(Self::file(folder), text);
     }
 }

@@ -154,7 +154,7 @@ impl Facts {
         lines.sort();
         // Only a guess gets lost when this fails.
         if let Some(folder) = self.file.parent() {
-            let _ = fs::create_dir_all(folder);
+            let _ = crate::download::make_folder(folder);
         }
         let _ = fs::write(&self.file, lines.concat());
     }

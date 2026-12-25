@@ -278,7 +278,7 @@ impl Calibration {
             ));
         }
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
+            crate::download::make_folder(dir)
                 .with_context(|| format!("could not create {}", dir.display()))?;
         }
         std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))

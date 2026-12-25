@@ -577,7 +577,7 @@ fn video(tools: &Tools, scene: Scene) -> Result<PathBuf> {
     if path.is_file() {
         return Ok(path);
     }
-    fs::create_dir_all(&folder)
+    crate::download::make_folder(&folder)
         .with_context(|| format!("could not make the folder {}", folder.display()))?;
     details::step("Drawing the background");
     eprintln!("Drawing the background \"{name}\", only this first time...");
