@@ -3200,7 +3200,6 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
         Operation::Decode { inputs, .. }
         | Operation::Open { inputs, .. }
         | Operation::Verify { inputs, .. } => all_direct(&parts::videos(inputs)?)?,
-        Operation::View { .. } if worker::active() => false,
         Operation::Info { input, .. }
         | Operation::View { input, .. }
         | Operation::Search { input, .. } => direct::Reader::open_file(input)?.is_some(),
@@ -3255,6 +3254,13 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
         // matches the fingerprint of a real encode run.
         return Ok(download::cached().unwrap_or(default));
     }
+    install_ffmpeg(default, ffprobe)
+}
+
+/// Downloads or installs FFmpeg, because the `default` one is not enough.
+fn install_ffmpeg(default: PathBuf, ffprobe: Option<&Path>) -> Result<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = ffprobe;
     Ok(match download::install() {
         Ok(path) => path,
         // Not a failed download; the job itself stops at its first check.
@@ -3686,6 +3692,19 @@ fn run(cli: Cli) -> Result<()> {
             look_at(&tools, &input, &password, view.clone(), &files)?;
             let view = view.lock().unwrap_or_else(|error| error.into_inner());
             if window {
+                let mut tools = tools;
+                // Only pictures need it, and not to see that they are there.
+                if alone
+                    && cli.ffmpeg.is_none()
+                    && !cli.no_download
+                    && view.has_pictures()
+                    && !download::is_complete(&tools.ffmpeg, tools.ffprobe.as_deref(), false)
+                {
+                    match install_ffmpeg(tools.ffmpeg.clone(), tools.ffprobe.as_deref()) {
+                        Ok(path) => tools.ffmpeg = path,
+                        Err(error) => eprintln!("Warning: {error:#}"),
+                    }
+                }
                 look::send(&tools, &view, std::io::stdout().lock())?;
             } else {
                 let [(_, data)] = &view.files[..] else {
@@ -3843,13 +3862,18 @@ impl Making<'_> {
                                     path.display()
                                 ))
                             })?;
-                            seen.unchanged(&path)
+                            Ok(seen)
                         };
-                        let state = match read() {
+                        let (checked, change) = match read() {
+                            Ok(seen) => (seen.unchanged(&path), true),
+                            Err(error) => (Err(error), false),
+                        };
+                        let state = match checked {
                             Ok(state) => state,
                             Err(error) => {
-                                // An earlier check says nothing any more.
-                                if !worker::cancelled() {
+                                // An earlier check says nothing any more. Only
+                                // a cancelled one says nothing itself.
+                                if change || !worker::cancelled() {
                                     plan.forget(index)?;
                                 }
                                 return Err(error);
@@ -3943,15 +3967,17 @@ impl Making<'_> {
         made: Option<parts::Seen>,
     ) -> Result<Option<parts::State>> {
         details::step("Reading the video back");
-        let own = match &made {
-            Some(made) => extend::Before::of_new(path, made)?,
-            None => None,
-        };
+        // Otherwise this could be a good video of another program.
+        let made = made.with_context(|| {
+            format!(
+                "{} is ready, but could not be recognised, so it was not checked; keep the file, or check the video with the verify command",
+                path.display()
+            )
+        })?;
+        let own = extend::Before::of_new(path, &made)?;
         let seen = parts::Seen::new(path)?;
         let Err(error) = self.verify(source, path) else {
-            if let Some(made) = made {
-                made.ensure_at(path)?;
-            }
+            made.ensure_at(path)?;
             let state = seen.unchanged(path)?;
             show_checked();
             return Ok(state);

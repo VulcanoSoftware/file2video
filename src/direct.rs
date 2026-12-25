@@ -362,8 +362,17 @@ pub struct Frames {
 
 impl Frames {
     /// `None` for files that need FFmpeg.
-    pub fn open(path: &Path) -> Option<Self> {
-        let file = crate::payload::open_file(path).ok()?;
+    pub fn open(path: &Path) -> Result<Option<Self>> {
+        // FFmpeg cannot read it either, so there is no reason to look for it.
+        let file = crate::payload::open_file(path).map_err(|error| {
+            let gone = error.kind() == io::ErrorKind::NotFound;
+            let problem = if gone { "find" } else { "read" };
+            anyhow::Error::new(error).context(format!("could not {problem} {}", path.display()))
+        })?;
+        Ok(Self::of(file))
+    }
+
+    fn of(file: File) -> Option<Self> {
         let index = mp4::Index::read(&file)?;
         let (width, height) = (index.width, index.height);
         let possible = !index.vp9
@@ -453,7 +462,7 @@ pub struct Reader {
 impl Reader {
     /// Reads the video without FFmpeg; `None` when that is not possible.
     pub fn open_file(path: &Path) -> Result<Option<Self>> {
-        let Some(frames) = Frames::open(path) else {
+        let Some(frames) = Frames::open(path)? else {
             return Ok(None);
         };
         let (width, height) = frames.size();

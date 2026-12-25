@@ -2684,6 +2684,34 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert!(fs::read(dir.join("back.bin")).unwrap() == data);
 }
 
+/// A folder without programs, so that nothing can be downloaded either.
+#[test]
+fn the_window_shows_text_without_ffmpeg() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("empty")).unwrap();
+    fs::write(dir.join("note.txt"), "some words").unwrap();
+    success(cli(dir, &["encode", "note.txt", "v.mp4", "--no-password"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .args(["view", "v.mp4", "note.txt"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .env("FILE2VIDEO_CACHE", dir.join("empty"))
+        .env("PATH", dir.join("empty"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert!(output.stdout.ends_with(b"some words"), "{text}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_pipe_instead_of_a_video_does_not_block() {
@@ -2717,6 +2745,8 @@ fn a_pipe_instead_of_a_video_does_not_block() {
         }
         let text = failure(child.wait_with_output().unwrap());
         assert!(text.contains("regular file"), "{arguments:?}: {text}");
+        // That was clear before anybody needed FFmpeg.
+        assert!(!text.contains("FFmpeg"), "{arguments:?}: {text}");
     }
 }
 

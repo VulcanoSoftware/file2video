@@ -222,6 +222,14 @@ fn picture_kind(data: &[u8]) -> Option<&'static str> {
     })
 }
 
+impl View {
+    /// Whether `send` needs FFmpeg.
+    pub fn has_pictures(&self) -> bool {
+        let mut files = self.files.iter();
+        files.any(|(_, data)| picture_kind(data).is_some())
+    }
+}
+
 /// The picture in the format that `preview::read` knows, made to fit.
 fn picture(tools: &Tools, data: &[u8]) -> Option<Vec<u8>> {
     const SIZE: usize = 1200;
