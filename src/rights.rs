@@ -341,7 +341,8 @@ mod tests {
         };
         copy_list(&new, &old).unwrap();
         assert!(list(&new).is_empty());
-        told("chmod", &["+a", "group:staff deny read"], &old);
+        // Not a group of this user, who must be able to read the old one.
+        told("chmod", &["+a", "group:nobody deny read"], &old);
         copy_list(&new, &old).unwrap();
         assert!(!list(&new).is_empty());
         assert_eq!(list(&new), list(&old));
