@@ -116,11 +116,11 @@ impl Before {
         })
     }
 
-    /// The same for a video that this process made, with its state from before
-    /// anybody else could find it. Nothing when another file has its name now.
-    pub fn of_new(video: &Path, made: Option<crate::parts::State>) -> Result<Option<Self>> {
+    /// The same for a video that this process made. Nothing when another file
+    /// has its name now, or when it was changed.
+    pub fn of_new(video: &Path, made: &crate::parts::Seen) -> Result<Option<Self>> {
         let now = Self::new(video)?;
-        Ok((made.is_some() && made == crate::parts::video_state(video)).then_some(now))
+        Ok(made.unchanged(video).is_ok().then_some(now))
     }
 
     /// Fails when the files did not come out of this video. The new video must
@@ -485,7 +485,7 @@ impl Making<'_> {
         let made = made.path().join(video.file_name().unwrap_or_default());
         let new = job.report(source, &made)?;
         let frames = new.frames;
-        job.read_back(source, &made, new.state)
+        job.read_back(source, &made, new.seen)
             .context("the old video is unchanged")?;
         let (place, kept) = replace(&made, video, &before, turn.alone, &mut folder)?;
         details::file(details::Group::Output, &place);
@@ -648,12 +648,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let video = temp.path().join("v.mp4");
         fs::write(&video, "made here").unwrap();
-        let made = crate::parts::video_state(&video);
-        assert!(Before::of_new(&video, made).unwrap().is_some());
-        assert!(Before::of_new(&video, None).unwrap().is_none());
-        // Before anybody looked at it.
-        fs::write(&video, "from another program").unwrap();
-        assert!(Before::of_new(&video, made).unwrap().is_none());
+        let made = crate::parts::Seen::new(&video).unwrap();
+        assert!(Before::of_new(&video, &made).unwrap().is_some());
+        // Before anybody looked at it, and with the same size and date.
+        let other = temp.path().join("other");
+        fs::write(&other, "elsewhere").unwrap();
+        let file = OpenOptions::new().write(true).open(&other).unwrap();
+        file.set_modified(state(&video).unwrap().1.unwrap())
+            .unwrap();
+        drop(file);
+        fs::rename(&video, temp.path().join("away")).unwrap();
+        fs::rename(&other, &video).unwrap();
+        assert!(Before::of_new(&video, &made).unwrap().is_none());
     }
 
     #[cfg(any(target_os = "linux", windows))]

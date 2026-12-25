@@ -632,19 +632,20 @@ fn free_path(path: &Path) -> PathBuf {
     free
 }
 
-/// Gives a new file its name. Also says how it was before anybody else could
-/// find it.
-fn publish(file: NamedTempFile, path: &Path) -> Result<Option<parts::State>> {
-    let state = parts::video_state(file.path());
+/// Gives a new file its name. Also remembers which file that is, from before
+/// anybody else could find it.
+fn publish(file: NamedTempFile, path: &Path) -> Result<Option<parts::Seen>> {
+    // Not worth losing the file for.
+    let seen = parts::Seen::new(file.path()).ok();
     file.persist_noclobber(path)
         .with_context(|| format!("could not publish {}", path.display()))?;
-    Ok(state)
+    Ok(seen)
 }
 
 /// A new video.
 struct Made {
     frames: u64,
-    state: Option<parts::State>,
+    seen: Option<parts::Seen>,
 }
 
 /// Encrypts or scrambles the file into a temporary file. An encoder that fails
@@ -852,8 +853,8 @@ fn encode(
         details::show("Encoder", "none needed, the bytes are the pixels");
         let stream = seal(payload, password.as_ref(), None)?;
         let written = direct::encode(shape, settings.fps, parity, layout, dir, stream)?;
-        let state = publish(written, output)?;
-        return Ok(Made { frames, state });
+        let seen = publish(written, output)?;
+        return Ok(Made { frames, seen });
     }
 
     let mut tools = tools.clone();
@@ -941,8 +942,8 @@ fn encode(
             }
         }
     };
-    let state = publish(written, output)?;
-    Ok(Made { frames, state })
+    let seen = publish(written, output)?;
+    Ok(Made { frames, seen })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1183,11 +1184,11 @@ fn encode_online(
             stream,
             journal.as_ref(),
         )?;
-        let state = publish(written, output)?;
+        let seen = publish(written, output)?;
         if let Some(journal) = journal {
             journal.remove();
         }
-        return Ok(Made { frames, state });
+        return Ok(Made { frames, seen });
     }
     // The pattern hardly changes, so a processor is fast enough, and x264
     // makes far smaller videos than a GPU at this quality.
@@ -1218,11 +1219,11 @@ fn encode_online(
         start.as_slice().chain(&mut staged),
         journal.as_ref(),
     )?;
-    let state = publish(written, output)?;
+    let seen = publish(written, output)?;
     if let Some(journal) = journal {
         journal.remove();
     }
-    Ok(Made { frames, state })
+    Ok(Made { frames, seen })
 }
 
 /// The stealth options of `encode`, before the config defaults apply.
@@ -1536,11 +1537,11 @@ fn encode_stealth(
         }
     }
     let tmp = tmp.expect("a stealth write attempt succeeded");
-    let state = publish(tmp, output)?;
+    let seen = publish(tmp, output)?;
     if let Some(journal) = journal {
         journal.remove();
     }
-    Ok(Made { frames, state })
+    Ok(Made { frames, seen })
 }
 
 /// Recognises a background video, also after a restart.
@@ -3832,20 +3833,20 @@ impl Making<'_> {
                     let verify = verify || !plan.is_same(index, parts::video_state(&path));
                     if verify {
                         details::step("Reading the video back");
-                        let read = parts::while_same(&path, || self.verify(source, &path));
-                        let state = match read {
-                            Ok(state) => state,
-                            Err(error) if worker::cancelled() => return Err(error),
-                            Err(error) => {
-                                plan.forget(index)?;
-                                return Err(error.context(format!(
-                                    "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
-                                    path.display()
-                                )));
+                        let seen = parts::Seen::new(&path)?;
+                        if let Err(error) = self.verify(source, &path) {
+                            if worker::cancelled() {
+                                return Err(error);
                             }
-                        };
+                            plan.forget(index)?;
+                            return Err(error.context(format!(
+                                "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
+                                path.display()
+                            )));
+                        }
+                        let state = seen.unchanged(&path)?;
                         show_checked();
-                        plan.done(index, state.is_some(), state)?;
+                        plan.done(index, true, state)?;
                     }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
@@ -3868,19 +3869,23 @@ impl Making<'_> {
             // The computer stopped after the video was ready, but before that
             // was written down.
             if count > 1 && path.exists() {
-                let read = parts::while_same(&path, || self.verify(source, &path));
-                if let Ok(state) = read {
-                    plan.done(index, state.is_some(), state)?;
+                let seen = parts::Seen::new(&path)?;
+                if self.verify(source, &path).is_ok() {
+                    plan.done(index, true, seen.unchanged(&path)?)?;
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, true)?;
                     continue;
                 }
             }
-            let made = self.report(source, &path)?;
-            let checked = verify && self.read_back(source, &path, made.state)?;
-            plan.done(index, checked, made.state)?;
+            let Made { frames, seen } = self.report(source, &path)?;
+            let state = if verify {
+                self.read_back(source, &path, seen)?
+            } else {
+                seen.and_then(|seen| seen.state)
+            };
+            plan.done(index, verify, state)?;
             worker::send("done", &[&path.display()]);
-            self.tell(source, &path, Some(made.frames), verify)?;
+            self.tell(source, &path, Some(frames), verify)?;
         }
         ensure!(
             gone.is_empty(),
@@ -3919,23 +3924,34 @@ impl Making<'_> {
         Ok(())
     }
 
-    /// Checks a new video, and removes it when it is wrong. `made` is how it
-    /// was before anybody else could find it. Also says whether that is
-    /// certainly the video that was read.
-    fn read_back(&self, source: Source, path: &Path, made: Option<parts::State>) -> Result<bool> {
+    /// Checks a new video, and removes it when it is wrong. `made` is the file
+    /// that this process made. Says how the video was when it was read.
+    fn read_back(
+        &self,
+        source: Source,
+        path: &Path,
+        made: Option<parts::Seen>,
+    ) -> Result<Option<parts::State>> {
         details::step("Reading the video back");
-        let own = extend::Before::of_new(path, made)?;
-        let error = match parts::while_same(path, || self.verify(source, path)) {
-            Ok(read) => {
-                show_checked();
-                return Ok(read.is_some() && read == made);
+        let own = match &made {
+            Some(made) => extend::Before::of_new(path, made)?,
+            None => None,
+        };
+        let seen = parts::Seen::new(path)?;
+        let Err(error) = self.verify(source, path) else {
+            if let Some(made) = made {
+                made.ensure_at(path)?;
             }
-            Err(error) => error,
+            let state = seen.unchanged(path)?;
+            show_checked();
+            return Ok(state);
         };
         // A video that is only not checked yet can still be good.
         if worker::cancelled() {
             return Err(error);
         }
+        // Windows cannot always remove a file that is open.
+        drop((made, seen));
         let removed = own.is_some_and(|own| extend::discard(path, &own));
         Err(error.context(if removed {
             "the new video does not give the file back, and was removed; keep the file"

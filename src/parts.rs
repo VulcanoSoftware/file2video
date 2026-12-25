@@ -306,17 +306,70 @@ pub type State = (u64, u128);
 /// The size and the date of a video. A date that cannot be written down does
 /// not count, so that the video is read back.
 pub fn video_state(path: &Path) -> Option<State> {
-    let about = fs::metadata(path).ok()?;
+    state_of(&fs::metadata(path).ok()?)
+}
+
+fn state_of(about: &fs::Metadata) -> Option<State> {
     let age = about.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some((about.len(), age.as_nanos()))
 }
 
-/// Reads a video with `look`. Gives how the video is, or nothing when it
-/// changed in the meantime: then it is not known which one was read.
-pub fn while_same(path: &Path, look: impl FnOnce() -> Result<()>) -> Result<Option<State>> {
-    let before = video_state(path);
-    look()?;
-    Ok(before.filter(|_| before == video_state(path)))
+/// A video that stays recognisable: no other file can be the same one while
+/// this is open, also when it has the same name, size and date.
+pub struct Seen {
+    file: File,
+    pub state: Option<State>,
+}
+
+impl Seen {
+    pub fn new(path: &Path) -> Result<Self> {
+        let open = || {
+            let file = File::open(path)?;
+            let state = state_of(&file.metadata()?);
+            Ok::<_, io::Error>(Self { file, state })
+        };
+        open().with_context(|| format!("could not read {}", path.display()))
+    }
+
+    /// Whether this file still has that name.
+    pub fn is_at(&self, path: &Path) -> bool {
+        let same = || {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let place = |about: fs::Metadata| (about.dev(), about.ino());
+                Ok::<_, io::Error>(place(self.file.metadata()?) == place(fs::metadata(path)?))
+            }
+            #[cfg(not(unix))]
+            {
+                use same_file::Handle;
+                let own = Handle::from_file(self.file.try_clone()?)?;
+                Ok::<_, io::Error>(own == Handle::from_path(path)?)
+            }
+        };
+        same().unwrap_or(false)
+    }
+
+    /// Fails when another file has that name now.
+    pub fn ensure_at(&self, path: &Path) -> Result<()> {
+        ensure!(self.is_at(path), changed(path));
+        Ok(())
+    }
+
+    /// How the video was all the time since `new`. Fails when it changed: then
+    /// it is not known what was read.
+    pub fn unchanged(&self, path: &Path) -> Result<Option<State>> {
+        self.ensure_at(path)?;
+        ensure!(video_state(path) == self.state, changed(path));
+        Ok(self.state)
+    }
+}
+
+fn changed(path: &Path) -> String {
+    format!(
+        "{} changed while it was read back, so it is not certain that it is right; keep the file, and check the video with the verify command",
+        path.display()
+    )
 }
 
 /// Puts a new file in the place of an old one. A virus scanner on Windows can
@@ -541,8 +594,8 @@ impl<'a> Plan<'a> {
     }
 
     /// Remembers that a video is ready, and whether it was read back. `video`
-    /// is from before that and before anybody else could find it, because
-    /// another file can have its name by now.
+    /// is how it was when it was made or read, because another file can have
+    /// its name by now.
     pub fn done(&mut self, index: u32, checked: bool, video: Option<State>) -> Result<()> {
         let Some(resume) = &self.resume else {
             return Ok(());
@@ -825,16 +878,31 @@ mod tests {
     }
 
     #[test]
-    fn a_video_that_changes_while_it_is_read_is_not_known() -> Result<()> {
+    fn a_video_that_changes_while_it_is_read_is_noticed() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let video = temp.path().join("v.mp4");
         fs::write(&video, "video")?;
-        assert!(while_same(&video, || Ok(()))?.is_some_and(|state| state.0 == 5));
-        let replaced = while_same(&video, || Ok(fs::write(&video, "another video")?))?;
-        assert!(replaced.is_none());
-        let moved = while_same(&video, || Ok(fs::remove_file(&video)?))?;
-        assert!(moved.is_none());
-        assert!(while_same(&video, || bail!("wrong")).is_err());
+        let seen = Seen::new(&video)?;
+        assert_eq!(seen.unchanged(&video)?, video_state(&video));
+        assert!(seen.state.is_some_and(|state| state.0 == 5));
+        // Another file with the same name, size and date.
+        let other = temp.path().join("other");
+        fs::write(&other, "wrong")?;
+        let file = OpenOptions::new().write(true).open(&other)?;
+        file.set_modified(fs::metadata(&video)?.modified()?)?;
+        drop(file);
+        let away = temp.path().join("away");
+        fs::rename(&video, &away)?;
+        assert!(seen.unchanged(&video).is_err());
+        fs::rename(&other, &video)?;
+        assert_eq!(video_state(&video), seen.state);
+        assert!(!seen.is_at(&video) && seen.is_at(&away));
+        let error = seen.unchanged(&video).unwrap_err();
+        assert!(error.to_string().contains("changed while"), "{error:#}");
+        // The same file with other contents.
+        let seen = Seen::new(&video)?;
+        fs::write(&video, "longer")?;
+        assert!(seen.is_at(&video) && seen.unchanged(&video).is_err());
         Ok(())
     }
 
