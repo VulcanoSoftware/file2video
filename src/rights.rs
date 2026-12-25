@@ -353,26 +353,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_same_people_can_open_it() {
-        let (_temp, new, old) = files();
+        let (temp, new, old) = files();
         let list = |path: &Path| told("icacls", &[], path);
-        copy_list(&new, &old).unwrap();
-        assert_eq!(list(&new), list(&old));
-        let usual = list(&old);
-        let change = |arguments: &[&str]| {
+        let change = |path: &Path, arguments: &[&str]| {
             let output = std::process::Command::new("icacls")
-                .arg(&old)
+                .arg(path)
                 .args(arguments)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
         };
+        copy_list(&new, &old).unwrap();
+        assert_eq!(list(&new), list(&old));
+        // New files get this from their folder.
+        change(temp.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)F"]);
+        for path in [&new, &old] {
+            fs::remove_file(path).unwrap();
+            fs::write(path, "again").unwrap();
+        }
+        let usual = list(&old);
+        assert!(usual.contains("(I)"), "{usual}");
         // One more person, and then only what is said about this file itself.
-        change(&["/grant", "*S-1-5-32-546:R"]);
+        change(&old, &["/grant", "*S-1-5-32-546:R"]);
         copy_list(&new, &old).unwrap();
         assert_ne!(list(&new), usual);
         assert_eq!(list(&new), list(&old));
-        change(&["/inheritance:d"]);
-        change(&["/remove", "*S-1-5-32-546"]);
+        change(&old, &["/inheritance:d"]);
+        change(&old, &["/remove", "*S-1-5-32-546"]);
         copy_list(&new, &old).unwrap();
         assert_eq!(list(&new), list(&old));
         assert_ne!(list(&new), usual);
