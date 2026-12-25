@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::UNIX_EPOCH;
 use tempfile::NamedTempFile;
 
 /// How much of the file goes into every video.
@@ -300,9 +301,12 @@ impl Saved {
     }
 }
 
-/// The size and the date of a video.
+/// The size and the date of a video. A date that cannot be written down does
+/// not count, so that the video is read back.
 fn video_state(path: &Path) -> Option<(u64, u128)> {
-    Source::from(path).state().ok()
+    let about = fs::metadata(path).ok()?;
+    let age = about.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((about.len(), age.as_nanos()))
 }
 
 /// Puts a new file in the place of an old one. A virus scanner on Windows can
@@ -830,6 +834,16 @@ mod tests {
         assert!(start(1024, None)?.is_same(1));
         fs::write(&video, "other video")?;
         assert!(!start(1024, None)?.is_same(1));
+        // A date before 1970 says nothing.
+        let ancient = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
+        let file = OpenOptions::new().write(true).open(&video)?;
+        file.set_modified(ancient)?;
+        plan.done(1, true)?;
+        assert!(!plan.is_same(1));
+        file.set_modified(std::time::SystemTime::now())?;
+        drop(file);
+        plan.done(1, true)?;
+        assert!(plan.is_same(1));
         // Earlier versions did not know.
         let text = fs::read_to_string(resume_path(&output))?;
         let (known, _) = text.split_once("checked").unwrap();
