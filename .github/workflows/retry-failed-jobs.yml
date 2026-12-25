@@ -32,20 +32,25 @@ jobs:
             echo "retry=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # A rerun covers all failed jobs, so one real failure is a reason to
+          # leave the whole run alone.
           retry=false
           while read -r job_id; do
             [[ -z "$job_id" ]] && continue
             if gh api "repos/{owner}/{repo}/check-runs/$job_id/annotations" \
                  --jq '.[].message' | grep -qi 'was not acquired by'; then
               retry=true
+            else
+              echo "Job $job_id failed for another reason"
+              retry=false
               break
             fi
           done < <(gh run view "$RUN_ID" --attempt "$RUN_ATTEMPT" --json jobs \
             --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .databaseId')
           if [[ "$retry" == "true" ]]; then
-            echo "Found jobs that failed to acquire a hosted runner"
+            echo "All failed jobs are jobs that failed to acquire a hosted runner"
           else
-            echo "No runner acquisition failures found; real failures are not retried"
+            echo "Not only runner acquisition failures; real failures are not retried"
           fi
           echo "retry=$retry" >> "$GITHUB_OUTPUT"
 
@@ -66,7 +71,10 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         # Somebody can have started a new attempt during the wait.
         run: |
-          current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt)
+          # When that is not known, GitHub itself refuses to rerun a run that
+          # is still going.
+          current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt) ||
+            current=$RUN_ATTEMPT
           if [[ "$current" != "$RUN_ATTEMPT" ]]; then
             echo "The run is on attempt $current already; this was about attempt $RUN_ATTEMPT"
             exit 0
