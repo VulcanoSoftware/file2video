@@ -140,20 +140,21 @@ def main():
     if head is None:
         print("The head repository no longer exists")
         return
-    pulls = json.loads(gh(
-        "--method", "GET", f"repos/{repo}/pulls", "-f", "state=open",
-        "-f", f"head={head['owner']['login']}:{run['head_branch']}",
-    ))
-    # An older run can finish last; it must not replace the newest builds.
-    numbers = [pull["number"] for pull in pulls if pull["head"]["sha"] == run["head_sha"]]
-    if not numbers:
-        print(f"{run['head_sha']} is not the latest commit of an open pull request")
-        return
     artifacts = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/artifacts?per_page=100"))
     # Only the newest attempt of every job.
     jobs = json.loads(gh(f"repos/{repo}/actions/runs/{args.run_id}/jobs?filter=latest&per_page=100"))["jobs"]
     builds = newest_builds(artifacts["artifacts"], succeeded(jobs))
     body = render(repo_url, run, builds, head["full_name"] != repo, never_started(jobs))
+    pulls = json.loads(gh(
+        "--method", "GET", f"repos/{repo}/pulls", "-f", "state=open",
+        "-f", f"head={head['owner']['login']}:{run['head_branch']}",
+    ))
+    # An older run can finish last; it must not replace the newest builds.
+    # Asked last, because a new commit can come at any moment.
+    numbers = [pull["number"] for pull in pulls if pull["head"]["sha"] == run["head_sha"]]
+    if not numbers:
+        print(f"{run['head_sha']} is not the latest commit of an open pull request")
+        return
     for number in numbers:
         if args.dry_run:
             print(f"Pull request {number}:\n{body}")

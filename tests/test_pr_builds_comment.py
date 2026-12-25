@@ -28,14 +28,16 @@ def job(platform, conclusion, steps):
 
 
 class CommentTests(unittest.TestCase):
-    def post(self, pull_sha, comments=""):
+    def post(self, pull_sha, comments="", newer_after=None):
+        """`newer_after`: a new commit comes right after this call."""
         calls = []
 
         def gh(*args, **options):
             calls.append((args, options))
             path = next(arg for arg in args if arg.startswith("repos/"))
             if path.endswith("/pulls"):
-                return json.dumps([{"number": 45, "head": {"sha": pull_sha}}])
+                newer = newer_after and any(newer_after in arg for old, _ in calls for arg in old)
+                return json.dumps([{"number": 45, "head": {"sha": "0b" * 20 if newer else pull_sha}}])
             if "/artifacts" in path:
                 return json.dumps({"artifacts": [artifact(1, "linux-x86_64")]})
             if "/jobs" in path:
@@ -104,6 +106,9 @@ class CommentTests(unittest.TestCase):
 
     def test_an_outdated_run_does_not_comment(self):
         self.assertEqual(self.post("0b" * 20), [])
+
+    def test_a_commit_that_comes_in_between_counts(self):
+        self.assertEqual(self.post(SHA, newer_after="/jobs"), [])
 
 
 if __name__ == "__main__":
