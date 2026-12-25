@@ -3844,7 +3844,14 @@ impl Making<'_> {
                                 path.display()
                             )));
                         }
-                        let state = seen.unchanged(&path)?;
+                        let state = match seen.unchanged(&path) {
+                            Ok(state) => state,
+                            Err(error) => {
+                                // An earlier check says nothing any more.
+                                plan.forget(index)?;
+                                return Err(error);
+                            }
+                        };
                         show_checked();
                         plan.done(index, true, state)?;
                     }

@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 /// How much of the file goes into every video.
@@ -314,19 +314,37 @@ fn state_of(about: &fs::Metadata) -> Option<State> {
     Some((about.len(), age.as_nanos()))
 }
 
+fn exact(about: &fs::Metadata) -> (u64, Option<SystemTime>) {
+    (about.len(), about.modified().ok())
+}
+
 /// A video that stays recognisable: no other file can be the same one while
 /// this is open, also when it has the same name, size and date.
 pub struct Seen {
     file: File,
+    /// Also for a date that cannot be written down.
+    exact: (u64, Option<SystemTime>),
     pub state: Option<State>,
 }
 
 impl Seen {
     pub fn new(path: &Path) -> Result<Self> {
         let open = || {
-            let file = File::open(path)?;
-            let state = state_of(&file.metadata()?);
-            Ok::<_, io::Error>(Self { file, state })
+            let mut options = File::options();
+            options.read(true);
+            // A pipe would wait for somebody who writes in it.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+            let file = options.open(path)?;
+            let about = file.metadata()?;
+            if !about.is_file() {
+                return Err(io::Error::other("this is not a normal file"));
+            }
+            Ok(Self {
+                file,
+                exact: exact(&about),
+                state: state_of(&about),
+            })
         };
         open().with_context(|| format!("could not read {}", path.display()))
     }
@@ -360,7 +378,12 @@ impl Seen {
     /// it is not known what was read.
     pub fn unchanged(&self, path: &Path) -> Result<Option<State>> {
         self.ensure_at(path)?;
-        ensure!(video_state(path) == self.state, changed(path));
+        // Not when the rights or other properties changed: a backup or a player
+        // may do that with a good video.
+        ensure!(
+            fs::metadata(path).is_ok_and(|now| exact(&now) == self.exact),
+            changed(path)
+        );
         Ok(self.state)
     }
 }
@@ -903,7 +926,29 @@ mod tests {
         let seen = Seen::new(&video)?;
         fs::write(&video, "longer")?;
         assert!(seen.is_at(&video) && seen.unchanged(&video).is_err());
+        // Also when both dates are too old to write down.
+        let ancient = |seconds| UNIX_EPOCH - std::time::Duration::from_secs(seconds);
+        let file = OpenOptions::new().write(true).open(&video)?;
+        file.set_modified(ancient(9))?;
+        let seen = Seen::new(&video)?;
+        assert_eq!(seen.unchanged(&video)?, None);
+        file.set_len(2)?;
+        file.set_modified(ancient(9))?;
+        assert!(seen.unchanged(&video).is_err());
+        assert!(Seen::new(temp.path()).is_err());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_with_the_name_of_a_video_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let pipe = temp.path().join("v.mp4");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a valid string that lives long enough.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(Seen::new(&pipe).is_err());
     }
 
     #[test]
