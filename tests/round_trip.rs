@@ -2951,8 +2951,11 @@ fn a_video_opens_without_restoring_it() {
     assert_eq!(left(), 1);
     #[cfg(unix)]
     {
-        let id = child.id().to_string();
-        success(Command::new("kill").args(["-TERM", &id]).output().unwrap());
+        // As soon as it says where the files are, closing must work. Starting
+        // `kill` takes longer than what can go wrong there.
+        let id = child.id().try_into().unwrap();
+        // SAFETY: this only sends a signal to our own process.
+        assert_eq!(unsafe { libc::kill(id, libc::SIGTERM) }, 0);
     }
     #[cfg(not(unix))]
     child.stdin.take().unwrap().write_all(b"\n").unwrap();

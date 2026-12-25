@@ -201,6 +201,11 @@ impl Disk {
 
     /// Shows the files that were written, and says where.
     pub fn show(&mut self) -> Result<PathBuf> {
+        // From the moment that somebody knows where the files are, closing
+        // must remove them.
+        if !worker::active() {
+            listen();
+        }
         let files = self.files();
         protect(&files, true)?;
         // A package is one folder.
@@ -243,7 +248,6 @@ impl Drop for Disk {
 /// Waits until somebody closes the disk: with the window, Enter or Ctrl+C.
 pub fn wait() {
     if !worker::active() {
-        listen();
         std::thread::spawn(|| {
             let mut byte = [0];
             let count = std::io::stdin().read(&mut byte).unwrap_or(0);
