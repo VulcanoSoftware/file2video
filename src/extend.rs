@@ -54,8 +54,9 @@ fn hash(video: &Path, check: Check) -> Result<[u8; 32]> {
     }
 }
 
-/// Whether a program has a file open to write in it. Only Linux and Windows
-/// tell that, and some network disks do not.
+/// Whether a program can have a file open to write in it. The answer is also
+/// yes when that is not certain, like for a file of another user or on some
+/// network disks. Only macOS has no way to ask it at all.
 fn being_written(file: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -63,7 +64,7 @@ fn being_written(file: &Path) -> bool {
         // Not in the libc crate for every system.
         const F_SETSIG: libc::c_int = 10;
         let Ok(file) = fs::File::open(file) else {
-            return false;
+            return true;
         };
         // Nobody can have it open for writing when this lease is given.
         // SAFETY: these calls only take numbers, and the file is open.
@@ -73,18 +74,17 @@ fn being_written(file: &Path) -> bool {
             libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK)
         };
         // The lease ends when the file is closed here.
-        lease == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+        lease == -1
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ_AND_DELETE: u32 = 1 | 4;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
         let opened = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ_AND_DELETE)
             .open(file);
-        opened.is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+        opened.is_err()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -637,6 +637,23 @@ mod tests {
         assert!(!stays_open(&other));
         assert_eq!(fs::read(&old).unwrap(), b"new one");
         assert_eq!(fs::read(&other).unwrap(), b"old and late");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_video_stays_when_the_system_does_not_tell_who_writes_in_it() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        // There are no leases for folders, just like on some disks.
+        assert!(being_written(temp.path()));
+        assert!(being_written(&temp.path().join("none")));
+        // A file that this user can read, but that belongs to another one.
+        let file = Path::new("/etc/passwd");
+        // SAFETY: this only gives a number.
+        let user = unsafe { libc::geteuid() };
+        if user != 0 && fs::metadata(file).is_ok_and(|about| about.uid() != user) {
+            assert!(being_written(file));
+        }
     }
 
     #[test]
