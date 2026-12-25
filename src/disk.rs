@@ -7,7 +7,7 @@
 //! Everything goes away when it is closed. After a crash or a power cut the
 //! next start does that.
 
-use crate::{download, private_folder, worker};
+use crate::{closed_folder, download, worker};
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
@@ -200,7 +200,7 @@ impl Disk {
         ensure_own(&place)?;
         let _alone = alone(&place)?;
         remove_unused(&place);
-        let folder = private_folder(&place)?;
+        let folder = closed_folder(&place)?;
         let lock = lock_file(&folder.path().join(LOCK))?;
         lock.lock()?;
         fs::create_dir(folder.path().join(FILES))?;

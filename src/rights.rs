@@ -130,10 +130,27 @@ pub fn only_owner(file: &Path) -> Result<()> {
 #[cfg(windows)]
 pub fn only_owner(file: &Path) -> Result<()> {
     match windows::List::of(file)? {
-        Some(_) => windows::List::of_owner()?.give(file),
+        Some(_) => windows::List::of_owner(false)?.give(file),
         // This disk does not have them.
         None => Ok(()),
     }
+}
+
+/// Takes away what a new folder got from the one that it is in, so also what
+/// its files would get. The ordinary rights are up to who made it.
+pub fn close_folder(folder: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if macos::List::of(folder)?.is_some() {
+        macos::give(folder, None)?;
+    }
+    #[cfg(windows)]
+    if windows::List::of(folder)?.is_some() {
+        windows::List::of_owner(true)?.give(folder)?;
+    }
+    // On Linux, the ordinary rights of the group are also a limit for
+    // everybody in the list.
+    let _ = folder;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -268,9 +285,14 @@ mod windows {
             Ok(Some(found))
         }
 
-        /// One for only the owner, the system and administrators.
-        pub fn of_owner() -> Result<Self> {
-            let text = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+        /// One for only the owner, the system and administrators, which can
+        /// also be for everything in a folder.
+        pub fn of_owner(inside: bool) -> Result<Self> {
+            let text = if inside {
+                "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            } else {
+                "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+            };
             let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
             let mut made = Self {
                 all: null_mut(),
@@ -468,6 +490,24 @@ mod tests {
         only_owner(&new).unwrap();
         assert!(list(&new).is_empty());
         assert!(told("ls", &["-l"], &new).starts_with("-rw-------"));
+
+        // The same for a folder, and for what comes in it.
+        let list = |path: &Path| told("ls", &["-lde"], path).lines().count() - 1;
+        let folder = temp.path().join("folder");
+        told(
+            "chmod",
+            &[
+                "+a",
+                "group:everyone allow list,directory_inherit,file_inherit",
+            ],
+            temp.path(),
+        );
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("before"), "").unwrap();
+        assert!(list(&folder) > 0 && list(&folder.join("before")) > 0);
+        close_folder(&folder).unwrap();
+        fs::write(folder.join("file"), "").unwrap();
+        assert_eq!((list(&folder), list(&folder.join("file"))), (0, 0));
     }
 
     #[cfg(windows)]
@@ -526,6 +566,22 @@ mod tests {
         assert!(!own.contains("(I)") && own != less, "{own}");
         assert_eq!(own.matches("(F)").count(), 3, "{own}");
         assert_eq!(fs::read(&new).unwrap(), b"new");
+
+        // The same for everything that comes in a folder.
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        close_folder(&folder).unwrap();
+        let (inside, file) = (folder.join("inside"), folder.join("inside/file"));
+        fs::create_dir(&inside).unwrap();
+        fs::write(&file, "secret").unwrap();
+        for path in [&folder, &inside, &file] {
+            let own = list(path);
+            // Every line is about somebody who may do everything.
+            assert_eq!(own.matches("(F)").count(), 3, "{own}");
+            assert_eq!(own.matches(":(").count(), 3, "{own}");
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"secret");
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

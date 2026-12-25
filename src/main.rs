@@ -601,6 +601,20 @@ fn private_folder(dir: &Path) -> Result<tempfile::TempDir> {
         .with_context(|| format!("could not make a folder in {}", dir.display()))
 }
 
+/// The same, also when the folder around it lets others in on Windows and
+/// macOS. A file keeps its rights when it moves, so this is not for files that
+/// leave it as they are.
+fn closed_folder(dir: &Path) -> Result<tempfile::TempDir> {
+    let folder = private_folder(dir)?;
+    rights::close_folder(folder.path()).with_context(|| {
+        format!(
+            "could not make a folder in {} that only you can open; use another disk for this",
+            dir.display()
+        )
+    })?;
+    Ok(folder)
+}
+
 fn mode_name(intra: bool, chroma: bool) -> &'static str {
     MODES
         .iter()

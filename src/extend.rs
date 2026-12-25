@@ -11,7 +11,8 @@ use crate::turn::Turn;
 use crate::video::Gpu;
 use crate::{Config, DecodeOptions, Found, Goal, Making, Restored, Restoring};
 use crate::{
-    decode, describe, details, free_path, parent, private_folder, report, same_file, worker,
+    closed_folder, decode, describe, details, free_path, parent, private_folder, report, same_file,
+    worker,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -484,7 +485,7 @@ impl Making<'_> {
         let new = package::Files::collect(inputs, video)?;
         new.fit(&inside.items)?;
 
-        let mut folder = private_folder(parent(video))?;
+        let mut folder = closed_folder(parent(video))?;
         details::step("Taking the files out of the video");
         eprintln!("Taking the files out of {}...", video.display());
         let restoring = Restoring {
