@@ -620,8 +620,13 @@ pub fn join(dir: &Path, part: &Part, mut write: impl FnMut(&[u8]) -> Result<()>)
 /// Removes the parts, once the file is ready.
 pub fn discard(dir: &Path, part: &Part) {
     for index in 0..part.count {
-        if let Some((path, _)) = waiting(dir, &Part { index, ..*part }) {
-            let _ = fs::remove_file(path);
+        if let Some((path, _)) = waiting(dir, &Part { index, ..*part })
+            && let Err(error) = fs::remove_file(&path)
+        {
+            eprintln!(
+                "Warning: could not remove the restored part {} ({error}). The file is ready, so you can delete it.",
+                path.display()
+            );
         }
     }
 }
