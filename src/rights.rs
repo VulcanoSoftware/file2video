@@ -44,20 +44,95 @@ pub fn copy_list(new: &Path, old: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn copy_list(new: &Path, old: &Path) -> Result<()> {
-    let (new, old) = (text(new)?, text(old)?);
-    // SAFETY: the names are valid strings, and no state is needed.
-    let done = unsafe {
-        libc::copyfile(
-            old.as_ptr(),
-            new.as_ptr(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL,
-        )
-    };
-    if done == 0 {
-        Ok(())
-    } else {
-        unless(&[libc::ENOTSUP])
+    let then = macos::List::of(old)?;
+    if then.is_none() && macos::List::of(new)?.is_none() {
+        return Ok(());
+    }
+    macos::give(new, then)
+}
+
+/// `copyfile` keeps what the new file got from its folder, so this replaces the
+/// whole list.
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::io::{Error, Result};
+    use std::path::Path;
+
+    const EXTENDED: c_uint = 0x100;
+
+    unsafe extern "C" {
+        fn acl_get_file(path: *const c_char, kind: c_uint) -> *mut c_void;
+        fn acl_set_file(path: *const c_char, kind: c_uint, list: *mut c_void) -> c_int;
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> c_int;
+    }
+
+    /// The access control list of a file.
+    pub struct List(*mut c_void);
+
+    impl List {
+        /// `None` when the file or the whole disk does not have one.
+        pub fn of(path: &Path) -> Result<Option<Self>> {
+            let name = super::text(path)?;
+            // SAFETY: the name is a valid string.
+            let list = unsafe { acl_get_file(name.as_ptr(), EXTENDED) };
+            if list.is_null() {
+                super::unless(&[libc::ENOENT, libc::ENOTSUP, libc::EOPNOTSUPP])?;
+                // It says the same about a file that is not there.
+                std::fs::metadata(path)?;
+                return Ok(None);
+            }
+            Ok(Some(Self(list)))
+        }
+    }
+
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: macOS gave this, and nobody uses it any more.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    /// Without a list, nobody is named any more.
+    pub fn give(path: &Path, list: Option<List>) -> Result<()> {
+        let name = super::text(path)?;
+        let list = match list {
+            Some(list) => list,
+            // SAFETY: this only makes an empty list.
+            None => List(unsafe { acl_init(1) }),
+        };
+        if list.0.is_null() {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: the name is a valid string, and so is the list.
+        match unsafe { acl_set_file(name.as_ptr(), EXTENDED, list.0) } {
+            0 => Ok(()),
+            _ => Err(Error::last_os_error()),
+        }
+    }
+}
+
+/// Only the owner can open the file from now on.
+#[cfg(unix)]
+pub fn only_owner(file: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "macos")]
+    if macos::List::of(file)?.is_some() {
+        macos::give(file, None)?;
+    }
+    // On Linux, this also takes the rights of everybody in the list.
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+}
+
+/// Only the owner can open the file from now on, next to the system and its
+/// administrators.
+#[cfg(windows)]
+pub fn only_owner(file: &Path) -> Result<()> {
+    match windows::List::of(file)? {
+        Some(_) => windows::List::of_owner()?.give(file),
+        // This disk does not have them.
+        None => Ok(()),
     }
 }
 
@@ -99,10 +174,10 @@ mod windows {
 
     const FILE: i32 = 1;
     const LIST: u32 = 4;
-    /// The folder has nothing to say about this file, or it has.
-    const PROTECTED: u32 = 0x8000_0000;
-    const UNPROTECTED: u32 = 0x2000_0000;
+    /// The folder has nothing to say about this file.
     const IS_PROTECTED: u16 = 0x1000;
+    /// Keeps the mark of a list that says what came from the folder.
+    const KEEP_INHERITED: u16 = 0x100;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -116,15 +191,21 @@ mod windows {
             audit: *mut *mut c_void,
             all: *mut *mut c_void,
         ) -> u32;
-        fn SetNamedSecurityInfoW(
-            name: *const u16,
-            kind: i32,
-            what: u32,
-            owner: *mut c_void,
-            group: *mut c_void,
-            list: *mut c_void,
-            audit: *mut c_void,
-        ) -> u32;
+        // Unlike SetNamedSecurityInfoW, this adds nothing from the folder.
+        fn SetFileSecurityW(name: *const u16, what: u32, all: *mut c_void) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            all: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            all: *mut c_void,
+            present: *mut i32,
+            list: *mut *mut c_void,
+            usual: *mut i32,
+        ) -> i32;
+        fn SetSecurityDescriptorControl(all: *mut c_void, which: u16, control: u16) -> i32;
         fn GetSecurityDescriptorControl(
             all: *mut c_void,
             control: *mut u16,
@@ -187,6 +268,35 @@ mod windows {
             Ok(Some(found))
         }
 
+        /// One for only the owner, the system and administrators.
+        pub fn of_owner() -> Result<Self> {
+            let text = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+            let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let mut made = Self {
+                all: null_mut(),
+                list: null_mut(),
+                protected: true,
+            };
+            let (mut present, mut usual) = (0, 0);
+            // SAFETY: the text ends with a zero, the size may be left out, and
+            // the list is only looked for when the rest was made.
+            let done = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut made.all,
+                    null_mut(),
+                ) != 0
+                    && GetSecurityDescriptorDacl(made.all, &mut present, &mut made.list, &mut usual)
+                        != 0
+            };
+            if done && present != 0 {
+                Ok(made)
+            } else {
+                Err(Error::last_os_error())
+            }
+        }
+
         /// No list at all means that everybody may do everything.
         fn bytes(&self) -> Option<&[u8]> {
             if self.list.is_null() {
@@ -204,28 +314,18 @@ mod windows {
             self.protected == other.protected && self.bytes() == other.bytes()
         }
 
+        /// Exactly this list, whatever the folder of the file says.
         pub fn give(&self, path: &Path) -> Result<()> {
             let path = wide(path);
-            let kind = if self.protected {
-                PROTECTED
+            // SAFETY: the name ends with a zero, and Windows made the rest.
+            let done = unsafe {
+                SetSecurityDescriptorControl(self.all, KEEP_INHERITED, KEEP_INHERITED) != 0
+                    && SetFileSecurityW(path.as_ptr(), LIST, self.all) != 0
+            };
+            if done {
+                Ok(())
             } else {
-                UNPROTECTED
-            };
-            // SAFETY: the name ends with a zero, and the list is valid.
-            let problem = unsafe {
-                SetNamedSecurityInfoW(
-                    path.as_ptr(),
-                    FILE,
-                    LIST | kind,
-                    null_mut(),
-                    null_mut(),
-                    self.list,
-                    null_mut(),
-                )
-            };
-            match problem {
-                0 => Ok(()),
-                problem => Err(Error::from_raw_os_error(problem as i32)),
+                Err(Error::last_os_error())
             }
         }
     }
@@ -333,7 +433,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_same_people_can_open_it() {
-        let (_temp, new, old) = files();
+        let (temp, new, old) = files();
         // The first line is about the ordinary rights.
         let list = |path: &Path| {
             let text = told("ls", &["-le"], path);
@@ -349,6 +449,25 @@ mod tests {
         told("chmod", &["-N"], &old);
         copy_list(&new, &old).unwrap();
         assert!(list(&new).is_empty());
+
+        // The new one gets something from its folder that the old one lacks.
+        let everyone = "group:everyone allow read,file_inherit";
+        told("chmod", &["+a", everyone], temp.path());
+        let again = |path: &Path| {
+            fs::remove_file(path).unwrap();
+            fs::write(path, "again").unwrap();
+            assert!(list(path)[0].contains("inherited"), "{:?}", list(path));
+        };
+        again(&new);
+        copy_list(&new, &old).unwrap();
+        assert!(list(&new).is_empty());
+        // The other way around.
+        again(&old);
+        copy_list(&new, &old).unwrap();
+        assert_eq!(list(&new), list(&old));
+        only_owner(&new).unwrap();
+        assert!(list(&new).is_empty());
+        assert!(told("ls", &["-l"], &new).starts_with("-rw-------"));
     }
 
     #[cfg(windows)]
@@ -384,6 +503,29 @@ mod tests {
         copy_list(&new, &old).unwrap();
         assert_eq!(list(&new), list(&old));
         assert_ne!(list(&new), usual);
+
+        // A file keeps its list when it moves, so the folder can give the new
+        // one more than the old one has.
+        let elsewhere = tempfile::tempdir_in(temp.path().parent().unwrap()).unwrap();
+        let other = elsewhere.path().join("old");
+        fs::write(&other, "old").unwrap();
+        for path in [&new, &old] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::rename(&other, &old).unwrap();
+        fs::write(&new, "new").unwrap();
+        assert_eq!(list(&new), usual);
+        let less = list(&old);
+        assert_ne!(less, usual);
+        copy_list(&new, &old).unwrap();
+        assert_eq!(list(&new), less);
+        assert_eq!(list(&old), less);
+
+        only_owner(&new).unwrap();
+        let own = list(&new);
+        assert!(!own.contains("(I)") && own != less, "{own}");
+        assert_eq!(own.matches("(F)").count(), 3, "{own}");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
     }
 
     #[test]

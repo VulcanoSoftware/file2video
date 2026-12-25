@@ -195,6 +195,15 @@ fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
     fs::set_permissions(new, rights)
 }
 
+/// Only the owner can open this file, which this process made.
+fn private(file: &Path) -> std::io::Result<()> {
+    match crate::rights::only_owner(file) {
+        // An owner may always change the rights, so this disk has none.
+        Err(error) if cfg!(unix) && error.kind() == ErrorKind::PermissionDenied => Ok(()),
+        done => done,
+    }
+}
+
 /// Gives a file another name, but never the name of another file. On Windows
 /// that makes it an ordinary file; `rights` are for afterwards.
 fn rename(from: &Path, to: &Path, rights: Option<&fs::Permissions>) -> std::io::Result<()> {
@@ -293,7 +302,10 @@ fn swap(
 ) -> std::io::Result<Option<PathBuf>> {
     let aside = Aside::new(old, folder)?;
     let moved = match state(&aside.file) {
-        Ok(now) if now == before.state => rename(new, old, Some(&aside.rights)),
+        // Its rights can have changed until it was moved.
+        Ok(now) if now == before.state => {
+            same_rights(new, &aside.file).and_then(|()| rename(new, old, Some(&aside.rights)))
+        }
         _ => Err(std::io::Error::other(CHANGED)),
     };
     if let Err(error) = moved {
@@ -354,11 +366,23 @@ fn replace(
     let (place, kept) = match replaced {
         Ok(kept) => (old.to_owned(), kept),
         Err(error) => {
+            // The old one can be another file by now, or have rights that the
+            // new one cannot get.
+            let same =
+                state(old).is_ok_and(|now| now == before.state) && same_rights(new, old).is_ok();
+            if !same {
+                private(new).context("the new video could not be kept private, so it was removed; the old one is unchanged")?;
+            }
             let free = place(new, || free_path(old))?;
             eprintln!(
-                "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}.",
+                "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}{}.",
                 old.display(),
-                free.display()
+                free.display(),
+                if same {
+                    ""
+                } else {
+                    ", which only you can open"
+                }
             );
             (free, None)
         }
@@ -789,5 +813,27 @@ mod tests {
             assert_eq!(put(&new, &old, &before, true).unwrap(), old);
             assert_eq!(mode(&old), wanted);
         }
+
+        // They change at the last moment.
+        fs::write(&new, "new one").unwrap();
+        same_rights(&new, &old).unwrap();
+        let before = Before::new(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut folder = private_folder(temp.path()).unwrap();
+        let kept = swap(&new, &old, &before, &mut folder, || Ok(())).unwrap();
+        assert_eq!((kept, mode(&old)), (None, 0o600));
+
+        // It is not replaced, but still the same video.
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = Before::new(&old).unwrap();
+        fs::write(&new, "new one").unwrap();
+        assert_eq!(mode(&put(&new, &old, &before, false).unwrap()), 0o640);
+        // Nobody knows whose rights these are.
+        fs::write(&new, "new one").unwrap();
+        fs::write(&old, "another video").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+        let place = put(&new, &old, &before, true).unwrap();
+        assert_ne!(place, old);
+        assert_eq!(mode(&place), 0o600);
     }
 }
