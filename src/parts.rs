@@ -28,6 +28,16 @@ pub enum Split {
     Size(u64),
 }
 
+/// What to do about videos that an earlier job made and that are gone. Nobody
+/// but the user knows whether they still exist somewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Missing {
+    /// They are in another place.
+    Moved,
+    /// They are lost, so make them again.
+    Again,
+}
+
 const UNITS: [(&str, u64); 3] = [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)];
 
 impl FromStr for Split {
@@ -404,10 +414,18 @@ fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An earlier job for this file that can go on: how it was split, how many
-/// parts are ready, and how many there are. Without `input` it is about several
-/// files.
-pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<(Split, usize, u64)> {
+/// An earlier job that can go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unfinished {
+    pub split: Split,
+    /// How many parts are ready, and how many of those are gone.
+    pub done: usize,
+    pub gone: usize,
+    pub count: u64,
+}
+
+/// An earlier job for this file. Without `input` it is about several files.
+pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<Unfinished> {
     let saved = Saved::load(&resume_path(output)).ok()??;
     // The job itself looks into folders, because that can take a while.
     let same = match input.filter(|input| !input.is_dir()) {
@@ -415,7 +433,14 @@ pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<(Split, usize, 
         None => true,
     };
     let split = saved.split.parse().ok().filter(|_| same)?;
-    Some((split, saved.done.len(), saved.count()))
+    let count = saved.count();
+    let gone = |index: &&u32| !part_path(output, **index, count as u32).exists();
+    Some(Unfinished {
+        split,
+        done: saved.done.len(),
+        gone: saved.done.keys().filter(gone).count(),
+        count,
+    })
 }
 
 /// The videos to make for one file.
@@ -964,7 +989,13 @@ mod tests {
         assert_eq!(parts.iter().map(|part| part.1).sum::<u64>(), 2500);
         plan.done(1, true, now(&plan, 1))?;
         let split = Split::Size(1024);
-        assert_eq!(unfinished(Some(&input), &output), Some((split, 1, 3)));
+        let earlier = Unfinished {
+            split,
+            done: 1,
+            gone: 1,
+            count: 3,
+        };
+        assert_eq!(unfinished(Some(&input), &output), Some(earlier));
         // Another file with the name of the video.
         let video = plan.path(1);
         assert!(!same(&plan));

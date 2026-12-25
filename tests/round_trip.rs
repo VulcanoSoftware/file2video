@@ -2608,7 +2608,10 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     // Without the first video the rest is made, but the job is not ready.
     fs::remove_file(&first).unwrap();
     let text = failure(cli(dir, &verify));
-    assert!(text.contains("no longer there"), "{text}");
+    assert!(text.contains("--missing moved"), "{text}");
+    // It was not checked before, so moving it is not enough.
+    let text = failure(cli(dir, &[&verify[..], &["--missing", "moved"]].concat()));
+    assert!(text.contains("could not be checked"), "{text}");
     let last = dir.join("a.part29of29.mp4");
     assert!(last.exists() && resume.exists());
     // All of them may have moved. That is not a problem, and the window hears
@@ -2624,7 +2627,20 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     for name in &videos {
         fs::rename(dir.join(name), moved.join(name)).unwrap();
     }
+    // But they can also be lost, so somebody has to say that.
     let mut child = worker(dir, &encode);
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    let text = failure(child.wait_with_output().unwrap());
+    drop(stdin);
+    assert!(text.contains("a.part01of29.mp4, "), "{text}");
+    assert!(
+        !text.contains("@moved") && !text.contains("@done"),
+        "{text}"
+    );
+    assert!(fs::read(&resume).unwrap() == saved);
+    let confirmed = [&encode[..], &["--missing", "moved"]].concat();
+    let mut child = worker(dir, &confirmed);
     let mut stdin = child.stdin.take().unwrap();
     std::io::Write::write_all(&mut stdin, b"\n").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -2634,13 +2650,21 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert_eq!(text.matches("@moved\t").count(), 29, "{text}");
     assert!(!text.contains("@done") && !resume.exists(), "{text}");
     fs::write(&resume, &saved).unwrap();
-    let output = cli(dir, &[&encode[..], &["--json"]].concat());
+    let output = cli(dir, &[&confirmed[..], &["--json"]].concat());
     let answer = String::from_utf8(output.stdout).unwrap();
     assert!(answer.starts_with("{\"ok\":true"), "{answer}");
     assert_eq!(answer.matches("\"moved\":true").count(), 29, "{answer}");
     for name in &videos {
         fs::rename(moved.join(name), dir.join(name)).unwrap();
     }
+    // Only the video that is lost is made again, and it fits the others.
+    fs::write(&resume, &saved).unwrap();
+    let before = fs::read(&last).unwrap();
+    success(cli(dir, &[&encode[..], &["--missing", "again"]].concat()));
+    assert!(first.exists() && !resume.exists());
+    assert!(fs::read(&last).unwrap() == before);
+    success(cli(dir, &["decode", "a.part01of29.mp4", "again.bin"]));
+    assert!(fs::read(dir.join("again.bin")).unwrap() == data);
     fs::write(&resume, saved).unwrap();
     // One that was right the last time can be damaged since then.
     fs::write(&first, &good).unwrap();

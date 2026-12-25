@@ -67,6 +67,7 @@ impl Create {
             split: None,
             output: None,
             unfinished: None,
+            lost: None,
             partial: false,
             ..*self
         };

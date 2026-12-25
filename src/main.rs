@@ -196,6 +196,11 @@ enum Operation {
         /// continue after an interruption.
         #[arg(long, value_name = "SIZE")]
         split: Option<Split>,
+        /// When a job with --split continues and videos that it made earlier
+        /// are gone: "moved" when you put them somewhere else, or "again" to
+        /// make them once more. Without this, the job does not end well.
+        #[arg(long, value_enum, value_name = "WHAT", requires = "split")]
+        missing: Option<parts::Missing>,
         /// Read the finished video back and compare it with the file, so that
         /// the file can be deleted safely.
         #[arg(long)]
@@ -3533,6 +3538,7 @@ fn run(cli: Cli) -> Result<()> {
             stealth_gaps,
             stealth_no_audio,
             split,
+            missing,
             verify,
             add,
             preview,
@@ -3576,7 +3582,7 @@ fn run(cli: Cli) -> Result<()> {
                         video::size_text(package.size)
                     );
                 }
-                job.all(source, &output, split, verify)?;
+                job.all(source, &output, split, missing, verify)?;
             }
         }
         Operation::Decode {
@@ -3796,6 +3802,9 @@ struct Making<'a> {
     ctx: &'a Ctx<'a>,
 }
 
+/// Part of the message about videos that can be lost; the window looks for it.
+const GONE: &str = "not in their place any more";
+
 impl Making<'_> {
     /// Makes one video.
     fn one(&self, source: Source, output: &Path) -> Result<Made> {
@@ -3835,7 +3844,14 @@ impl Making<'_> {
     }
 
     /// Makes all videos of a file. Videos that an earlier job finished stay.
-    fn all(&self, source: Source, output: &Path, split: Option<Split>, verify: bool) -> Result<()> {
+    fn all(
+        &self,
+        source: Source,
+        output: &Path,
+        split: Option<Split>,
+        missing: Option<parts::Missing>,
+        verify: bool,
+    ) -> Result<()> {
         report::set("input", source.total()?);
         let split = split
             .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
@@ -3850,8 +3866,8 @@ impl Making<'_> {
         let _turn = split.map(|_| Turn::wait(output)).transpose()?;
         let mut plan = parts::Plan::new(source, output, split, password)?;
         let count = plan.count();
-        // Videos that nobody can check any more.
-        let mut gone = Vec::new();
+        // Videos that nobody can check any more, and those that can be lost.
+        let (mut gone, mut lost) = (Vec::new(), Vec::new());
         for index in 0..count {
             worker::check()?;
             let path = plan.path(index);
@@ -3859,8 +3875,16 @@ impl Making<'_> {
                 worker::send("item", &[&(index + 1), &count, &path.display()]);
             }
             let source = plan.source(index);
+            let here = path.exists();
+            if plan.is_done(index) && !here && missing == Some(parts::Missing::Again) {
+                eprintln!(
+                    "{} was made earlier and is no longer there, so it is made again.",
+                    path.display()
+                );
+                plan.forget(index)?;
+            }
             if plan.is_done(index) {
-                if path.exists() {
+                if here {
                     // Also when that was done before: it must be about the
                     // videos that are here now. Another file can have the name
                     // of a video that was moved away.
@@ -3900,6 +3924,8 @@ impl Making<'_> {
                     }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
+                } else if missing.is_none() {
+                    lost.push(path.display().to_string());
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
                 } else {
@@ -3910,11 +3936,7 @@ impl Making<'_> {
                 eprintln!(
                     "{} was made earlier{}.",
                     path.display(),
-                    if path.exists() {
-                        ""
-                    } else {
-                        ", and is no longer there"
-                    }
+                    if here { "" } else { ", and is no longer there" }
                 );
                 continue;
             }
@@ -3939,6 +3961,11 @@ impl Making<'_> {
             worker::send("done", &[&path.display()]);
             self.tell(source, &path, Some(frames), verify)?;
         }
+        ensure!(
+            lost.is_empty(),
+            "the other videos are ready, but these were made earlier and are {GONE}: {}. The file cannot be restored without them. Give the same command again with --missing moved when you put them somewhere else, or with --missing again to make them once more",
+            lost.join(", ")
+        );
         ensure!(
             gone.is_empty(),
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
