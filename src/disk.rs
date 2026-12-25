@@ -119,17 +119,13 @@ fn remove_unused(place: &Path) {
     for entry in fs::read_dir(place).into_iter().flatten().flatten() {
         let folder = entry.path();
         // Not a link to somewhere else.
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !is_ours(&folder) {
             continue;
         }
         let lock = folder.join(LOCK);
         if !lock.is_file() {
             // Nothing is in it when it was stopped before the lock was there.
-            // Anything else is not from this program.
             let _ = fs::remove_dir(&folder);
-            continue;
-        }
-        if !is_ours(&folder) {
             continue;
         }
         let Ok(mut lock) = lock_file(&lock) else {

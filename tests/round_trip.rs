@@ -3091,6 +3091,7 @@ fn nobody_else_can_replace_the_folder_of_an_open_video() {
     let strange = cache.join("open/strange");
     fs::create_dir_all(&strange).unwrap();
     fs::create_dir(cache.join("open/empty")).unwrap();
+    fs::create_dir(cache.join("open/.file2video-empty")).unwrap();
     fs::write(strange.join("keep.txt"), "keep").unwrap();
     // Not even when they have a file with that name.
     for (folder, file) in [("project", "files"), (".file2video-notes", "keep.txt")] {
@@ -3109,7 +3110,7 @@ fn nobody_else_can_replace_the_folder_of_an_open_video() {
     assert_eq!((mode(&cache), mode(&cache.join("open"))), (0o755, 0o755));
     assert_eq!(
         names(&cache.join("open")),
-        [".file2video-notes", "lock", "project", "strange"]
+        [".file2video-notes", "empty", "lock", "project", "strange"]
     );
     assert_eq!(fs::read(strange.join("keep.txt")).unwrap(), b"keep");
 
