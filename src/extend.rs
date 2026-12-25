@@ -486,6 +486,11 @@ impl Making<'_> {
         new.fit(&inside.items)?;
 
         let mut folder = closed_folder(parent(video))?;
+        if inside.sealed && !crate::rights::is_closed(folder.path())? {
+            eprintln!(
+                "Warning: this disk does not keep other users out, like most USB sticks. Until this is ready, everybody who can open the disk can read the files in the video without the password."
+            );
+        }
         details::step("Taking the files out of the video");
         eprintln!("Taking the files out of {}...", video.display());
         let restoring = Restoring {

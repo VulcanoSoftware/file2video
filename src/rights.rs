@@ -65,6 +65,7 @@ mod macos {
         fn acl_get_file(path: *const c_char, kind: c_uint) -> *mut c_void;
         fn acl_set_file(path: *const c_char, kind: c_uint, list: *mut c_void) -> c_int;
         fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_to_text(list: *mut c_void, size: *mut isize) -> *mut c_char;
         fn acl_free(list: *mut c_void) -> c_int;
     }
 
@@ -84,6 +85,22 @@ mod macos {
                 return Ok(None);
             }
             Ok(Some(Self(list)))
+        }
+
+        pub fn text(&self) -> Result<String> {
+            // SAFETY: the list is valid, and the size may be left out.
+            let text = unsafe { acl_to_text(self.0, std::ptr::null_mut()) };
+            if text.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: this is a valid string, and nobody uses it afterwards.
+            unsafe {
+                let copy = std::ffi::CStr::from_ptr(text)
+                    .to_string_lossy()
+                    .into_owned();
+                acl_free(text.cast());
+                Ok(copy)
+            }
         }
     }
 
@@ -151,6 +168,61 @@ pub fn close_folder(folder: &Path) -> Result<()> {
     // everybody in the list.
     let _ = folder;
     Ok(())
+}
+
+/// Whether only the owner can open a folder that was closed. Not every disk
+/// has rights; most USB sticks do not.
+pub fn is_closed(folder: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::metadata(folder)?.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows::List::of(folder)?.is_some())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder;
+        Ok(false)
+    }
+}
+
+/// Whether the list lets somebody change what is in a folder, whatever the
+/// ordinary rights say.
+#[cfg(target_os = "macos")]
+pub fn list_allows_changes(folder: &Path) -> Result<bool> {
+    match macos::List::of(folder)? {
+        Some(list) => Ok(allows_changes(&list.text()?)),
+        None => Ok(false),
+    }
+}
+
+/// Every line is like `group:UUID:staff:20:allow,inherited:read,delete_child`.
+#[cfg(any(target_os = "macos", test))]
+fn allows_changes(list: &str) -> bool {
+    const HARMLESS: [&str; 6] = [
+        "read",
+        "execute",
+        "readattr",
+        "readextattr",
+        "readsecurity",
+        "synchronize",
+    ];
+    list.lines()
+        .filter(|line| !line.starts_with("!#acl"))
+        .any(|line| {
+            let mut fields = line.rsplit(':');
+            let rights = fields.next().unwrap_or_default();
+            let kind = fields.next().unwrap_or_default();
+            // What is not understood is not safe.
+            kind.split(',').next() != Some("deny")
+                && !line.is_empty()
+                && !rights
+                    .split(',')
+                    .all(|right| right.is_empty() || HARMLESS.contains(&right))
+        })
 }
 
 #[cfg(unix)]
@@ -508,6 +580,19 @@ mod tests {
         close_folder(&folder).unwrap();
         fs::write(folder.join("file"), "").unwrap();
         assert_eq!((list(&folder), list(&folder.join("file"))), (0, 0));
+
+        // Who can change what is in it.
+        assert!(!list_allows_changes(&folder).unwrap());
+        for (entry, changes) in [
+            ("group:everyone allow list,search,readattr", false),
+            ("group:everyone deny delete_child", false),
+            ("group:everyone allow delete_child", true),
+            ("group:everyone allow list,add_file,file_inherit", true),
+        ] {
+            told("chmod", &["-N"], &folder);
+            told("chmod", &["+a", entry], &folder);
+            assert_eq!(list_allows_changes(&folder).unwrap(), changes, "{entry}");
+        }
     }
 
     #[cfg(windows)]
@@ -574,6 +659,7 @@ mod tests {
         let (inside, file) = (folder.join("inside"), folder.join("inside/file"));
         fs::create_dir(&inside).unwrap();
         fs::write(&file, "secret").unwrap();
+        assert!(is_closed(&folder).unwrap());
         for path in [&folder, &inside, &file] {
             let own = list(path);
             // Every line is about somebody who may do everything.
@@ -582,6 +668,32 @@ mod tests {
         }
         assert_eq!(fs::read(&file).unwrap(), b"secret");
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_list_tells_who_can_change_a_folder() {
+        let line = |end| format!("!#acl 1\ngroup:ABCD-12:staff:20:{end}\n");
+        assert!(!allows_changes("!#acl 1\n"));
+        assert!(!allows_changes(&line("allow:read,execute,readattr")));
+        assert!(!allows_changes(&line("deny,inherited:write,delete_child")));
+        assert!(allows_changes(&line("allow:read,delete_child")));
+        assert!(allows_changes(&line("allow,inherited:write")));
+        assert!(allows_changes(
+            &(line("deny:delete") + &line("allow:chown"))
+        ));
+        assert!(allows_changes(&line("allow:something_new")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_rights_is_not_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        for (mode, closed) in [(0o700, true), (0o755, false), (0o710, false)] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            close_folder(temp.path()).unwrap();
+            assert_eq!(is_closed(temp.path()).unwrap(), closed);
+        }
     }
 
     #[test]

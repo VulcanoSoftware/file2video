@@ -10,7 +10,7 @@
 use crate::{closed_folder, download, worker};
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File, OpenOptions};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -48,8 +48,12 @@ fn ensure_own(place: &Path) -> Result<()> {
         // SAFETY: this only asks for a number.
         let own = about.uid() == unsafe { libc::geteuid() };
         let open = about.mode() & 0o022 != 0;
+        #[cfg(target_os = "macos")]
+        let open = open || crate::rights::list_allows_changes(folder)?;
         if own && open && ours {
-            // Made by an earlier version, where new folders are open to a group.
+            // Made by an earlier version, where new folders are open to a group,
+            // or in a folder that gives such rights to what is in it.
+            crate::rights::close_folder(folder)?;
             let rights = fs::Permissions::from_mode(about.mode() & 0o7755);
             fs::set_permissions(folder, rights)?;
             continue;
@@ -201,6 +205,11 @@ impl Disk {
         let _alone = alone(&place)?;
         remove_unused(&place);
         let folder = closed_folder(&place)?;
+        ensure!(
+            crate::rights::is_closed(folder.path())?,
+            "other users can read everything on the disk of {}, so the files would not be safe there; choose another folder with FILE2VIDEO_CACHE",
+            place.display()
+        );
         let lock = lock_file(&folder.path().join(LOCK))?;
         lock.lock()?;
         fs::create_dir(folder.path().join(FILES))?;
@@ -235,13 +244,17 @@ impl Disk {
         }
         // Two processes must not choose the same letter.
         let _alone = alone(&place())?;
-        let Some(letter) = letters::add(&root) else {
+        // First on the disk, so the letter goes away whenever this stops.
+        let mut note = |letter| {
+            let Some(lock) = &mut self.lock else {
+                return false;
+            };
+            lock.seek(SeekFrom::Start(0)).is_ok() && write!(lock, "{letter}").is_ok()
+        };
+        let Some(letter) = letters::add(&root, &mut note) else {
             return Ok(root);
         };
         self.letter = Some(letter);
-        if let Some(lock) = &mut self.lock {
-            write!(lock, "{letter}")?;
-        }
         Ok(PathBuf::from(format!("{letter}:\\")))
     }
 }
@@ -334,13 +347,13 @@ mod letters {
         unsafe { DefineDosDeviceW(flags, name(letter).as_ptr(), folder.as_ptr()) != 0 }
     }
 
-    /// Gives a folder a drive letter.
-    pub fn add(folder: &Path) -> Option<char> {
+    /// Gives a folder a drive letter, after a `note` of it was made.
+    pub fn add(folder: &Path, note: &mut dyn FnMut(char) -> bool) -> Option<char> {
         // SAFETY: this only asks something.
         let used = unsafe { GetLogicalDrives() };
         let letters = ('D'..='Z').rev();
         let mut free = letters.filter(|&letter| used >> (letter as u32 - 'A' as u32) & 1 == 0);
-        free.find(|&letter| define(0, letter, folder))
+        free.find(|&letter| note(letter) && define(0, letter, folder))
     }
 
     /// The folder behind a letter.
@@ -370,7 +383,7 @@ mod letters {
 mod letters {
     use std::path::Path;
 
-    pub fn add(_: &Path) -> Option<char> {
+    pub fn add(_: &Path, _: &mut dyn FnMut(char) -> bool) -> Option<char> {
         None
     }
 

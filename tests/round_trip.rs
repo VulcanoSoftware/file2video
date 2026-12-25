@@ -3127,6 +3127,22 @@ fn a_video_opens_without_restoring_it() {
             let text = try_both();
             assert!(text.contains("FILE2VIDEO_CACHE"), "{text}");
         }
+        // The list goes before the ordinary rights.
+        #[cfg(target_os = "macos")]
+        {
+            let cache = dir.join("cache");
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+            let list = |arguments: &[&str]| {
+                let done = Command::new("chmod").args(arguments).arg(&cache).status();
+                assert!(done.unwrap().success());
+            };
+            list(&["+a", "group:everyone allow delete_child"]);
+            let text = try_both();
+            assert!(text.contains("FILE2VIDEO_CACHE"), "{text}");
+            list(&["-N"]);
+            let text = try_both();
+            assert!(!text.contains("FILE2VIDEO_CACHE"), "{text}");
+        }
     }
 }
 
