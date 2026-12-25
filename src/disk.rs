@@ -8,9 +8,7 @@
 //! next start does that.
 
 use crate::{download, private_folder, worker};
-#[cfg(unix)]
-use anyhow::ensure;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,11 +26,22 @@ fn place() -> PathBuf {
     download::cache_dir().join("open")
 }
 
+/// Cleaning up must never happen in another folder.
+fn ensure_no_link(place: &Path) -> Result<()> {
+    ensure!(
+        !fs::symlink_metadata(place)?.is_symlink(),
+        "{} is a link to another place; remove that link",
+        place.display()
+    );
+    Ok(())
+}
+
 /// Restored files never go where another user can replace the folder. This
 /// also looks at the cache, which has the folder in it.
 #[cfg(unix)]
 fn ensure_own(place: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    ensure_no_link(place)?;
     let chosen = std::env::var_os("FILE2VIDEO_CACHE").is_some();
     for (folder, ours) in [(crate::parent(place), !chosen), (place, true)] {
         let about = fs::metadata(folder)?;
@@ -56,8 +65,8 @@ fn ensure_own(place: &Path) -> Result<()> {
 
 /// Windows keeps the cache in the folder of the user.
 #[cfg(not(unix))]
-fn ensure_own(_: &Path) -> Result<()> {
-    Ok(())
+fn ensure_own(place: &Path) -> Result<()> {
+    ensure_no_link(place)
 }
 
 /// Lets nobody else make or remove folders.

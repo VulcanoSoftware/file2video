@@ -3815,7 +3815,9 @@ impl Making<'_> {
             if plan.is_done(index) {
                 if path.exists() {
                     worker::send("done", &[&path.display()]);
-                    if verify && !plan.is_checked(index) {
+                    // Also when that was done before: it must be about the
+                    // videos that are here now.
+                    if verify {
                         details::step("Reading the video back");
                         if let Err(error) = self.verify(source, &path) {
                             if worker::cancelled() {

@@ -2609,7 +2609,18 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     fs::remove_file(&first).unwrap();
     let text = failure(cli(dir, &verify));
     assert!(text.contains("no longer there"), "{text}");
-    assert!(dir.join("a.part29of29.mp4").exists() && resume.exists());
+    let last = dir.join("a.part29of29.mp4");
+    assert!(last.exists() && resume.exists());
+    // One that was right the last time can be damaged since then.
+    fs::write(&first, &good).unwrap();
+    let mut broken = fs::read(&last).unwrap();
+    let middle = broken.len() / 2;
+    let end = broken.len().min(middle + 50_000);
+    broken[middle..end].fill(0);
+    fs::write(&last, &broken).unwrap();
+    let text = failure(cli(dir, &verify));
+    assert!(text.contains("a.part29of29.mp4 was made earlier"), "{text}");
+    fs::remove_file(&last).unwrap();
     fs::write(&first, &wrong).unwrap();
     let text = failure(cli(dir, &verify));
     assert!(text.contains("does not give the file back"), "{text}");
@@ -3003,4 +3014,23 @@ fn nobody_else_can_replace_the_folder_of_an_open_video() {
     assert_eq!((mode(&cache), mode(&cache.join("open"))), (0o755, 0o755));
     assert_eq!(names(&cache.join("open")), ["lock", "strange"]);
     assert_eq!(fs::read(strange.join("keep.txt")).unwrap(), b"keep");
+
+    // A link leads to a folder of somebody else, which stays as it is.
+    let other = dir.join("other");
+    fs::create_dir_all(other.join("project")).unwrap();
+    fs::write(other.join("project/lock"), "").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::create_dir(dir.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&other, dir.join("linked/open")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .current_dir(dir)
+        .env("FILE2VIDEO_CACHE", dir.join("linked"))
+        .args(["open", "a.mp4", "--no-download"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = failure(output);
+    assert!(text.contains("is a link to another place"), "{text}");
+    assert_eq!(mode(&other), 0o775);
+    assert!(other.join("project/lock").exists());
 }
