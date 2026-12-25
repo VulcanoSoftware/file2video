@@ -40,7 +40,7 @@ jobs:
               retry=true
               break
             fi
-          done < <(gh run view "$RUN_ID" --json jobs \
+          done < <(gh run view "$RUN_ID" --attempt "$RUN_ATTEMPT" --json jobs \
             --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .databaseId')
           if [[ "$retry" == "true" ]]; then
             echo "Found jobs that failed to acquire a hosted runner"
@@ -63,4 +63,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: gh run rerun "$RUN_ID" --failed
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        # Somebody can have started a new attempt during the wait.
+        run: |
+          current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt)
+          if [[ "$current" != "$RUN_ATTEMPT" ]]; then
+            echo "The run is on attempt $current already; this was about attempt $RUN_ATTEMPT"
+            exit 0
+          fi
+          gh run rerun "$RUN_ID" --failed
