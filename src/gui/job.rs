@@ -60,6 +60,8 @@ enum Event {
     /// One of several videos of this job.
     Item(Item),
     Done(PathBuf),
+    /// A video of an earlier job is ready, but not here any more.
+    Moved,
     /// Where the files of a video are for now.
     Open(PathBuf),
     /// A file in a video, and its size.
@@ -120,6 +122,7 @@ fn parse(line: &str) -> Event {
                 text: unescape(fields.next()?),
             }),
             "open" => Event::Open(PathBuf::from(unescape(fields.next()?))),
+            "moved" => Event::Moved,
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
         })
@@ -193,6 +196,7 @@ pub struct Job {
     /// Somebody saw it.
     shown: bool,
     done: Vec<PathBuf>,
+    moved: bool,
     details: Details,
     live: Vec<(String, String)>,
     graph: Graph,
@@ -295,6 +299,7 @@ impl Job {
             open: None,
             shown: false,
             done: Vec::new(),
+            moved: false,
             details: Vec::new(),
             live: Vec::new(),
             graph: Graph::default(),
@@ -432,6 +437,7 @@ impl Job {
             match event {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
+                Event::Moved => self.moved = true,
                 Event::Open(path) => {
                     // Nothing stays afterwards.
                     self.done.clear();
@@ -522,7 +528,7 @@ impl Job {
         let status = self.child.take().map(|mut child| child.wait());
         let succeeded = matches!(status, Some(Ok(status)) if status.success());
         let paths = std::mem::take(&mut self.done);
-        if succeeded && !paths.is_empty() {
+        if succeeded && (!paths.is_empty() || self.moved) {
             let files = std::mem::take(&mut self.files);
             return Outcome::Done {
                 paths,
@@ -627,6 +633,7 @@ mod tests {
             parse("@done\t/tmp/my video.mp4"),
             Event::Done(PathBuf::from("/tmp/my video.mp4"))
         );
+        assert_eq!(parse("@moved\t/tmp/my video.mp4"), Event::Moved);
         assert_eq!(parse("@file\ta/b.txt\t5"), Event::File("a/b.txt".into(), 5));
         for other in ["GPU: unknown", "@progress\tx", "@future\t1", ""] {
             assert_eq!(parse(other), Event::Log(other.to_owned()));

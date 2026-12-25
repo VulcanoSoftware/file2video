@@ -3835,6 +3835,8 @@ impl Making<'_> {
                     self.tell(source, &path, None, verify)?;
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
+                } else {
+                    worker::send("moved", &[&path.display()]);
                 }
                 eprintln!(
                     "{} was made earlier{}.",

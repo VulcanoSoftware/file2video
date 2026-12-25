@@ -2611,6 +2611,32 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert!(text.contains("no longer there"), "{text}");
     let last = dir.join("a.part29of29.mp4");
     assert!(last.exists() && resume.exists());
+    // All of them may have moved. That is not a problem, and the window hears
+    // about it.
+    let saved = fs::read(&resume).unwrap();
+    let moved = dir.join("moved");
+    fs::create_dir(&moved).unwrap();
+    let videos: Vec<_> = names(dir)
+        .into_iter()
+        .filter(|name| name.starts_with("a.part"))
+        .collect();
+    assert_eq!(videos.len(), 28);
+    for name in &videos {
+        fs::rename(dir.join(name), moved.join(name)).unwrap();
+    }
+    let mut child = worker(dir, &encode);
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(text.matches("@moved\t").count(), 29, "{text}");
+    assert!(!text.contains("@done") && !resume.exists(), "{text}");
+    for name in &videos {
+        fs::rename(moved.join(name), dir.join(name)).unwrap();
+    }
+    fs::write(&resume, saved).unwrap();
     // One that was right the last time can be damaged since then.
     fs::write(&first, &good).unwrap();
     let mut broken = fs::read(&last).unwrap();

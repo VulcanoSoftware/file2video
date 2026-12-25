@@ -2304,16 +2304,22 @@ impl App {
                             hint(ui, &crate::video::size_text(file.len()));
                         }
                     }
-                    let Some(path) = paths.first() else { return };
                     ui.add_space(6.0);
-                    if ui
-                        .add(primary(ui, "Show in folder").min_size(Vec2::new(200.0, 40.0)))
-                        .clicked()
-                    {
-                        show_in_folder(path);
-                    }
-                    if is_video(path) && ui.button("Play it").clicked() {
-                        self.player = Some(Player::new(&self.program, path, ui.ctx()));
+                    if let Some(path) = paths.first() {
+                        if ui
+                            .add(primary(ui, "Show in folder").min_size(Vec2::new(200.0, 40.0)))
+                            .clicked()
+                        {
+                            show_in_folder(path);
+                        }
+                        if is_video(path) && ui.button("Play it").clicked() {
+                            self.player = Some(Player::new(&self.program, path, ui.ctx()));
+                        }
+                    } else if self.task == Task::Create {
+                        hint(
+                            ui,
+                            "All videos were made earlier, and are no longer in this folder.",
+                        );
                     }
                     close = ui
                         .button(match self.task {
@@ -3204,6 +3210,24 @@ mod tests {
         // Another file is not split because of that.
         app.dropped(dir.join("game.mp4"));
         assert_eq!((app.create.unfinished, app.create.split), (None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_can_end_well_after_its_videos_moved() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.program = temp.path().join("worker");
+        fs::write(&app.program, "#!/bin/sh\nprintf '@moved\\t/a.mp4\\n' >&2").unwrap();
+        fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
+        app.dropped(temp.path().join("notes.txt"));
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.outcome.is_some());
+        assert!(matches!(&app.outcome, Some(Outcome::Done { paths, .. }) if paths.is_empty()));
+        click(&mut app, &ctx, "Create another video");
+        assert!(app.outcome.is_none());
     }
 
     #[cfg(unix)]
