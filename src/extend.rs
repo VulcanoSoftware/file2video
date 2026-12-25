@@ -186,6 +186,8 @@ fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
             chown(new, owner, group)?;
         }
     }
+    // Before the ordinary rights, which can change with it.
+    crate::rights::copy_list(new, old)?;
     let rights = fs::metadata(old)?.permissions();
     if fs::metadata(new)?.permissions() == rights {
         return Ok(());

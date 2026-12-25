@@ -2633,6 +2633,11 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert!(output.status.success(), "{text}");
     assert_eq!(text.matches("@moved\t").count(), 29, "{text}");
     assert!(!text.contains("@done") && !resume.exists(), "{text}");
+    fs::write(&resume, &saved).unwrap();
+    let output = cli(dir, &[&encode[..], &["--json"]].concat());
+    let answer = String::from_utf8(output.stdout).unwrap();
+    assert!(answer.starts_with("{\"ok\":true"), "{answer}");
+    assert_eq!(answer.matches("\"moved\":true").count(), 29, "{answer}");
     for name in &videos {
         fs::rename(moved.join(name), dir.join(name)).unwrap();
     }

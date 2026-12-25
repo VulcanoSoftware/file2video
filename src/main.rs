@@ -40,6 +40,7 @@ mod photos;
 mod play;
 mod preview;
 mod report;
+mod rights;
 mod scenery;
 mod space;
 mod stealth;
@@ -3888,6 +3889,8 @@ impl Making<'_> {
                     gone.push(path.display().to_string());
                 } else {
                     worker::send("moved", &[&path.display()]);
+                    let moved = vec![("path", path.as_path().into()), ("moved", true.into())];
+                    report::add("videos", moved);
                 }
                 eprintln!(
                     "{} was made earlier{}.",
