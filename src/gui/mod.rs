@@ -3228,6 +3228,16 @@ mod tests {
         assert!(matches!(&app.outcome, Some(Outcome::Done { paths, .. }) if paths.is_empty()));
         click(&mut app, &ctx, "Create another video");
         assert!(app.outcome.is_none());
+
+        // Somebody who cancels does not want the next file.
+        let files = ["notes.txt", "game.mp4"].map(|name| temp.path().join(name));
+        app.dropped_all(files.to_vec());
+        let script = fs::read_to_string(&app.program).unwrap() + "\nsleep 0.3";
+        fs::write(&app.program, script).unwrap();
+        app.start(Task::Create, &ctx);
+        app.job.as_mut().unwrap().cancel();
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(app.outcome.is_none() && app.finished.is_empty());
     }
 
     #[cfg(unix)]

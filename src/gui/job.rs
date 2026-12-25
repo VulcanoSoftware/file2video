@@ -528,7 +528,7 @@ impl Job {
         let status = self.child.take().map(|mut child| child.wait());
         let succeeded = matches!(status, Some(Ok(status)) if status.success());
         let paths = std::mem::take(&mut self.done);
-        if succeeded && (!paths.is_empty() || self.moved) {
+        if succeeded && (!paths.is_empty() || self.moved && self.cancelled.is_none()) {
             let files = std::mem::take(&mut self.files);
             return Outcome::Done {
                 paths,

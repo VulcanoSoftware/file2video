@@ -79,9 +79,13 @@ pub fn has_hardware_encoders(path: &Path) -> bool {
 }
 
 /// Whether this FFmpeg can do everything. Some distributions leave out
-/// libx264 or ship FFmpeg without ffprobe.
-pub fn is_complete(ffmpeg: &Path, needs_gpu: bool) -> bool {
-    let ffprobe = ffmpeg.with_file_name(executable("ffprobe"));
+/// libx264 or ship FFmpeg without ffprobe. That one is next to it, unless
+/// somebody chose another.
+pub fn is_complete(ffmpeg: &Path, ffprobe: Option<&Path>, needs_gpu: bool) -> bool {
+    let ffprobe = ffprobe.map_or_else(
+        || ffmpeg.with_file_name(executable("ffprobe")),
+        Path::to_owned,
+    );
     // Each of these takes a while to start, and all answers are remembered.
     std::thread::scope(|scope| {
         scope.spawn(|| query(ffmpeg, "-version"));
@@ -345,6 +349,20 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(super::is_installed(&paths[0], &paths[1]), complete);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_ffprobe_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let [ffmpeg, other] = ["ffmpeg", "other"].map(|name| temp.path().join(name));
+        for path in [&ffmpeg, &other] {
+            std::fs::write(path, "#!/bin/sh\necho libx264\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(super::is_complete(&ffmpeg, Some(&other), false));
+        assert!(!super::is_complete(&ffmpeg, None, false));
     }
 
     #[test]

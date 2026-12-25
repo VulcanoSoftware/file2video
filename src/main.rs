@@ -3236,7 +3236,8 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
         return Ok(PathBuf::from(video::default_ffmpeg()));
     }
     let default = PathBuf::from(video::default_ffmpeg());
-    if download::is_complete(&default, gpu != video::Gpu::Off) {
+    let ffprobe = cli.ffprobe.as_deref();
+    if download::is_complete(&default, ffprobe, gpu != video::Gpu::Off) {
         return Ok(default);
     }
     if !uses_video(cli) {
@@ -3252,12 +3253,12 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
             // The download needs a common Linux; use the system's packages
             // elsewhere, for example on Alpine.
             #[cfg(target_os = "linux")]
-            if !download::is_complete(&default, false)
+            if !download::is_complete(&default, ffprobe, false)
                 && linux::offer(
                     &linux::Need::Ffmpeg,
                     "file2video needs FFmpeg, and downloading it did not work.",
                 ) == linux::Offer::Installed
-                && download::is_complete(&default, false)
+                && download::is_complete(&default, ffprobe, false)
             {
                 return Ok(default);
             }
@@ -3807,6 +3808,7 @@ impl Making<'_> {
         // Videos that nobody can check any more.
         let mut gone = Vec::new();
         for index in 0..count {
+            worker::check()?;
             let path = plan.path(index);
             if count > 1 {
                 worker::send("item", &[&(index + 1), &count, &path.display()]);
@@ -3814,7 +3816,6 @@ impl Making<'_> {
             let source = plan.source(index);
             if plan.is_done(index) {
                 if path.exists() {
-                    worker::send("done", &[&path.display()]);
                     // Also when that was done before: it must be about the
                     // videos that are here now.
                     if verify {
@@ -3832,6 +3833,7 @@ impl Making<'_> {
                         show_checked();
                         plan.done(index, true)?;
                     }
+                    worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
@@ -3849,7 +3851,6 @@ impl Making<'_> {
                 );
                 continue;
             }
-            worker::check()?;
             // The computer stopped after the video was ready, but before that
             // was written down.
             if count > 1 && path.exists() && self.verify(source, &path).is_ok() {
@@ -3871,6 +3872,7 @@ impl Making<'_> {
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
             gone.join(", ")
         );
+        worker::check()?;
         plan.finish()
     }
 

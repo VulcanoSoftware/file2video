@@ -2648,7 +2648,13 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     assert!(text.contains("a.part29of29.mp4 was made earlier"), "{text}");
     fs::remove_file(&last).unwrap();
     fs::write(&first, &wrong).unwrap();
-    let text = failure(cli(dir, &verify));
+    let mut child = worker(dir, &verify);
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    let text = failure(child.wait_with_output().unwrap());
+    drop(stdin);
+    // The window must not say that it is ready.
+    assert!(!text.contains("@done"), "{text}");
     assert!(text.contains("does not give the file back"), "{text}");
     // It is still there, for whoever wants to look at it.
     assert!(fs::read(&first).unwrap() == wrong);
