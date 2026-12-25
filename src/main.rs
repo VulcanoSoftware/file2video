@@ -2577,6 +2577,7 @@ fn decrypt_staged<R: ecc::Reread + Send>(
         name: done.name,
         part: done.part,
         package: done.package,
+        sealed: header.sealed(),
         folder: folder.map(|folder| Unpacked { folder, single }),
         ..Restored::default()
     };
@@ -3909,16 +3910,16 @@ impl Making<'_> {
     /// Checks a new video, and removes it when it is wrong.
     fn read_back(&self, source: Source, path: &Path) -> Result<()> {
         details::step("Reading the video back");
-        let made = extend::state(path)?;
+        let made = extend::Before::new(path)?;
         if let Err(error) = self.verify(source, path) {
             // A video that is only not checked yet can still be good.
             if worker::cancelled() {
                 return Err(error);
             }
-            return Err(error.context(if extend::discard(path, made) {
+            return Err(error.context(if extend::discard(path, &made) {
                 "the new video does not give the file back, and was removed; keep the file"
             } else {
-                "the new video does not give the file back, and could not be removed or was changed by another program; keep the file"
+                "the new video does not give the file back, and was not removed, because that did not work or another program changed it; keep the file"
             }));
         }
         show_checked();

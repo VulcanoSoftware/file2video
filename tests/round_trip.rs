@@ -2862,6 +2862,38 @@ fn two_processes_never_lose_the_work_of_each_other() {
     assert!(names(dir).iter().all(|name| !name.starts_with('.')));
 }
 
+/// On Windows, nobody can replace a video while FFmpeg reads it.
+#[cfg(unix)]
+#[test]
+fn nothing_is_added_to_a_video_that_comes_in_between() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for (file, video) in [("a.bin", "v.mp4"), ("b.bin", "other.mp4")] {
+        fs::write(dir.join(file), noise(12_000_000)).unwrap();
+        success(cli(dir, &["encode", file, video, "--no-password"]));
+    }
+    fs::write(dir.join("more.txt"), "more").unwrap();
+    let other = fs::read(dir.join("other.mp4")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_file2video"));
+    let mut child = command
+        .args(["encode", "more.txt", "v.mp4", "--add"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let ready = lines.any(|line| line.unwrap().starts_with("Taking the files out"));
+    assert!(ready);
+    fs::rename(dir.join("other.mp4"), dir.join("v.mp4")).unwrap();
+    let text: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(!child.wait().unwrap().success(), "{text:?}");
+    assert!(fs::read(dir.join("v.mp4")).unwrap() == other);
+    assert_eq!(names(dir), ["a.bin", "b.bin", "more.txt", "v.mp4"]);
+}
+
 #[test]
 fn a_video_can_hide_in_a_background_that_comes_with_the_program() {
     let temp = tempfile::tempdir().unwrap();
