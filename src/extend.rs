@@ -175,6 +175,17 @@ fn look(job: &Making, video: &Path) -> Result<(Found, Restored)> {
 /// Lets the same people open the new video. Some disks refuse every change,
 /// which is only a problem when there is something to change.
 fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
+    // The rights say nothing without the owner and the group they are for.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let (now, then) = (fs::metadata(new)?, fs::metadata(old)?);
+        let other = |now, then| (now != then).then_some(then);
+        let (owner, group) = (other(now.uid(), then.uid()), other(now.gid(), then.gid()));
+        if owner.is_some() || group.is_some() {
+            chown(new, owner, group)?;
+        }
+    }
     let rights = fs::metadata(old)?.permissions();
     if fs::metadata(new)?.permissions() == rights {
         return Ok(());
@@ -641,6 +652,35 @@ mod tests {
         assert!(discard(&video, &Before::new(&video).unwrap()));
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         assert!(!discard(&video, &made));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_video_is_for_the_same_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        let temp = tempfile::tempdir().unwrap();
+        let (new, old) = (temp.path().join("new"), temp.path().join("old"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&old, "old").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut groups = [0; 64];
+        // SAFETY: there is room for as many groups as this says.
+        let count = unsafe { libc::getgroups(64, groups.as_mut_ptr()) };
+        // The last one is only for an administrator.
+        let mut groups = groups[..count.max(0) as usize].to_vec();
+        groups.push(1);
+        let usual = fs::metadata(&new).unwrap().gid();
+        let given = groups
+            .into_iter()
+            .any(|group| group != usual && chown(&old, None, Some(group)).is_ok());
+        if !given {
+            eprintln!("this user has no other group to test with");
+        }
+        same_rights(&new, &old).unwrap();
+        let (new, old) = (fs::metadata(new).unwrap(), fs::metadata(old).unwrap());
+        assert_eq!((new.uid(), new.gid()), (old.uid(), old.gid()));
+        assert_eq!(new.mode(), old.mode());
+        assert_eq!(new.gid() != usual, given);
     }
 
     #[test]
