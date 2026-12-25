@@ -19,7 +19,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tempfile::{TempDir, TempPath};
 
 const CHANGED: &str = "another program changed it in the meantime";
@@ -54,6 +54,54 @@ fn hash(video: &Path, check: Check) -> Result<[u8; 32]> {
     }
 }
 
+/// Whether a program has a file open to write in it. Only Linux and Windows
+/// tell that, and some network disks do not.
+fn being_written(file: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Not in the libc crate for every system.
+        const F_SETSIG: libc::c_int = 10;
+        let Ok(file) = fs::File::open(file) else {
+            return false;
+        };
+        // Nobody can have it open for writing when this lease is given.
+        // SAFETY: these calls only take numbers, and the file is open.
+        let lease = unsafe {
+            // A signal that is ignored, instead of one that ends the process.
+            libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG);
+            libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK)
+        };
+        // The lease ends when the file is closed here.
+        lease == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_AND_DELETE: u32 = 1 | 4;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let opened = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_AND_DELETE)
+            .open(file);
+        opened.is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// The same, but some patience helps with a program that only looks, or one
+/// that is just starting and has the file for a moment.
+fn stays_open(file: &Path) -> bool {
+    (0..10).all(|turn| {
+        std::thread::sleep(Duration::from_millis(turn * 5));
+        being_written(file)
+    })
+}
+
 /// How a video was, to know later whether it is still the same one.
 pub struct Before {
     state: State,
@@ -68,12 +116,14 @@ impl Before {
         })
     }
 
-    /// Whether a video has the same contents and date. That is not known when
-    /// the job is cancelled halfway, so then the answer is no.
+    /// Whether a video in a private folder has the same contents and date, and
+    /// keeps them. That is not known when the job is cancelled halfway, so
+    /// then the answer is no.
     fn is_same(&self, video: &Path, check: Check) -> bool {
         let state = || state(video).ok() == Some(self.state);
-        // Once more afterwards, for a program that still had it open.
-        state() && hash(video, check).ok() == Some(self.hash) && state()
+        // Nobody can open it any more, only have it open already. Where the
+        // system does not tell that, the last look finds most changes.
+        !stays_open(video) && state() && hash(video, check).ok() == Some(self.hash) && state()
     }
 }
 
@@ -562,6 +612,31 @@ mod tests {
         assert!(discard(&video, &Before::new(&video).unwrap()));
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         assert!(!discard(&video, &made));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_video_that_is_still_open_for_writing_stays() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let [old, new, other] = ["v.mp4", "new", "v (2).mp4"].map(|name| temp.path().join(name));
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new one").unwrap();
+        let before = Before::new(&old).unwrap();
+        // Reading is no problem.
+        let reader = fs::File::open(&old).unwrap();
+        assert!(!stays_open(&old));
+        let mut writer = OpenOptions::new().append(true).open(&old).unwrap();
+        assert!(stays_open(&old));
+        let mut folder = private_folder(temp.path()).unwrap();
+        let places = replace(&new, &old, &before, true, &mut folder).unwrap();
+        assert_eq!(places, (old.clone(), Some(other.clone())));
+        drop(folder);
+        writer.write_all(b" and late").unwrap();
+        drop((reader, writer));
+        assert!(!stays_open(&other));
+        assert_eq!(fs::read(&old).unwrap(), b"new one");
+        assert_eq!(fs::read(&other).unwrap(), b"old and late");
     }
 
     #[test]
