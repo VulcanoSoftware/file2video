@@ -130,27 +130,30 @@ mod macos {
     }
 }
 
-/// Only the owner can open the file from now on.
+/// Only the owner can open the file from now on. `false` when this disk cannot
+/// do that.
 #[cfg(unix)]
-pub fn only_owner(file: &Path) -> Result<()> {
+pub fn only_owner(file: &Path) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     #[cfg(target_os = "macos")]
     if macos::List::of(file)?.is_some() {
         macos::give(file, None)?;
     }
     // On Linux, this also takes the rights of everybody in the list.
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    Ok(std::fs::metadata(file)?.permissions().mode() & 0o077 == 0)
 }
 
 /// Only the owner can open the file from now on, next to the system and its
-/// administrators.
+/// administrators. `false` when this disk cannot do that.
 #[cfg(windows)]
-pub fn only_owner(file: &Path) -> Result<()> {
-    match windows::List::of(file)? {
-        Some(_) => windows::List::of_owner(false)?.give(file),
-        // This disk does not have them.
-        None => Ok(()),
+pub fn only_owner(file: &Path) -> Result<bool> {
+    let own = windows::List::of_owner(false)?;
+    if windows::List::of(file)?.is_none() {
+        return Ok(false);
     }
+    own.give(file)?;
+    Ok(windows::List::of(file)?.is_some_and(|list| list.is_same(&own)))
 }
 
 /// Takes away what a new folder got from the one that it is in, so also what
@@ -572,7 +575,7 @@ mod tests {
         again(&old);
         copy_list(&new, &old).unwrap();
         assert_eq!(list(&new), list(&old));
-        only_owner(&new).unwrap();
+        assert!(only_owner(&new).unwrap());
         assert!(list(&new).is_empty());
         assert!(told("ls", &["-l"], &new).starts_with("-rw-------"));
 
@@ -659,7 +662,7 @@ mod tests {
         assert_eq!(list(&new), less);
         assert_eq!(list(&old), less);
 
-        only_owner(&new).unwrap();
+        assert!(only_owner(&new).unwrap());
         let own = list(&new);
         assert!(!own.contains("(I)") && own != less, "{own}");
         assert_eq!(own.matches("(F)").count(), 3, "{own}");

@@ -196,11 +196,12 @@ fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
     fs::set_permissions(new, rights)
 }
 
-/// Only the owner can open this file, which this process made.
-fn private(file: &Path) -> std::io::Result<()> {
+/// Only the owner can open this file, which this process made. `false` when
+/// this disk cannot do that.
+fn private(file: &Path) -> std::io::Result<bool> {
     match crate::rights::only_owner(file) {
         // An owner may always change the rights, so this disk has none.
-        Err(error) if cfg!(unix) && error.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(error) if cfg!(unix) && error.kind() == ErrorKind::PermissionDenied => Ok(false),
         done => done,
     }
 }
@@ -371,19 +372,18 @@ fn replace(
             // new one cannot get.
             let same =
                 state(old).is_ok_and(|now| now == before.state) && same_rights(new, old).is_ok();
-            if !same {
-                private(new).context("the new video could not be kept private, so it was removed; the old one is unchanged")?;
-            }
+            let who = if same {
+                ""
+            } else if private(new).context("the new video could not be kept private, so it was removed; the old one is unchanged")? {
+                ", which only you can open"
+            } else {
+                "; this disk does not keep other users out, so they may be able to open it"
+            };
             let free = place(new, || free_path(old))?;
             eprintln!(
-                "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}{}.",
+                "Warning: {} could not be replaced ({error}), so it is unchanged. The new video with all files is {}{who}.",
                 old.display(),
                 free.display(),
-                if same {
-                    ""
-                } else {
-                    ", which only you can open"
-                }
             );
             (free, None)
         }
