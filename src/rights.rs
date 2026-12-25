@@ -180,7 +180,7 @@ pub fn is_closed(folder: &Path) -> Result<bool> {
     }
     #[cfg(windows)]
     {
-        Ok(windows::List::of(folder)?.is_some())
+        Ok(windows::List::of(folder)?.is_some_and(|list| list.is_own()))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -310,6 +310,10 @@ mod windows {
         path.as_os_str().encode_wide().chain([0]).collect()
     }
 
+    /// What a disk without these lists says.
+    const INVALID_FUNCTION: u32 = 1;
+    const NOT_SUPPORTED: u32 = 50;
+
     /// The access control list of a file.
     pub struct List {
         /// Everything together; the list is a part of it.
@@ -321,8 +325,6 @@ mod windows {
     impl List {
         /// `None` when this disk does not have them.
         pub fn of(path: &Path) -> Result<Option<Self>> {
-            const INVALID_FUNCTION: u32 = 1;
-            const NOT_SUPPORTED: u32 = 50;
             let path = wide(path);
             let mut found = Self {
                 all: null_mut(),
@@ -360,11 +362,15 @@ mod windows {
         /// One for only the owner, the system and administrators, which can
         /// also be for everything in a folder.
         pub fn of_owner(inside: bool) -> Result<Self> {
-            let text = if inside {
+            Self::read(if inside {
                 "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
             } else {
                 "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
-            };
+            })
+        }
+
+        /// From the text that Windows has for these lists.
+        pub fn read(text: &str) -> Result<Self> {
             let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
             let mut made = Self {
                 all: null_mut(),
@@ -391,6 +397,13 @@ mod windows {
             }
         }
 
+        /// Whether it was given to the file itself. Windows can also make up
+        /// an answer for a disk without lists: that everybody may do
+        /// everything.
+        pub fn is_own(&self) -> bool {
+            self.protected && !self.list.is_null()
+        }
+
         /// No list at all means that everybody may do everything.
         fn bytes(&self) -> Option<&[u8]> {
             if self.list.is_null() {
@@ -408,7 +421,8 @@ mod windows {
             self.protected == other.protected && self.bytes() == other.bytes()
         }
 
-        /// Exactly this list, whatever the folder of the file says.
+        /// Exactly this list, whatever the folder of the file says. A disk
+        /// without lists stays as it is.
         pub fn give(&self, path: &Path) -> Result<()> {
             let path = wide(path);
             // SAFETY: the name ends with a zero, and Windows made the rest.
@@ -417,9 +431,12 @@ mod windows {
                     && SetFileSecurityW(path.as_ptr(), LIST, self.all) != 0
             };
             if done {
-                Ok(())
-            } else {
-                Err(Error::last_os_error())
+                return Ok(());
+            }
+            let problem = Error::last_os_error();
+            match problem.raw_os_error().map(|code| code as u32) {
+                Some(INVALID_FUNCTION | NOT_SUPPORTED) => Ok(()),
+                _ => Err(problem),
             }
         }
     }
@@ -694,6 +711,25 @@ mod tests {
             close_folder(temp.path()).unwrap();
             assert_eq!(is_closed(temp.path()).unwrap(), closed);
         }
+    }
+
+    /// What Windows says about a disk without lists.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_without_a_list_is_not_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_closed(temp.path()).unwrap());
+        for everybody in [
+            "D:NO_ACCESS_CONTROL",
+            "D:PNO_ACCESS_CONTROL",
+            "D:(A;;FA;;;WD)",
+        ] {
+            let list = windows::List::read(everybody).unwrap();
+            list.give(temp.path()).unwrap();
+            assert!(!is_closed(temp.path()).unwrap(), "{everybody}");
+        }
+        close_folder(temp.path()).unwrap();
+        assert!(is_closed(temp.path()).unwrap());
     }
 
     #[test]
