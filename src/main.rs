@@ -3817,7 +3817,9 @@ impl Making<'_> {
             if plan.is_done(index) {
                 if path.exists() {
                     // Also when that was done before: it must be about the
-                    // videos that are here now.
+                    // videos that are here now. Another file can have the name
+                    // of a video that was moved away.
+                    let verify = verify || !plan.is_same(index);
                     if verify {
                         details::step("Reading the video back");
                         if let Err(error) = self.verify(source, &path) {

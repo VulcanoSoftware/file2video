@@ -174,6 +174,9 @@ struct Done {
     hash: [u8; 32],
     /// Whether it was read back.
     checked: bool,
+    /// The size and the date of the video, to recognise it. Earlier versions
+    /// did not write this down.
+    video: Option<(u64, u128)>,
 }
 
 const TITLE: &str = "file2video resume 2";
@@ -231,7 +234,16 @@ impl Saved {
                 let index = words.next()?.parse().ok()?;
                 let hash = unhex(words.next()?)?;
                 let checked = words.next()? == "checked";
-                Some((index, Done { hash, checked }))
+                let video = match (words.next(), words.next()) {
+                    (Some(size), Some(date)) => Some((size.parse().ok()?, date.parse().ok()?)),
+                    _ => None,
+                };
+                let done = Done {
+                    hash,
+                    checked,
+                    video,
+                };
+                Some((index, done))
             })
             .collect::<Option<_>>()?;
         Some(Self { done, ..saved })
@@ -252,7 +264,11 @@ impl Saved {
         );
         for (index, done) in &self.done {
             let checked = if done.checked { "checked" } else { "written" };
-            text.push_str(&format!("done {index} {} {checked}\n", hex(&done.hash)));
+            text.push_str(&format!("done {index} {} {checked}", hex(&done.hash)));
+            if let Some((size, date)) = done.video {
+                text.push_str(&format!(" {size} {date}"));
+            }
+            text.push('\n');
         }
         text
     }
@@ -282,6 +298,11 @@ impl Saved {
     fn count(&self) -> u64 {
         self.total.div_ceil(self.each).max(1)
     }
+}
+
+/// The size and the date of a video.
+fn video_state(path: &Path) -> Option<(u64, u128)> {
+    Source::from(path).state().ok()
 }
 
 /// Puts a new file in the place of an old one. A virus scanner on Windows can
@@ -489,6 +510,13 @@ impl<'a> Plan<'a> {
         self.saved.done.get(&index).is_some_and(|done| done.checked)
     }
 
+    /// Whether the file with the name of this video is the one that was made,
+    /// and not another one that came there later.
+    pub fn is_same(&self, index: u32) -> bool {
+        let made = self.saved.done.get(&index).and_then(|done| done.video);
+        made.is_some() && made == video_state(&self.path(index))
+    }
+
     /// The video of this part is not good after all.
     pub fn forget(&mut self, index: u32) -> Result<()> {
         self.saved.done.remove(&index);
@@ -509,7 +537,12 @@ impl<'a> Plan<'a> {
             "{} changed while its videos were made",
             self.source.path.display()
         );
-        self.saved.done.insert(index, Done { hash, checked });
+        let done = Done {
+            hash,
+            checked,
+            video: video_state(&self.path(index)),
+        };
+        self.saved.done.insert(index, done);
         self.saved.store(resume)
     }
 
@@ -789,6 +822,21 @@ mod tests {
         plan.done(1, true)?;
         let split = Split::Size(1024);
         assert_eq!(unfinished(Some(&input), &output), Some((split, 1, 3)));
+        // Another file with the name of the video.
+        let video = plan.path(1);
+        assert!(!plan.is_same(1));
+        fs::write(&video, "video")?;
+        plan.done(1, true)?;
+        assert!(start(1024, None)?.is_same(1));
+        fs::write(&video, "other video")?;
+        assert!(!start(1024, None)?.is_same(1));
+        // Earlier versions did not know.
+        let text = fs::read_to_string(resume_path(&output))?;
+        let (known, _) = text.split_once("checked").unwrap();
+        fs::write(resume_path(&output), format!("{known}checked\n"))?;
+        let earlier = start(1024, None)?;
+        assert!(earlier.is_done(1) && earlier.is_checked(1) && !earlier.is_same(1));
+        fs::remove_file(&video)?;
         // Half a line, from a computer that stopped.
         let resume = resume_path(&output);
         let mut file = OpenOptions::new().append(true).open(&resume)?;

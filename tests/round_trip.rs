@@ -2647,6 +2647,18 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
     let text = failure(cli(dir, &verify));
     assert!(text.contains("a.part29of29.mp4 was made earlier"), "{text}");
     fs::remove_file(&last).unwrap();
+    // Another file can have the name of a video, which is
+    // noticed without --verify too.
+    let second = dir.join("a.part02of29.mp4");
+    let kept = fs::read(&second).unwrap();
+    fs::write(&second, &good).unwrap();
+    let text = failure(cli(dir, &encode));
+    assert!(
+        text.contains("a.part02of29.mp4 was made earlier, but"),
+        "{text}"
+    );
+    assert!(fs::read(&second).unwrap() == good);
+    fs::write(&second, &kept).unwrap();
     fs::write(&first, &wrong).unwrap();
     let mut child = worker(dir, &verify);
     let mut stdin = child.stdin.take().unwrap();
