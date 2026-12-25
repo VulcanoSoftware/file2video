@@ -55,6 +55,16 @@ fn look(job: &Making, video: &Path) -> Result<(Found, Restored)> {
     look()
 }
 
+/// Lets the same people open the new video. Some disks refuse every change,
+/// which is only a problem when there is something to change.
+fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
+    let rights = fs::metadata(old)?.permissions();
+    if fs::metadata(new)?.permissions() == rights {
+        return Ok(());
+    }
+    fs::set_permissions(new, rights)
+}
+
 /// Puts the new video in the place of the old one. When that is impossible,
 /// both stay, and the new one gets another name. That also happens when it is
 /// not sure that this process is `alone`.
@@ -73,10 +83,9 @@ fn replace(
             "this disk does not tell whether another program works on it",
         )),
         Ok(now) if now == before => {
-            let rights = fs::metadata(old)?.permissions();
-            fs::rename(new, old).map(|()| {
-                let _ = fs::set_permissions(old, rights);
-            })
+            // Before the new one has its name: after that, another program
+            // can put its own file there.
+            same_rights(new, old).and_then(|()| fs::rename(new, old))
         }
         Ok(_) => Err(std::io::Error::other(
             "another program changed it in the meantime",
@@ -275,5 +284,26 @@ mod tests {
         assert_eq!(replace(&new, &old, now, true).unwrap(), old);
         assert_eq!(fs::read(&old).unwrap(), b"newer");
         assert!(!new.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_video_has_the_rights_of_the_old_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (old, new) = (temp.path().join("v.mp4"), temp.path().join("new"));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        fs::write(&old, "old").unwrap();
+        for wanted in [0o600, 0o640, 0o644] {
+            fs::write(&new, "new one").unwrap();
+            fs::set_permissions(&old, fs::Permissions::from_mode(wanted)).unwrap();
+            // They are right before the video gets its name.
+            same_rights(&new, &old).unwrap();
+            assert_eq!(mode(&new), wanted);
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o666)).unwrap();
+            let before = state(&old).unwrap();
+            assert_eq!(replace(&new, &old, before, true).unwrap(), old);
+            assert_eq!(mode(&old), wanted);
+        }
     }
 }
