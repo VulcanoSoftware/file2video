@@ -21,6 +21,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use tempfile::TempPath;
 
+const CHANGED: &str = "another program changed it in the meantime";
+
 /// Changes when another program writes in the video.
 fn state(video: &Path) -> Result<(u64, Option<SystemTime>)> {
     let about =
@@ -65,6 +67,67 @@ fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
     fs::set_permissions(new, rights)
 }
 
+/// Gives a file another name, but never the name of another file.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let rights = fs::metadata(from)?.permissions();
+    let mut file = TempPath::try_from_path(from)?;
+    // It is not a temporary file at all.
+    file.disable_cleanup(true);
+    file.persist_noclobber(to).map_err(|error| {
+        // Windows made it an ordinary file before it tried.
+        if cfg!(windows) {
+            let _ = fs::set_permissions(from, rights);
+        }
+        error.error
+    })
+}
+
+/// Lets the new video and the old one change places. The old one gets another
+/// name first, so whatever another program does in the meantime, only the
+/// video that is known to be in the new one goes away.
+fn swap(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> std::io::Result<()> {
+    let aside = loop {
+        let free = free_path(old);
+        match rename(old, &free) {
+            Ok(()) => break free,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    settle(new, old, &aside, before)
+}
+
+/// The second half of `swap`, when the old video is `aside`.
+fn settle(
+    new: &Path,
+    old: &Path,
+    aside: &Path,
+    before: (u64, Option<SystemTime>),
+) -> std::io::Result<()> {
+    let same = || state(aside).is_ok_and(|now| now == before);
+    let moved = match same() {
+        true => rename(new, old),
+        false => Err(std::io::Error::other(CHANGED)),
+    };
+    if let Err(error) = moved {
+        if rename(aside, old).is_err() {
+            eprintln!(
+                "Warning: another program made a new {}; the video that was there is {} now.",
+                old.display(),
+                aside.display()
+            );
+        }
+        return Err(error);
+    }
+    if !same() || fs::remove_file(aside).is_err() {
+        eprintln!(
+            "Warning: the old video could not be removed, or another program changed it; it is {} now.",
+            aside.display()
+        );
+    }
+    Ok(())
+}
+
 /// Puts the new video in the place of the old one. When that is impossible,
 /// both stay, and the new one gets another name. That also happens when it is
 /// not sure that this process is `alone`.
@@ -85,11 +148,9 @@ fn replace(
         Ok(now) if now == before => {
             // Before the new one has its name: after that, another program
             // can put its own file there.
-            same_rights(new, old).and_then(|()| fs::rename(new, old))
+            same_rights(new, old).and_then(|()| swap(new, old, before))
         }
-        Ok(_) => Err(std::io::Error::other(
-            "another program changed it in the meantime",
-        )),
+        Ok(_) => Err(std::io::Error::other(CHANGED)),
         Err(error) => Err(std::io::Error::other(format!("{error:#}"))),
     };
     let place = match replaced {
@@ -284,6 +345,44 @@ mod tests {
         assert_eq!(replace(&new, &old, now, true).unwrap(), old);
         assert_eq!(fs::read(&old).unwrap(), b"newer");
         assert!(!new.exists());
+    }
+
+    #[test]
+    fn only_the_old_video_itself_goes_away() {
+        let temp = tempfile::tempdir().unwrap();
+        let [old, new, aside] = ["v.mp4", "new", "v (2).mp4"].map(|name| temp.path().join(name));
+        let write = |path: &Path, text: &str| fs::write(path, text).unwrap();
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        write(&old, "old");
+        let before = state(&old).unwrap();
+
+        // A newer video came just after the last look at the old one.
+        write(&old, "newer");
+        write(&new, "new one");
+        assert!(swap(&new, &old, before).is_err());
+        assert_eq!((read(&old), read(&new)), ("newer".into(), "new one".into()));
+        assert!(!aside.exists());
+
+        // It came when the old one had its other name.
+        let before = state(&old).unwrap();
+        fs::rename(&old, &aside).unwrap();
+        write(&old, "newest");
+        assert!(settle(&new, &old, &aside, before).is_err());
+        assert_eq!(
+            (read(&old), read(&aside)),
+            ("newest".into(), "newer".into())
+        );
+        assert_eq!(read(&new), "new one");
+
+        // Another name that is taken stays as it is.
+        let before = state(&old).unwrap();
+        swap(&new, &old, before).unwrap();
+        assert_eq!(
+            (read(&old), read(&aside)),
+            ("new one".into(), "newer".into())
+        );
+        assert!(!new.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
