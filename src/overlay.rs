@@ -1258,10 +1258,14 @@ mod tests {
             for (at, pixel) in pixels.iter().enumerate() {
                 let (x, y) = (column + at % BLOCK, row + at / BLOCK);
                 if x < size.0 && y < size.1 {
-                    let seen = f32::from(seen[y * size.0 + x]);
+                    // Rosetta on a Mac seems to say now and then that two equal
+                    // floating point numbers are not equal. Comparing the bits
+                    // is at least as strict.
+                    let seen = f32::from(seen[y * size.0 + x]).to_bits();
+                    let pixel = pixel.to_bits();
                     ensure!(
-                        seen == *pixel,
-                        "{size:?}, {intensity}, block {block}: {seen} is not {pixel}"
+                        seen == pixel,
+                        "{size:?}, {intensity}, block {block}: {seen:#x} is not {pixel:#x}"
                     );
                 }
             }
