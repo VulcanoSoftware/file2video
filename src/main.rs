@@ -3909,15 +3909,17 @@ impl Making<'_> {
     /// Checks a new video, and removes it when it is wrong.
     fn read_back(&self, source: Source, path: &Path) -> Result<()> {
         details::step("Reading the video back");
+        let made = extend::state(path)?;
         if let Err(error) = self.verify(source, path) {
             // A video that is only not checked yet can still be good.
             if worker::cancelled() {
                 return Err(error);
             }
-            let _ = fs::remove_file(path);
-            return Err(error.context(
-                "the new video does not give the file back, and was removed; keep the file",
-            ));
+            return Err(error.context(if extend::discard(path, made) {
+                "the new video does not give the file back, and was removed; keep the file"
+            } else {
+                "the new video does not give the file back, and could not be removed or was changed by another program; keep the file"
+            }));
         }
         show_checked();
         Ok(())

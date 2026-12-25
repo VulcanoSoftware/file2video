@@ -14,20 +14,47 @@ use crate::{
     decode, describe, details, free_path, parent, private_folder, report, same_file, worker,
 };
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
-use tempfile::TempPath;
+use tempfile::{TempDir, TempPath};
 
 const CHANGED: &str = "another program changed it in the meantime";
 
-/// Changes when another program writes in the video.
-fn state(video: &Path) -> Result<(u64, Option<SystemTime>)> {
+/// Changes when another program writes in the video, unless that program puts
+/// the date back.
+type State = (u64, Option<SystemTime>);
+
+pub fn state(video: &Path) -> Result<State> {
     let about =
         fs::metadata(video).with_context(|| format!("could not read {}", video.display()))?;
     Ok((about.len(), about.modified().ok()))
+}
+
+/// The hash of a whole video.
+fn hash(video: &Path) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(video)?, &mut hash)
+        .with_context(|| format!("could not read {}", video.display()))?;
+    Ok(hash.finalize().into())
+}
+
+/// How the old video was before its files were taken out.
+struct Before {
+    state: State,
+    hash: [u8; 32],
+}
+
+impl Before {
+    fn new(video: &Path) -> Result<Self> {
+        Ok(Self {
+            state: state(video)?,
+            hash: hash(video)?,
+        })
+    }
 }
 
 /// Finds out what is in the video, with the password when it has one.
@@ -67,65 +94,121 @@ fn same_rights(new: &Path, old: &Path) -> std::io::Result<()> {
     fs::set_permissions(new, rights)
 }
 
-/// Gives a file another name, but never the name of another file.
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    let rights = fs::metadata(from)?.permissions();
+/// Gives a file another name, but never the name of another file. On Windows
+/// that makes it an ordinary file; `rights` are for afterwards.
+fn rename(from: &Path, to: &Path, rights: Option<&fs::Permissions>) -> std::io::Result<()> {
+    // Another program can take a name at any moment, but this stays the same
+    // file.
+    #[cfg(windows)]
+    let (handle, own) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        let handle = OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(from)?;
+        (handle, fs::metadata(from)?.permissions())
+    };
+    #[cfg(not(windows))]
+    let _ = rights;
     let mut file = TempPath::try_from_path(from)?;
     // It is not a temporary file at all.
     file.disable_cleanup(true);
-    file.persist_noclobber(to).map_err(|error| {
-        // Windows made it an ordinary file before it tried.
-        if cfg!(windows) {
-            let _ = fs::set_permissions(from, rights);
-        }
-        error.error
-    })
+    let done = file.persist_noclobber(to).map_err(|error| error.error);
+    #[cfg(windows)]
+    if let Some(rights) = if done.is_ok() { rights } else { Some(&own) } {
+        let _ = handle.set_permissions(rights.clone());
+    }
+    done
 }
 
-/// Lets the new video and the old one change places. The old one gets another
-/// name first, so whatever another program does in the meantime, only the
-/// video that is known to be in the new one goes away.
-fn swap(new: &Path, old: &Path, before: (u64, Option<SystemTime>)) -> std::io::Result<()> {
-    let aside = loop {
-        let free = free_path(old);
-        match rename(old, &free) {
-            Ok(()) => break free,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+/// Gives a file the name that it should have, or the first one like that which
+/// is free.
+fn give(file: &Path, wanted: &Path, rights: &fs::Permissions) -> std::io::Result<PathBuf> {
+    let mut free = wanted.to_owned();
+    loop {
+        match rename(file, &free, Some(rights)) {
+            Ok(()) => return Ok(free),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => free = free_path(wanted),
             Err(error) => return Err(error),
         }
-    };
-    settle(new, old, &aside, before)
+    }
 }
 
-/// The second half of `swap`, when the old video is `aside`.
-fn settle(
-    new: &Path,
-    old: &Path,
-    aside: &Path,
-    before: (u64, Option<SystemTime>),
-) -> std::io::Result<()> {
-    let same = || state(aside).is_ok_and(|now| now == before);
-    let moved = match same() {
-        true => rename(new, old),
-        false => Err(std::io::Error::other(CHANGED)),
-    };
-    if let Err(error) = moved {
-        if rename(aside, old).is_err() {
+/// A file that was moved into a private folder, where no other program finds
+/// it. What must not go away gets a name outside of it again.
+struct Aside<'a> {
+    folder: &'a mut TempDir,
+    file: PathBuf,
+    from: &'a Path,
+    rights: fs::Permissions,
+}
+
+impl<'a> Aside<'a> {
+    fn new(file: &'a Path, folder: &'a mut TempDir) -> std::io::Result<Self> {
+        let rights = fs::metadata(file)?.permissions();
+        // The files from the video are in the same folder.
+        let place = tempfile::Builder::new()
+            .prefix("old-")
+            .tempdir_in(folder.path())?
+            .keep();
+        let aside = place.join(file.file_name().unwrap_or_default());
+        rename(file, &aside, None)?;
+        Ok(Self {
+            folder,
+            file: aside,
+            from: file,
+            rights,
+        })
+    }
+
+    /// Puts it back, and says so when another file has its name now.
+    fn back(self) {
+        let place = give(&self.file, self.from, &self.rights).unwrap_or_else(|_| {
+            self.folder.disable_cleanup(true);
+            self.file.clone()
+        });
+        if place != self.from {
             eprintln!(
-                "Warning: another program made a new {}; the video that was there is {} now.",
-                old.display(),
-                aside.display()
+                "Warning: there is another file with the name {} now; the one that was there before is {}.",
+                self.from.display(),
+                place.display()
             );
         }
-        return Err(error);
     }
-    if !same() || fs::remove_file(aside).is_err() {
-        eprintln!(
-            "Warning: the old video could not be removed, or another program changed it; it is {} now.",
-            aside.display()
-        );
+}
+
+/// Lets the new video and the old one change places. The old one goes to the
+/// private `folder` first, so whatever another program does in the meantime,
+/// only the video that is known to be in the new one goes away.
+fn swap(new: &Path, old: &Path, before: &Before, folder: &mut TempDir) -> std::io::Result<()> {
+    let aside = Aside::new(old, folder)?;
+    let moved = match state(&aside.file) {
+        Ok(now) if now == before.state => rename(new, old, Some(&aside.rights)),
+        _ => Err(std::io::Error::other(CHANGED)),
+    };
+    // Reading everything takes a while, so the new one has its place already.
+    if moved.is_err() || hash(&aside.file).ok() != Some(before.hash) {
+        aside.back();
+    } else {
+        let _ = fs::remove_file(&aside.file);
     }
-    Ok(())
+    moved
+}
+
+/// Removes a video that this process made and that is not good. Says no when
+/// that is impossible, or when it is another file by now.
+pub fn discard(video: &Path, made: State) -> bool {
+    let Ok(mut folder) = private_folder(parent(video)) else {
+        return false;
+    };
+    let Ok(aside) = Aside::new(video, &mut folder) else {
+        return false;
+    };
+    let same = state(&aside.file).is_ok_and(|now| now == made);
+    if !same {
+        aside.back();
+    }
+    same
 }
 
 /// Puts the new video in the place of the old one. When that is impossible,
@@ -134,8 +217,9 @@ fn settle(
 fn replace(
     new: &Path,
     old: &Path,
-    before: (u64, Option<SystemTime>),
+    before: &Before,
     alone: bool,
+    folder: &mut TempDir,
 ) -> Result<PathBuf> {
     let file = OpenOptions::new().write(true).open(new)?;
     // It must be on the disk before the old one goes away.
@@ -145,10 +229,10 @@ fn replace(
         Ok(_) if !alone => Err(std::io::Error::other(
             "this disk does not tell whether another program works on it",
         )),
-        Ok(now) if now == before => {
+        Ok(now) if now == before.state => {
             // Before the new one has its name: after that, another program
             // can put its own file there.
-            same_rights(new, old).and_then(|()| swap(new, old, before))
+            same_rights(new, old).and_then(|()| swap(new, old, before, folder))
         }
         Ok(_) => Err(std::io::Error::other(CHANGED)),
         Err(error) => Err(std::io::Error::other(format!("{error:#}"))),
@@ -249,7 +333,7 @@ impl Making<'_> {
         );
         // Another process that adds something must not work on the same video.
         let turn = Turn::wait(video)?;
-        let before = state(video)?;
+        let before = Before::new(video)?;
         details::step("Looking what is in the video");
         let (found, inside) = look(self, video)?;
         report::clear();
@@ -262,7 +346,7 @@ impl Making<'_> {
         let new = package::Files::collect(inputs, video)?;
         new.fit(&inside.items)?;
 
-        let folder = private_folder(parent(video))?;
+        let mut folder = private_folder(parent(video))?;
         details::step("Taking the files out of the video");
         eprintln!("Taking the files out of {}...", video.display());
         let restoring = Restoring {
@@ -300,7 +384,7 @@ impl Making<'_> {
         let frames = job.report(source, &made)?;
         job.read_back(source, &made)
             .context("the old video is unchanged")?;
-        let place = replace(&made, video, before, turn.alone)?;
+        let place = replace(&made, video, &before, turn.alone, &mut folder)?;
         details::file(details::Group::Output, &place);
         eprintln!("{} has {} now.", place.display(), package.count_text());
         worker::send("done", &[&place.display()]);
@@ -312,15 +396,19 @@ impl Making<'_> {
 mod tests {
     use super::*;
 
+    fn put(new: &Path, old: &Path, before: &Before, alone: bool) -> Result<PathBuf> {
+        replace(new, old, before, alone, &mut private_folder(parent(old))?)
+    }
+
     #[test]
     fn a_video_that_changed_in_the_meantime_is_never_replaced() {
         let temp = tempfile::tempdir().unwrap();
         let (old, new) = (temp.path().join("v.mp4"), temp.path().join("new"));
         fs::write(&old, "old").unwrap();
         fs::write(&new, "new one").unwrap();
-        let before = state(&old).unwrap();
+        let before = Before::new(&old).unwrap();
         fs::write(&old, "changed").unwrap();
-        let place = replace(&new, &old, before, true).unwrap();
+        let place = put(&new, &old, &before, true).unwrap();
         assert_eq!(place, temp.path().join("v (2).mp4"));
         assert_eq!(fs::read(&old).unwrap(), b"changed");
         assert_eq!(fs::read(&place).unwrap(), b"new one");
@@ -337,12 +425,12 @@ mod tests {
         assert_eq!(fs::read(&other).unwrap(), b"newer");
 
         fs::write(&new, "newer").unwrap();
-        let now = state(&old).unwrap();
-        let other = replace(&new, &old, now, false).unwrap();
+        let now = Before::new(&old).unwrap();
+        let other = put(&new, &old, &now, false).unwrap();
         assert_eq!(other, temp.path().join("v (4).mp4"));
         assert_eq!(fs::read(&old).unwrap(), b"changed");
         fs::write(&new, "newer").unwrap();
-        assert_eq!(replace(&new, &old, now, true).unwrap(), old);
+        assert_eq!(put(&new, &old, &now, true).unwrap(), old);
         assert_eq!(fs::read(&old).unwrap(), b"newer");
         assert!(!new.exists());
     }
@@ -350,39 +438,92 @@ mod tests {
     #[test]
     fn only_the_old_video_itself_goes_away() {
         let temp = tempfile::tempdir().unwrap();
-        let [old, new, aside] = ["v.mp4", "new", "v (2).mp4"].map(|name| temp.path().join(name));
+        let [old, new, other] = ["v.mp4", "new", "v (2).mp4"].map(|name| temp.path().join(name));
         let write = |path: &Path, text: &str| fs::write(path, text).unwrap();
         let read = |path: &Path| fs::read_to_string(path).unwrap();
+        let count = || fs::read_dir(temp.path()).unwrap().count();
+        let folder = || private_folder(temp.path()).unwrap();
         write(&old, "old");
-        let before = state(&old).unwrap();
+        let before = Before::new(&old).unwrap();
 
         // A newer video came just after the last look at the old one.
         write(&old, "newer");
         write(&new, "new one");
-        assert!(swap(&new, &old, before).is_err());
+        assert!(swap(&new, &old, &before, &mut folder()).is_err());
         assert_eq!((read(&old), read(&new)), ("newer".into(), "new one".into()));
-        assert!(!aside.exists());
+        assert_eq!(count(), 2);
 
-        // It came when the old one had its other name.
-        let before = state(&old).unwrap();
-        fs::rename(&old, &aside).unwrap();
+        // It came when the old one was gone for a moment.
+        let mut place = folder();
+        let aside = Aside::new(&old, &mut place).unwrap();
+        assert!(!old.exists());
         write(&old, "newest");
-        assert!(settle(&new, &old, &aside, before).is_err());
+        aside.back();
+        drop(place);
         assert_eq!(
-            (read(&old), read(&aside)),
+            (read(&old), read(&other)),
             ("newest".into(), "newer".into())
         );
-        assert_eq!(read(&new), "new one");
+        fs::remove_file(&other).unwrap();
 
-        // Another name that is taken stays as it is.
-        let before = state(&old).unwrap();
-        swap(&new, &old, before).unwrap();
+        // It has the same size and date.
+        let before = Before::new(&old).unwrap();
+        write(&old, "NEWEST");
+        let file = OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_modified(before.state.1.unwrap()).unwrap();
+        drop(file);
+        assert_eq!(state(&old).unwrap(), before.state);
+        assert_eq!(put(&new, &old, &before, true).unwrap(), old);
         assert_eq!(
-            (read(&old), read(&aside)),
-            ("new one".into(), "newer".into())
+            (read(&old), read(&other)),
+            ("new one".into(), "NEWEST".into())
         );
-        assert!(!new.exists());
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+        assert_eq!(count(), 2);
+
+        // Nothing stays of a video that did not change.
+        write(&new, "last");
+        let before = Before::new(&old).unwrap();
+        assert_eq!(put(&new, &old, &before, true).unwrap(), old);
+        assert_eq!((read(&old), read(&other)), ("last".into(), "NEWEST".into()));
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn only_its_own_wrong_video_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let video = temp.path().join("v.mp4");
+        fs::write(&video, "wrong").unwrap();
+        let made = state(&video).unwrap();
+        fs::write(&video, "from another program").unwrap();
+        assert!(!discard(&video, made));
+        assert_eq!(fs::read(&video).unwrap(), b"from another program");
+        assert!(discard(&video, state(&video).unwrap()));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert!(!discard(&video, made));
+    }
+
+    #[test]
+    fn a_video_stays_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, new) = (temp.path().join("v.mp4"), temp.path().join("new"));
+        let read_only = |path: &Path| fs::metadata(path).unwrap().permissions().readonly();
+        fs::write(&old, "old").unwrap();
+        fs::write(&new, "new one").unwrap();
+        let ordinary = fs::metadata(&old).unwrap().permissions();
+        let mut rights = ordinary.clone();
+        rights.set_readonly(true);
+        fs::set_permissions(&old, rights).unwrap();
+        let before = Before::new(&old).unwrap();
+        let mut folder = private_folder(temp.path()).unwrap();
+        Aside::new(&old, &mut folder).unwrap().back();
+        assert!(read_only(&old));
+        drop(folder);
+        assert_eq!(put(&new, &old, &before, true).unwrap(), old);
+        assert!(read_only(&old));
+        assert_eq!(fs::read(&old).unwrap(), b"new one");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        // Windows cannot remove the folder otherwise.
+        fs::set_permissions(&old, ordinary).unwrap();
     }
 
     #[cfg(unix)]
@@ -400,8 +541,8 @@ mod tests {
             same_rights(&new, &old).unwrap();
             assert_eq!(mode(&new), wanted);
             fs::set_permissions(&new, fs::Permissions::from_mode(0o666)).unwrap();
-            let before = state(&old).unwrap();
-            assert_eq!(replace(&new, &old, before, true).unwrap(), old);
+            let before = Before::new(&old).unwrap();
+            assert_eq!(put(&new, &old, &before, true).unwrap(), old);
             assert_eq!(mode(&old), wanted);
         }
     }
