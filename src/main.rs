@@ -608,8 +608,9 @@ fn closed_folder(dir: &Path) -> Result<tempfile::TempDir> {
     let folder = private_folder(dir)?;
     rights::close_folder(folder.path()).with_context(|| {
         format!(
-            "could not make a folder in {} that only you can open; use another disk for this",
-            dir.display()
+            "could not make a folder in {} that {} can open; use another disk for this",
+            dir.display(),
+            rights::WHO
         )
     })?;
     Ok(folder)

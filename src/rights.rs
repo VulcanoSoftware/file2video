@@ -130,6 +130,13 @@ mod macos {
     }
 }
 
+/// Who can open what is closed for everybody else.
+pub const WHO: &str = if cfg!(windows) {
+    "only you, the system and administrators"
+} else {
+    "only you"
+};
+
 /// Only the owner can open the file from now on. `false` when this disk cannot
 /// do that.
 #[cfg(unix)]

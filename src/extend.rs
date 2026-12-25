@@ -373,11 +373,11 @@ fn replace(
             let same =
                 state(old).is_ok_and(|now| now == before.state) && same_rights(new, old).is_ok();
             let who = if same {
-                ""
+                String::new()
             } else if private(new).context("the new video could not be kept private, so it was removed; the old one is unchanged")? {
-                ", which only you can open"
+                format!(", which {} can open", crate::rights::WHO)
             } else {
-                "; this disk does not keep other users out, so they may be able to open it"
+                "; this disk does not keep other users out, so they may be able to open it".to_owned()
             };
             let free = place(new, || free_path(old))?;
             eprintln!(
