@@ -88,6 +88,11 @@ fn lock_file(path: &Path) -> Result<File> {
 
 /// Removes what a process that was stopped left behind.
 pub fn tidy() {
+    // Windows does not tell whether others can change a folder that somebody
+    // chose, so there it waits until a video is opened.
+    if cfg!(windows) && std::env::var_os("FILE2VIDEO_CACHE").is_some() {
+        return;
+    }
     let place = place();
     if place.is_dir()
         && ensure_own(&place).is_ok()
@@ -95,6 +100,19 @@ pub fn tidy() {
     {
         remove_unused(&place);
     }
+}
+
+/// Whether a folder is certainly from this program: it has such a name, and
+/// nothing else in it.
+fn is_ours(folder: &Path) -> bool {
+    let name = folder.file_name().unwrap_or_default();
+    let Ok(mut entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    name.to_string_lossy().starts_with(".file2video-")
+        && entries.all(|entry| {
+            entry.is_ok_and(|entry| entry.file_name() == LOCK || entry.file_name() == FILES)
+        })
 }
 
 fn remove_unused(place: &Path) {
@@ -109,6 +127,9 @@ fn remove_unused(place: &Path) {
             // Nothing is in it when it was stopped before the lock was there.
             // Anything else is not from this program.
             let _ = fs::remove_dir(&folder);
+            continue;
+        }
+        if !is_ours(&folder) {
             continue;
         }
         let Ok(mut lock) = lock_file(&lock) else {
