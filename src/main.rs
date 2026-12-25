@@ -3829,22 +3829,23 @@ impl Making<'_> {
                     // Also when that was done before: it must be about the
                     // videos that are here now. Another file can have the name
                     // of a video that was moved away.
-                    let now = parts::video_state(&path);
-                    let verify = verify || !plan.is_same(index, now);
+                    let verify = verify || !plan.is_same(index, parts::video_state(&path));
                     if verify {
                         details::step("Reading the video back");
-                        if let Err(error) = self.verify(source, &path) {
-                            if worker::cancelled() {
-                                return Err(error);
+                        let read = parts::while_same(&path, || self.verify(source, &path));
+                        let state = match read {
+                            Ok(state) => state,
+                            Err(error) if worker::cancelled() => return Err(error),
+                            Err(error) => {
+                                plan.forget(index)?;
+                                return Err(error.context(format!(
+                                    "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
+                                    path.display()
+                                )));
                             }
-                            plan.forget(index)?;
-                            return Err(error.context(format!(
-                                "{} was made earlier, but does not give the file back; keep the file, delete this video and start again to make it once more",
-                                path.display()
-                            )));
-                        }
+                        };
                         show_checked();
-                        plan.done(index, true, now)?;
+                        plan.done(index, state.is_some(), state)?;
                     }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
@@ -3866,18 +3867,18 @@ impl Making<'_> {
             }
             // The computer stopped after the video was ready, but before that
             // was written down.
-            let now = parts::video_state(&path);
-            if count > 1 && path.exists() && self.verify(source, &path).is_ok() {
-                plan.done(index, true, now)?;
-                worker::send("done", &[&path.display()]);
-                self.tell(source, &path, None, true)?;
-                continue;
+            if count > 1 && path.exists() {
+                let read = parts::while_same(&path, || self.verify(source, &path));
+                if let Ok(state) = read {
+                    plan.done(index, state.is_some(), state)?;
+                    worker::send("done", &[&path.display()]);
+                    self.tell(source, &path, None, true)?;
+                    continue;
+                }
             }
             let made = self.report(source, &path)?;
-            if verify {
-                self.read_back(source, &path)?;
-            }
-            plan.done(index, verify, made.state)?;
+            let checked = verify && self.read_back(source, &path, made.state)?;
+            plan.done(index, checked, made.state)?;
             worker::send("done", &[&path.display()]);
             self.tell(source, &path, Some(made.frames), verify)?;
         }
@@ -3918,23 +3919,29 @@ impl Making<'_> {
         Ok(())
     }
 
-    /// Checks a new video, and removes it when it is wrong.
-    fn read_back(&self, source: Source, path: &Path) -> Result<()> {
+    /// Checks a new video, and removes it when it is wrong. `made` is how it
+    /// was before anybody else could find it. Also says whether that is
+    /// certainly the video that was read.
+    fn read_back(&self, source: Source, path: &Path, made: Option<parts::State>) -> Result<bool> {
         details::step("Reading the video back");
-        let made = extend::Before::new(path)?;
-        if let Err(error) = self.verify(source, path) {
-            // A video that is only not checked yet can still be good.
-            if worker::cancelled() {
-                return Err(error);
+        let own = extend::Before::of_new(path, made)?;
+        let error = match parts::while_same(path, || self.verify(source, path)) {
+            Ok(read) => {
+                show_checked();
+                return Ok(read.is_some() && read == made);
             }
-            return Err(error.context(if extend::discard(path, &made) {
-                "the new video does not give the file back, and was removed; keep the file"
-            } else {
-                "the new video does not give the file back, and was not removed, because that did not work or another program changed it; keep the file"
-            }));
+            Err(error) => error,
+        };
+        // A video that is only not checked yet can still be good.
+        if worker::cancelled() {
+            return Err(error);
         }
-        show_checked();
-        Ok(())
+        let removed = own.is_some_and(|own| extend::discard(path, &own));
+        Err(error.context(if removed {
+            "the new video does not give the file back, and was removed; keep the file"
+        } else {
+            "the new video does not give the file back, and was not removed, because that did not work or another program changed it; keep the file"
+        }))
     }
 
     /// Reads a video back and compares it with the file.

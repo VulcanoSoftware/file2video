@@ -116,6 +116,13 @@ impl Before {
         })
     }
 
+    /// The same for a video that this process made, with its state from before
+    /// anybody else could find it. Nothing when another file has its name now.
+    pub fn of_new(video: &Path, made: Option<crate::parts::State>) -> Result<Option<Self>> {
+        let now = Self::new(video)?;
+        Ok((made.is_some() && made == crate::parts::video_state(video)).then_some(now))
+    }
+
     /// Fails when the files did not come out of this video. The new video must
     /// never have less protection than what is in it.
     fn ensure_same(&self, video: &Path, sealed: bool, restored: bool) -> Result<()> {
@@ -476,8 +483,9 @@ impl Making<'_> {
             .prefix("new-")
             .tempdir_in(folder.path())?;
         let made = made.path().join(video.file_name().unwrap_or_default());
-        let frames = job.report(source, &made)?.frames;
-        job.read_back(source, &made)
+        let new = job.report(source, &made)?;
+        let frames = new.frames;
+        job.read_back(source, &made, new.state)
             .context("the old video is unchanged")?;
         let (place, kept) = replace(&made, video, &before, turn.alone, &mut folder)?;
         details::file(details::Group::Output, &place);
@@ -633,6 +641,19 @@ mod tests {
         assert!(discard(&video, &Before::new(&video).unwrap()));
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         assert!(!discard(&video, &made));
+    }
+
+    #[test]
+    fn another_video_that_took_the_name_is_not_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let video = temp.path().join("v.mp4");
+        fs::write(&video, "made here").unwrap();
+        let made = crate::parts::video_state(&video);
+        assert!(Before::of_new(&video, made).unwrap().is_some());
+        assert!(Before::of_new(&video, None).unwrap().is_none());
+        // Before anybody looked at it.
+        fs::write(&video, "from another program").unwrap();
+        assert!(Before::of_new(&video, made).unwrap().is_none());
     }
 
     #[cfg(any(target_os = "linux", windows))]

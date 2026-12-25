@@ -311,6 +311,14 @@ pub fn video_state(path: &Path) -> Option<State> {
     Some((about.len(), age.as_nanos()))
 }
 
+/// Reads a video with `look`. Gives how the video is, or nothing when it
+/// changed in the meantime: then it is not known which one was read.
+pub fn while_same(path: &Path, look: impl FnOnce() -> Result<()>) -> Result<Option<State>> {
+    let before = video_state(path);
+    look()?;
+    Ok(before.filter(|_| before == video_state(path)))
+}
+
 /// Puts a new file in the place of an old one. A virus scanner on Windows can
 /// have the old one open for a moment, which makes this fail.
 fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
@@ -813,6 +821,20 @@ mod tests {
         file.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
         let error = plan.done(1, true, now(&plan, 1)).unwrap_err();
         assert!(error.to_string().contains("changed while"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_video_that_changes_while_it_is_read_is_not_known() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let video = temp.path().join("v.mp4");
+        fs::write(&video, "video")?;
+        assert!(while_same(&video, || Ok(()))?.is_some_and(|state| state.0 == 5));
+        let replaced = while_same(&video, || Ok(fs::write(&video, "another video")?))?;
+        assert!(replaced.is_none());
+        let moved = while_same(&video, || Ok(fs::remove_file(&video)?))?;
+        assert!(moved.is_none());
+        assert!(while_same(&video, || bail!("wrong")).is_err());
         Ok(())
     }
 
