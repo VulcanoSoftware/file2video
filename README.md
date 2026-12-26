@@ -93,7 +93,7 @@ You can also drop a file on the program itself: a video opens *Restore a file*, 
 - **macOS:** allow the unsigned program once with `xattr -d com.apple.quarantine ./file2video`. Finder opens a Terminal window next to it.
 - **Linux:** the window needs X11 or Wayland. Missing system libraries are installed after you agree, and when OpenGL or Wayland does not work, file2video tries software rendering and X11 by itself. Without a screen, the program prints its help instead.
 
-Tick *Write a log file* to save everything the program does in `file2video-log.txt`, in the same folder as the result. Attach that file when you report a problem.
+Tick *Write a log file* to save everything the program does in `file2video-log.txt`, in the same folder as the result. Attach that file when you report a problem. New runs are added at the end, so the names of files from earlier runs are in it too: delete the file first when you only want to share the last one.
 
 ## Quick start
 
@@ -481,7 +481,7 @@ Checks whether every GPU can encode and offers to install the driver it needs. S
 | Option | Description |
 | --- | --- |
 | `--ffmpeg <PATH>` | FFmpeg executable (default: the [built-in one](#built-in-ffmpeg), otherwise from `PATH`, auto-downloaded when missing). |
-| `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. |
+| `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. `drivers` then only tells whether the GPU works. |
 | `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. For `--online` videos and stealth videos in VP9 it also has the time that each step took, and restoring an `--online` video adds how many bits a website damaged. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
 | `--gpu <MODE>` | Hardware encoder for `encode`: `auto` (default), `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox`. See [GPU acceleration](#gpu-acceleration). |

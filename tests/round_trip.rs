@@ -3354,3 +3354,12 @@ fn ffmpeg_never_starts_from_a_folder_of_others() {
     assert_eq!(fs::read_to_string(&programs).unwrap(), bad);
     assert!(!started.exists());
 }
+
+#[test]
+fn nobody_looks_for_drivers_without_downloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = cli(temp.path(), &["drivers", "--no-download"]);
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    success(output);
+    assert!(!text.contains("Looking for"), "{text}");
+}

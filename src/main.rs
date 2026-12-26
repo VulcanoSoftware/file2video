@@ -113,7 +113,8 @@ struct Cli {
     /// Calibration database (default: file2video-calibration.conf in the working directory).
     #[arg(long, global = true, value_name = "PATH")]
     calibration: Option<PathBuf>,
-    /// Do not download FFmpeg or look for drivers. The released programs have
+    /// Do not download FFmpeg or look for drivers; the drivers command only
+    /// tells what works. The released programs have
     /// FFmpeg inside, and only download another one for some GPUs on Linux.
     #[arg(long, global = true)]
     no_download: bool,
@@ -3536,7 +3537,7 @@ fn run(cli: Cli) -> Result<()> {
         diag::print(&tools.ffmpeg);
     }
     if matches!(cli.command, Operation::Drivers) {
-        driver::improve(&tools, true);
+        driver::improve(&tools, true, !cli.no_download);
         return Ok(());
     }
     // Check before the work starts, so that this video already benefits.
@@ -3545,7 +3546,7 @@ fn run(cli: Cli) -> Result<()> {
         && tools.gpu != video::Gpu::Off
         && !cli.no_download
     {
-        driver::improve(&tools, false);
+        driver::improve(&tools, false, true);
         worker::check()?;
     }
     match cli.command {

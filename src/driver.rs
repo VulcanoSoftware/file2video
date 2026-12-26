@@ -69,8 +69,8 @@ impl Card {
 
 /// Checks the drivers and offers to install what is missing. `insist` is for
 /// people who ask for it: it reports every GPU and asks again after a no.
-/// Returns whether something was installed.
-pub fn improve(tools: &Tools, insist: bool) -> bool {
+/// Without `look` it only reports. Returns whether something was installed.
+pub fn improve(tools: &Tools, insist: bool, look: bool) -> bool {
     let cards = cards();
     if cards.is_empty() {
         if insist {
@@ -95,7 +95,7 @@ pub fn improve(tools: &Tools, insist: bool) -> bool {
                 Err(reason) => eprintln!("{}: cannot encode videos: {reason}", card.name),
             }
         }
-        installed |= platform::improve(card, outcome.err().as_deref(), insist);
+        installed |= look && platform::improve(card, outcome.err().as_deref(), insist);
     }
     if installed {
         crate::video::forget_trials();
