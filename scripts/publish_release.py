@@ -58,8 +58,8 @@ def release_plan(env, version):
         "--notes", (
             f"Automated binaries for [commit {sha[:7]}]({repo_url}/commit/{sha}), "
             f"built and tested in [GitHub Actions]({run_url}).\n\n"
-            "Download the archive for your OS and CPU. FFmpeg with libx264 and ffprobe "
-            "must be installed separately. SHA-256 files verify the matching archives."
+            "Download the archive for your OS and CPU. FFmpeg is inside. "
+            "SHA-256 files verify the matching archives."
         ),
     ]
 

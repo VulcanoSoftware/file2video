@@ -44,7 +44,7 @@ xattr -d com.apple.quarantine ./file2video
 ./file2video decode video.mp4 restored.zip
 ```
 
-FFmpeg is downloaded automatically when it is missing.
+FFmpeg is inside; nothing else has to be installed.
 </details>"""
 
 
