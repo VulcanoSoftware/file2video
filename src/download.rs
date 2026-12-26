@@ -97,6 +97,27 @@ pub fn is_complete(ffmpeg: &Path, ffprobe: Option<&Path>, needs_gpu: bool) -> bo
     has_x264 && ffmpeg_works(&ffprobe) && (!needs_gpu || knows_the_gpus(ffmpeg))
 }
 
+/// Whether the FFmpeg inside this program can use the GPUs in this computer.
+/// On Linux it knows only those of NVIDIA: the others need libraries that it
+/// cannot bring along.
+pub fn bundle_knows_the_gpus(ffmpeg: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let needed = crate::driver::encoders();
+        needed.is_empty()
+            || query(ffmpeg, "-encoders").is_ok_and(|list| {
+                needed
+                    .iter()
+                    .all(|name| list.split_whitespace().any(|word| word == *name))
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ffmpeg;
+        true
+    }
+}
+
 /// Has an encoder for every GPU in this computer.
 fn knows_the_gpus(ffmpeg: &Path) -> bool {
     // Asking Windows for the GPUs is slow and changes nothing: only the
@@ -301,7 +322,7 @@ pub fn make_folder(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn executable(name: &str) -> String {
+pub fn executable(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
     } else {

@@ -9,6 +9,7 @@ macro_rules! println {
 
 mod ask;
 mod avc;
+mod bundle;
 mod calibrate;
 mod config;
 mod crypto;
@@ -112,7 +113,8 @@ struct Cli {
     /// Calibration database (default: file2video-calibration.conf in the working directory).
     #[arg(long, global = true, value_name = "PATH")]
     calibration: Option<PathBuf>,
-    /// Do not download a full FFmpeg build automatically (default: download when missing).
+    /// Do not download FFmpeg or look for drivers. The released programs have
+    /// FFmpeg inside, and only download another one for some GPUs on Linux.
     #[arg(long, global = true)]
     no_download: bool,
     /// Leave most of the computer to other programs: half of the processor
@@ -3263,11 +3265,33 @@ fn pick_ffmpeg(cli: &Cli, gpu: video::Gpu) -> Result<PathBuf> {
     if let Some(path) = &cli.ffmpeg {
         return Ok(path.clone());
     }
-    if cli.no_download {
-        return Ok(PathBuf::from(video::default_ffmpeg()));
-    }
     let default = PathBuf::from(video::default_ffmpeg());
     let ffprobe = cli.ffprobe.as_deref();
+    if let Some(bundle) = bundle::ffmpeg() {
+        let encodes = matches!(
+            cli.command,
+            Operation::Encode { .. } | Operation::Benchmark { .. } | Operation::Drivers
+        );
+        if !encodes || gpu == video::Gpu::Off || download::bundle_knows_the_gpus(&bundle) {
+            return Ok(bundle);
+        }
+        // Another FFmpeg makes it faster, but nothing depends on that.
+        if download::is_complete(&default, ffprobe, true) {
+            return Ok(default);
+        }
+        if cli.no_download {
+            return Ok(bundle);
+        }
+        return Ok(download::install().unwrap_or_else(|error| {
+            if !worker::cancelled() {
+                eprintln!("Warning: {error:#}. Continuing with the built-in FFmpeg.");
+            }
+            bundle
+        }));
+    }
+    if cli.no_download {
+        return Ok(default);
+    }
     if download::is_complete(&default, ffprobe, gpu != video::Gpu::Off) {
         return Ok(default);
     }
@@ -3717,10 +3741,11 @@ fn run(cli: Cli) -> Result<()> {
             if window {
                 let mut tools = tools;
                 // Only pictures need it, and not to see that they are there.
-                if alone
-                    && cli.ffmpeg.is_none()
-                    && !cli.no_download
-                    && view.has_pictures()
+                if !(alone && cli.ffmpeg.is_none() && view.has_pictures()) {
+                    // Not needed, or chosen already.
+                } else if let Some(bundle) = bundle::ffmpeg() {
+                    tools.ffmpeg = bundle;
+                } else if !cli.no_download
                     && !download::is_complete(&tools.ffmpeg, tools.ffprobe.as_deref(), false)
                 {
                     match install_ffmpeg(tools.ffmpeg.clone(), tools.ffprobe.as_deref()) {

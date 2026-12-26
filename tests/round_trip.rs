@@ -3261,3 +3261,50 @@ fn nobody_else_can_replace_the_folder_of_an_open_video() {
     assert_eq!(mode(&other), 0o775);
     assert!(other.join("project/lock").exists());
 }
+
+/// Only for programs with FFmpeg inside, such as those that are released.
+#[cfg(bundled)]
+#[test]
+fn everything_works_on_a_computer_without_ffmpeg() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = [b"some text ".repeat(300), (0..=255).collect()].concat();
+    fs::write(dir.join("in.bin"), &data).unwrap();
+    fs::create_dir(dir.join("nothing")).unwrap();
+    let run = |arguments: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .current_dir(dir)
+            .env("PATH", dir.join("nothing"))
+            .env("FILE2VIDEO_CACHE", dir.join("cache"))
+            .args(["--threads", "2", "--no-download", "--gpu", "off"])
+            .args(arguments.split(' '))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        success(output);
+        text
+    };
+    // The window asks for an example before anything else.
+    let text = run("encode in.bin a.ppm --no-password --preview --stealth snow");
+    assert!(text.contains("Preparing the built-in FFmpeg"), "{text}");
+    assert!(fs::read(dir.join("a.ppm")).unwrap().starts_with(b"P6"));
+    for (name, options) in [
+        ("plain", ""),
+        ("cells", " --cells"),
+        ("stealth", " --stealth snow"),
+        ("sound", " --stealth stealth.mp4 --stealth-dense"),
+        ("h264", " --stealth snow --h264"),
+        ("online", " --stealth stealth.mp4 --online"),
+        ("grey", " --online --h264"),
+    ] {
+        let text = run(&format!(
+            "encode in.bin {name}.mp4 --no-password --verify{options}"
+        ));
+        assert!(!text.contains("Preparing"), "{text}");
+        run(&format!("decode {name}.mp4 {name}.bin"));
+        assert!(
+            fs::read(dir.join(format!("{name}.bin"))).unwrap() == data,
+            "{name}"
+        );
+    }
+}
