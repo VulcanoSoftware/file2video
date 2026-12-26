@@ -84,6 +84,12 @@ class BuilderTests(unittest.TestCase):
         self.assertIn("encode photos photos.mp4", changed)
         self.assertIn("photos.part1of<N>", changed)
 
+    def test_missing_videos_only_count_for_a_split(self):
+        plain, moved, whole = self.commands({"b-split": "1GB"}, {"b-missing": "moved"}, {"b-split": ""})
+        self.assertNotIn("--missing", plain)
+        self.assertIn("--split 1GB --missing moved", moved)
+        self.assertNotIn("--missing", whole)
+
     def test_photos_can_stay_as_they_are(self):
         plain, off = self.commands({"b-photos": False}, {"b-photos": True})
         self.assertNotIn("--photos", plain)

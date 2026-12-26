@@ -2639,6 +2639,16 @@ fn an_earlier_video_that_is_wrong_is_made_again() {
         "{text}"
     );
     assert!(fs::read(&resume).unwrap() == saved);
+    // An answer about some of them says nothing about the others.
+    let text = failure(cli(
+        dir,
+        &[&encode[..], &["--missing", "moved:1-28"]].concat(),
+    ));
+    assert!(
+        text.contains("a.part29of29.mp4.") && !text.contains("a.part28of29.mp4, "),
+        "{text}"
+    );
+    assert!(fs::read(&resume).unwrap() == saved);
     let confirmed = [&encode[..], &["--missing", "moved"]].concat();
     let mut child = worker(dir, &confirmed);
     let mut stdin = child.stdin.take().unwrap();

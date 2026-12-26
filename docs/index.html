@@ -442,6 +442,14 @@ fps = 30
               <option value="10GB">10 GB per video</option>
             </select>
           </div>
+          <div>
+            <label for="b-missing"><b>--missing</b> &#8212; only to continue a job with --split when videos that it made earlier are gone</label>
+            <select id="b-missing">
+              <option value="">nothing is gone</option>
+              <option value="moved">I moved them</option>
+              <option value="again">they are lost, make them again</option>
+            </select>
+          </div>
           <div class="check">
             <input type="checkbox" id="b-verify">
             <span><b>--verify</b> &#8212; read the video back and compare it with the file, so that the file can be deleted safely</span>

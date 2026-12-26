@@ -11,7 +11,7 @@ use crate::payload::Source;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -28,14 +28,99 @@ pub enum Split {
     Size(u64),
 }
 
-/// What to do about videos that an earlier job made and that are gone. Nobody
-/// but the user knows whether they still exist somewhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Missing {
+/// What happened to videos that an earlier job made and that are gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
     /// They are in another place.
     Moved,
     /// They are lost, so make them again.
     Again,
+}
+
+/// What the user says about videos that are gone. Nobody else knows whether
+/// they still exist somewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    fate: Fate,
+    /// The parts it is about, from 0; `None` for all that are gone when the
+    /// job starts.
+    parts: Option<BTreeSet<u32>>,
+}
+
+impl Missing {
+    pub fn new(fate: Fate, parts: BTreeSet<u32>) -> Self {
+        Self {
+            fate,
+            parts: Some(parts),
+        }
+    }
+
+    /// What happened to this part, when the answer was also about that one.
+    pub fn fate(&self, index: u32) -> Option<Fate> {
+        let known = self.parts.as_ref().is_none_or(|all| all.contains(&index));
+        known.then_some(self.fate)
+    }
+}
+
+impl FromStr for Missing {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        let (fate, parts) = match text.split_once(':') {
+            Some((fate, parts)) => (fate, Some(parts)),
+            None => (text, None),
+        };
+        let fate = match fate {
+            "moved" => Some(Fate::Moved),
+            "again" => Some(Fate::Again),
+            _ => None,
+        };
+        // The numbers in the names start at 1.
+        let number = |text: &str| {
+            let number = text.parse().ok()?;
+            (1..=MAX_PARTS).contains(&number).then(|| number - 1)
+        };
+        let ranges = parts.map(|parts| {
+            let mut all = BTreeSet::new();
+            for range in parts.split(',') {
+                let (first, last) = range.split_once('-').unwrap_or((range, range));
+                let (first, last) = (number(first)?, number(last)?);
+                if first > last {
+                    return None;
+                }
+                all.extend(first..=last);
+            }
+            Some(all)
+        });
+        match (fate, ranges) {
+            (Some(fate), None) => Ok(Self { fate, parts: None }),
+            (Some(fate), Some(Some(parts))) => Ok(Self::new(fate, parts)),
+            _ => Err("give moved or again, or for some of the parts moved:1,3-5".to_owned()),
+        }
+    }
+}
+
+impl Display for Missing {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(match self.fate {
+            Fate::Moved => "moved",
+            Fate::Again => "again",
+        })?;
+        let mut sign = ':';
+        let mut parts = self.parts.iter().flatten().copied().peekable();
+        while let Some(first) = parts.next() {
+            let mut last = first;
+            while let Some(next) = parts.next_if_eq(&(last + 1)) {
+                last = next;
+            }
+            write!(f, "{sign}{}", first + 1)?;
+            if last > first {
+                write!(f, "-{}", last + 1)?;
+            }
+            sign = ',';
+        }
+        Ok(())
+    }
 }
 
 const UNITS: [(&str, u64); 3] = [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)];
@@ -415,12 +500,13 @@ fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 }
 
 /// An earlier job that can go on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unfinished {
     pub split: Split,
-    /// How many parts are ready, and how many of those are gone.
+    /// How many parts are ready.
     pub done: usize,
-    pub gone: usize,
+    /// Which of those are gone, from 0.
+    pub gone: BTreeSet<u32>,
     pub count: u64,
 }
 
@@ -434,11 +520,11 @@ pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<Unfinished> {
     };
     let split = saved.split.parse().ok().filter(|_| same)?;
     let count = saved.count();
-    let gone = |index: &&u32| !part_path(output, **index, count as u32).exists();
+    let gone = |index: &u32| !part_path(output, *index, count as u32).exists();
     Some(Unfinished {
         split,
         done: saved.done.len(),
-        gone: saved.done.keys().filter(gone).count(),
+        gone: saved.done.keys().copied().filter(gone).collect(),
         count,
     })
 }
@@ -610,6 +696,12 @@ impl<'a> Plan<'a> {
 
     pub fn is_done(&self, index: u32) -> bool {
         self.saved.done.contains_key(&index)
+    }
+
+    /// The videos that are ready, but not in their place any more.
+    pub fn gone(&self) -> BTreeSet<u32> {
+        let done = self.saved.done.keys().copied();
+        done.filter(|&index| !self.path(index).exists()).collect()
     }
 
     /// Whether the video was also read back.
@@ -815,6 +907,30 @@ pub fn videos(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_answer_is_only_about_the_parts_that_were_asked() {
+        let some = Missing::new(Fate::Moved, BTreeSet::from([0, 2, 3, 4, 9]));
+        assert_eq!(some.to_string(), "moved:1,3-5,10");
+        assert_eq!("moved:1,3-5,10".parse(), Ok(some.clone()));
+        assert_eq!((some.fate(3), some.fate(1)), (Some(Fate::Moved), None));
+        let all: Missing = "again".parse().unwrap();
+        assert_eq!(
+            (all.fate(8), all.to_string()),
+            (Some(Fate::Again), "again".into())
+        );
+        for wrong in [
+            "",
+            "gone",
+            "moved:",
+            "moved:0",
+            "moved:3-1",
+            "moved:1,",
+            "again:1-99999",
+        ] {
+            assert!(wrong.parse::<Missing>().is_err(), "{wrong}");
+        }
+    }
+
     fn now(plan: &Plan, index: u32) -> Option<State> {
         video_state(&plan.path(index))
     }
@@ -992,7 +1108,7 @@ mod tests {
         let earlier = Unfinished {
             split,
             done: 1,
-            gone: 1,
+            gone: BTreeSet::from([1]),
             count: 3,
         };
         assert_eq!(unfinished(Some(&input), &output), Some(earlier));

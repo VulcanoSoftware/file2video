@@ -688,7 +688,7 @@ struct Create {
     /// An earlier job for this file.
     unfinished: Option<parts::Unfinished>,
     /// What to do when some of its videos are gone.
-    lost: Option<parts::Missing>,
+    lost: Option<parts::Fate>,
     /// An earlier job left a part of this video.
     partial: bool,
 }
@@ -821,6 +821,7 @@ impl Create {
             password: Zeroizing::default(),
             judged: None,
             split: None,
+            unfinished: None,
             verify: false,
             output: Some(output.to_owned()),
             ..*self
@@ -834,7 +835,7 @@ impl Create {
     /// Asks what happened to videos of an earlier job that are gone. This is
     /// next to the button, because it does not work without an answer.
     fn ask_about_lost(&mut self, ui: &mut egui::Ui) {
-        let gone = self.unfinished.map_or(0, |earlier| earlier.gone);
+        let gone = self.unfinished.as_ref().map_or(0, |job| job.gone.len());
         if gone == 0 {
             return;
         }
@@ -846,8 +847,8 @@ impl Create {
         );
         ui.horizontal(|ui| {
             for (choice, name) in [
-                (parts::Missing::Moved, "I moved them"),
-                (parts::Missing::Again, "Make them again"),
+                (parts::Fate::Moved, "I moved them"),
+                (parts::Fate::Again, "Make them again"),
             ] {
                 ui.radio_value(&mut self.lost, Some(choice), name);
             }
@@ -860,7 +861,12 @@ impl Create {
             Some("Choose a file first")
         } else if self.style == Style::Stealth && self.background.is_none() {
             Some("Choose a background video first")
-        } else if self.unfinished.is_some_and(|earlier| earlier.gone > 0) && self.lost.is_none() {
+        } else if self.lost.is_none()
+            && self
+                .unfinished
+                .as_ref()
+                .is_some_and(|job| !job.gone.is_empty())
+        {
             Some("Say what happened to the videos that are gone")
         } else {
             None
@@ -888,12 +894,10 @@ impl Create {
         }
         if let Some(split) = &self.split {
             arguments.extend(["--split".into(), split.to_string().into()]);
-            if let Some(lost) = self.lost {
-                let answer = match lost {
-                    parts::Missing::Moved => "moved",
-                    parts::Missing::Again => "again",
-                };
-                arguments.extend(["--missing".into(), answer.into()]);
+            if let (Some(fate), Some(earlier)) = (self.lost, &self.unfinished) {
+                // Another one can disappear after the answer.
+                let answer = parts::Missing::new(fate, earlier.gone.clone());
+                arguments.extend(["--missing".into(), answer.to_string().into()]);
             }
         }
         if self.verify {
@@ -1714,9 +1718,9 @@ impl App {
         let (arguments, password) = match self.tab {
             Tab::Create => {
                 // Another program may have taken the name in the meantime.
-                let (earlier, lost) = (self.create.unfinished, self.create.lost);
+                let (earlier, lost) = (self.create.unfinished.clone(), self.create.lost);
                 self.create.find_output();
-                // The answer was about these videos, and not about more.
+                // The answer was about these videos, and not about others.
                 if self.create.unfinished == earlier {
                     self.create.lost = lost;
                 }
@@ -2040,7 +2044,8 @@ impl App {
             if create.split != before {
                 create.find_output();
             }
-            if let Some(parts::Unfinished { done, count, .. }) = create.unfinished {
+            if let Some((done, count)) = create.unfinished.as_ref().map(|job| (job.done, job.count))
+            {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -3255,17 +3260,17 @@ mod tests {
         let mut earlier = parts::Unfinished {
             split,
             done: 1,
-            gone: 1,
+            gone: [0].into(),
             count: 3,
         };
-        assert_eq!(app.create.unfinished, Some(earlier));
+        assert_eq!(app.create.unfinished, Some(earlier.clone()));
         // Nobody else knows whether that video still exists.
         assert!(app.create.missing().is_some());
-        app.create.lost = Some(parts::Missing::Again);
+        app.create.lost = Some(parts::Fate::Again);
         assert!(app.create.missing().is_none());
         fs::write(plan.path(0), "video").unwrap();
         app.create.find_output();
-        earlier.gone = 0;
+        earlier.gone.clear();
         assert_eq!(app.create.unfinished, Some(earlier));
         assert!(app.create.missing().is_none() && app.create.lost.is_none());
         assert_eq!(app.create.split, Some(split));
@@ -3274,7 +3279,7 @@ mod tests {
         assert!(arguments.contains(&"2KB".into()));
         // Another file is not split because of that.
         app.dropped(dir.join("game.mp4"));
-        assert_eq!((app.create.unfinished, app.create.split), (None, None));
+        assert!(app.create.unfinished.is_none() && app.create.split.is_none());
     }
 
     #[cfg(unix)]
@@ -3295,7 +3300,7 @@ mod tests {
         plan.done(0, false, None).unwrap();
         app.dropped(input.clone());
         let ctx = egui::Context::default();
-        for (button, answer) in [("I moved them", "moved"), ("Make them again", "again")] {
+        for (button, answer) in [("I moved them", "moved:1"), ("Make them again", "again:1")] {
             click(&mut app, &ctx, button);
             app.start(Task::Create, &ctx);
             frames_until(&mut app, &ctx, |app| app.outcome.is_some());
@@ -3307,8 +3312,12 @@ mod tests {
                 "{message}"
             );
         }
-        // The answer was not about a second video.
+        // The answer was not about another video, also when as many are gone.
         plan.done(1, false, None).unwrap();
+        fs::write(plan.path(1), "video").unwrap();
+        app.create.find_output();
+        app.create.lost = Some(parts::Fate::Moved);
+        fs::rename(plan.path(1), plan.path(0)).unwrap();
         app.start(Task::Create, &ctx);
         frames_until(&mut app, &ctx, |app| app.outcome.is_some());
         let Some(Outcome::Failed { message, .. }) = &app.outcome else {

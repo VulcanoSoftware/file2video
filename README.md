@@ -122,7 +122,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
 | `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or `youtube` for the longest video that YouTube accepts (with `--online`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
-| `--missing <WHAT>` | none | When a job with `--split` continues and videos that it made earlier are gone: `moved` when you put them somewhere else, or `again` to make them once more. Without this, the job does not end well. |
+| `--missing <WHAT>` | none | When a job with `--split` continues and videos that it made earlier are gone: `moved` when you put them somewhere else, or `again` to make them once more. Without this, the job does not end well. For some of the parts, give their numbers: `moved:1,3-5`. |
 | `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
 | `--add` | off | `OUTPUT` is a video that exists: put the files in it too. See [Adding files to a video](#adding-files-to-a-video). |
 | `--verify` | off | Read the finished video back and compare every byte with the file, so that you can delete the file safely. A video that fails is removed. |

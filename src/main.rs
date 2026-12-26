@@ -198,8 +198,9 @@ enum Operation {
         split: Option<Split>,
         /// When a job with --split continues and videos that it made earlier
         /// are gone: "moved" when you put them somewhere else, or "again" to
-        /// make them once more. Without this, the job does not end well.
-        #[arg(long, value_enum, value_name = "WHAT", requires = "split")]
+        /// make them once more. Without this, the job does not end well. For
+        /// some of the parts, give their numbers: moved:1,3-5.
+        #[arg(long, value_name = "WHAT", requires = "split")]
         missing: Option<parts::Missing>,
         /// Read the finished video back and compare it with the file, so that
         /// the file can be deleted safely.
@@ -3866,6 +3867,7 @@ impl Making<'_> {
         let _turn = split.map(|_| Turn::wait(output)).transpose()?;
         let mut plan = parts::Plan::new(source, output, split, password)?;
         let count = plan.count();
+        let away = plan.gone();
         // Videos that nobody can check any more, and those that can be lost.
         let (mut gone, mut lost) = (Vec::new(), Vec::new());
         for index in 0..count {
@@ -3876,7 +3878,12 @@ impl Making<'_> {
             }
             let source = plan.source(index);
             let here = path.exists();
-            if plan.is_done(index) && !here && missing == Some(parts::Missing::Again) {
+            // Not for a video that disappeared after the user said this.
+            let fate = missing
+                .as_ref()
+                .filter(|_| away.contains(&index))
+                .and_then(|missing| missing.fate(index));
+            if plan.is_done(index) && !here && fate == Some(parts::Fate::Again) {
                 eprintln!(
                     "{} was made earlier and is no longer there, so it is made again.",
                     path.display()
@@ -3924,7 +3931,7 @@ impl Making<'_> {
                     }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
-                } else if missing.is_none() {
+                } else if fate.is_none() {
                     lost.push(path.display().to_string());
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
