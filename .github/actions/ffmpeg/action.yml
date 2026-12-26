@@ -1,0 +1,38 @@
+name: FFmpeg for in the program
+description: >-
+  Makes `bundle` with the packed FFmpeg and its license. It only takes long
+  after a change of the scripts; otherwise it comes from the cache. Needs Python.
+
+inputs:
+  platform:
+    description: One of the platforms in scripts/build_ffmpeg.sh.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Look for an earlier build
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: bundle
+        key: ffmpeg-${{ inputs.platform }}-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/pack_ffmpeg.py') }}
+
+    - name: Build and pack
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        pip install meson==1.13.1 ninja==1.13.0 ziglang==0.17.1
+        if [[ "$RUNNER_OS" = macOS ]]; then
+          brew install nasm pkgconf
+        else
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y nasm pkg-config cmake make \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+        fi
+        scripts/build_ffmpeg.sh "$PLATFORM" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/work"
+        mkdir bundle
+        python scripts/pack_ffmpeg.py "$PLATFORM" "$RUNNER_TEMP/bundle" bundle/ffmpeg.bundle
+        cp "$RUNNER_TEMP/bundle/LICENSE" bundle/

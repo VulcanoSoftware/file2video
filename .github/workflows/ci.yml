@@ -15,8 +15,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The FFmpeg that goes into the programs. It only takes long after a change
-  # of the scripts; otherwise it comes from the cache.
+  # The FFmpeg that goes into the programs. Those for macOS make their own in
+  # the job below: every program waits for this one, and GitHub often has no
+  # macOS machine free.
   ffmpeg:
     name: FFmpeg (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -29,49 +30,18 @@ jobs:
           - {runner: ubuntu-24.04-arm, platform: linux-aarch64}
           - {runner: ubuntu-24.04, platform: linux-static-x86_64}
           - {runner: ubuntu-24.04, platform: windows-x86_64}
-          - {runner: macos-15, platform: macos-aarch64}
-          - {runner: macos-15, platform: macos-x86_64}
-    defaults:
-      run:
-        shell: bash
-    env:
-      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Look for an earlier build
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: bundle
-          key: ffmpeg-${{ matrix.platform }}-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/pack_ffmpeg.py') }}
-
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        if: steps.cache.outputs.cache-hit != 'true'
         with:
           python-version: '3.12'
 
-      - name: Install build tools
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          pip install meson==1.13.1 ninja==1.13.0 ziglang==0.17.1
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            brew install nasm pkgconf
-          else
-            sudo apt-get update
-            sudo apt-get install --no-install-recommends -y nasm pkg-config cmake make \
-              gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
-          fi
-
-      - name: Build and pack
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          scripts/build_ffmpeg.sh "$PLATFORM" "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/work"
-          mkdir bundle
-          python scripts/pack_ffmpeg.py "$PLATFORM" "$RUNNER_TEMP/ffmpeg" bundle/ffmpeg.bundle
-          cp "$RUNNER_TEMP/ffmpeg/LICENSE" bundle/
+      - uses: ./.github/actions/ffmpeg
+        with:
+          platform: ${{ matrix.platform }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -84,7 +54,7 @@ jobs:
     name: Build and test (${{ matrix.platform }})
     needs: ffmpeg
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -110,9 +80,15 @@ jobs:
           python-version: '3.12'
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: runner.os != 'macOS'
         with:
           name: ffmpeg-${{ matrix.platform }}
           path: bundle
+
+      - uses: ./.github/actions/ffmpeg
+        if: runner.os == 'macOS'
+        with:
+          platform: ${{ matrix.platform }}
 
       # Every build after this has FFmpeg inside. The one that is installed
       # below only makes and changes videos for the tests.
