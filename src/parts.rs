@@ -45,19 +45,24 @@ pub struct Missing {
     /// The parts it is about, from 0; `None` for all that are gone when the
     /// job starts.
     parts: Option<BTreeSet<u32>>,
+    /// The job it is about. Another one can have the same file and numbers.
+    set: Option<u128>,
 }
 
 impl Missing {
-    pub fn new(fate: Fate, parts: BTreeSet<u32>) -> Self {
+    /// About the videos of this job that are gone now.
+    pub fn new(fate: Fate, job: &Unfinished) -> Self {
         Self {
             fate,
-            parts: Some(parts),
+            parts: Some(job.gone.clone()),
+            set: Some(job.set),
         }
     }
 
     /// What happened to this part, when the answer was also about that one.
-    pub fn fate(&self, index: u32) -> Option<Fate> {
-        let known = self.parts.as_ref().is_none_or(|all| all.contains(&index));
+    pub fn fate(&self, plan: &Plan, index: u32) -> Option<Fate> {
+        let known = self.parts.as_ref().is_none_or(|all| all.contains(&index))
+            && self.set.is_none_or(|set| set == plan.id());
         known.then_some(self.fate)
     }
 }
@@ -70,6 +75,15 @@ impl FromStr for Missing {
             Some((fate, parts)) => (fate, Some(parts)),
             None => (text, None),
         };
+        // The window adds the job that it asked about.
+        let (parts, set) = match parts.and_then(|parts| parts.split_once('@')) {
+            Some((parts, set)) => (Some(parts), Some(set)),
+            None => (parts, None),
+        };
+        let set = set.map(|set| {
+            let whole = set.len() == 32 && set.bytes().all(|digit| digit.is_ascii_hexdigit());
+            u128::from_str_radix(set, 16).ok().filter(|_| whole)
+        });
         let fate = match fate {
             "moved" => Some(Fate::Moved),
             "again" => Some(Fate::Again),
@@ -92,9 +106,17 @@ impl FromStr for Missing {
             }
             Some(all)
         });
-        match (fate, ranges) {
-            (Some(fate), None) => Ok(Self { fate, parts: None }),
-            (Some(fate), Some(Some(parts))) => Ok(Self::new(fate, parts)),
+        match (fate, ranges, set) {
+            (Some(fate), None, None) => Ok(Self {
+                fate,
+                parts: None,
+                set: None,
+            }),
+            (Some(fate), Some(Some(parts)), None | Some(Some(_))) => Ok(Self {
+                fate,
+                parts: Some(parts),
+                set: set.flatten(),
+            }),
             _ => Err("give moved or again, or for some of the parts moved:1,3-5".to_owned()),
         }
     }
@@ -119,7 +141,7 @@ impl Display for Missing {
             }
             sign = ',';
         }
-        Ok(())
+        self.set.map_or(Ok(()), |set| write!(f, "@{set:032x}"))
     }
 }
 
@@ -301,6 +323,10 @@ fn fingerprint(password: &[u8], salt: &[u8; 16]) -> Result<[u8; 32]> {
 }
 
 impl Saved {
+    fn id(&self) -> u128 {
+        u128::from_be_bytes(self.set)
+    }
+
     fn parse(text: &str) -> Option<Self> {
         // A line that was not written completely does not count.
         let whole = &text[..text.rfind('\n')?];
@@ -502,6 +528,8 @@ fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 /// An earlier job that can go on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unfinished {
+    /// Every job that starts from the beginning has another number.
+    pub set: u128,
     pub split: Split,
     /// How many parts are ready.
     pub done: usize,
@@ -522,6 +550,7 @@ pub fn unfinished(input: Option<&Path>, output: &Path) -> Option<Unfinished> {
     let count = saved.count();
     let gone = |index: &u32| !part_path(output, *index, count as u32).exists();
     Some(Unfinished {
+        set: saved.id(),
         split,
         done: saved.done.len(),
         gone: saved.done.keys().copied().filter(gone).collect(),
@@ -651,6 +680,11 @@ impl<'a> Plan<'a> {
             size_text(plan.saved.total)
         );
         Ok(plan)
+    }
+
+    /// Every job that starts from the beginning has another number.
+    pub fn id(&self) -> u128 {
+        self.saved.id()
     }
 
     pub fn count(&self) -> u32 {
@@ -909,15 +943,40 @@ mod tests {
 
     #[test]
     fn an_answer_is_only_about_the_parts_that_were_asked() {
-        let some = Missing::new(Fate::Moved, BTreeSet::from([0, 2, 3, 4, 9]));
-        assert_eq!(some.to_string(), "moved:1,3-5,10");
-        assert_eq!("moved:1,3-5,10".parse(), Ok(some.clone()));
-        assert_eq!((some.fate(3), some.fate(1)), (Some(Fate::Moved), None));
-        let all: Missing = "again".parse().unwrap();
-        assert_eq!(
-            (all.fate(8), all.to_string()),
-            (Some(Fate::Again), "again".into())
-        );
+        let temp = tempfile::tempdir().unwrap();
+        let (input, output) = (temp.path().join("in"), temp.path().join("out.mp4"));
+        fs::write(&input, vec![1; 9000]).unwrap();
+        let start = || {
+            let split = Some((Split::Size(1024), 1024));
+            let mut plan = Plan::new(input.as_path().into(), &output, split, None).unwrap();
+            for index in [0, 2, 3, 4, 8] {
+                plan.done(index, false, None).unwrap();
+            }
+            plan
+        };
+        let plan = start();
+        let job = unfinished(Some(&input), &output).unwrap();
+        let some = Missing::new(Fate::Moved, &job);
+        let text = some.to_string();
+        assert!(text.starts_with("moved:1,3-5,9@"), "{text}");
+        assert_eq!(text.parse(), Ok(some.clone()));
+        assert_eq!(some.fate(&plan, 3), Some(Fate::Moved));
+        assert_eq!(some.fate(&plan, 1), None);
+        // Another job for the same file, with the same videos gone.
+        fs::remove_file(resume_path(&output)).unwrap();
+        let other = start();
+        assert_eq!(some.fate(&other, 3), None);
+        assert_ne!(unfinished(Some(&input), &output), Some(job));
+        // Somebody who types it means the job that is there.
+        for (text, part, fate) in [
+            ("again", 8, Some(Fate::Again)),
+            ("moved:1,3-5", 4, Some(Fate::Moved)),
+            ("moved:1,3-5", 1, None),
+        ] {
+            let typed: Missing = text.parse().unwrap();
+            assert_eq!(typed.to_string(), text);
+            assert_eq!(typed.fate(&other, part), fate);
+        }
         for wrong in [
             "",
             "gone",
@@ -926,6 +985,10 @@ mod tests {
             "moved:3-1",
             "moved:1,",
             "again:1-99999",
+            "moved@00000000000000000000000000000000",
+            "moved:1@",
+            "moved:1@12",
+            "moved:1@+0000000000000000000000000000000",
         ] {
             assert!(wrong.parse::<Missing>().is_err(), "{wrong}");
         }
@@ -1106,6 +1169,7 @@ mod tests {
         plan.done(1, true, now(&plan, 1))?;
         let split = Split::Size(1024);
         let earlier = Unfinished {
+            set: plan.id(),
             split,
             done: 1,
             gone: BTreeSet::from([1]),

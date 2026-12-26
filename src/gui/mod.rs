@@ -896,7 +896,7 @@ impl Create {
             arguments.extend(["--split".into(), split.to_string().into()]);
             if let (Some(fate), Some(earlier)) = (self.lost, &self.unfinished) {
                 // Another one can disappear after the answer.
-                let answer = parts::Missing::new(fate, earlier.gone.clone());
+                let answer = parts::Missing::new(fate, earlier);
                 arguments.extend(["--missing".into(), answer.to_string().into()]);
             }
         }
@@ -3258,6 +3258,7 @@ mod tests {
         plan.done(0, false, None).unwrap();
         app.dropped(input.clone());
         let mut earlier = parts::Unfinished {
+            set: plan.id(),
             split,
             done: 1,
             gone: [0].into(),
@@ -3308,7 +3309,7 @@ mod tests {
                 panic!("the worker did not fail");
             };
             assert!(
-                message.contains(&format!("--missing {answer}")),
+                message.contains(&format!("--missing {answer}@")),
                 "{message}"
             );
         }

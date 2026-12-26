@@ -3907,7 +3907,7 @@ impl Making<'_> {
             let fate = missing
                 .as_ref()
                 .filter(|_| away.contains(&index))
-                .and_then(|missing| missing.fate(index));
+                .and_then(|missing| missing.fate(&plan, index));
             if plan.is_done(index) && !here && fate == Some(parts::Fate::Again) {
                 eprintln!(
                     "{} was made earlier and is no longer there, so it is made again.",
