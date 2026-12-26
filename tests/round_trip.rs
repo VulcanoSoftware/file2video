@@ -3308,3 +3308,44 @@ fn everything_works_on_a_computer_without_ffmpeg() {
         );
     }
 }
+
+/// Somebody else can put another program in such a folder.
+#[cfg(all(bundled, unix))]
+#[test]
+fn ffmpeg_never_starts_from_a_folder_of_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("in.txt"), "some text").unwrap();
+    for name in ["nothing", "cache", "temporary"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .current_dir(dir)
+            .env("PATH", dir.join("nothing"))
+            .env("FILE2VIDEO_CACHE", dir.join("cache"))
+            .env("TMPDIR", dir.join("temporary"))
+            .args(["--no-download", "--gpu", "off", "encode", "in.txt"])
+            .args(["a.ppm", "--no-password", "--preview", "--stealth", "snow"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        success(output);
+        text
+    };
+    let text = run();
+    assert!(!text.contains("other users"), "{text}");
+    let programs = fs::read_dir(dir.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("ffmpeg"))
+        .find(|path| path.exists())
+        .unwrap();
+    let bad = "#!/bin/sh\necho started > \"$(dirname \"$0\")/started\"\n";
+    fs::write(&programs, bad).unwrap();
+    fs::set_permissions(dir.join("cache"), fs::Permissions::from_mode(0o777)).unwrap();
+    let text = run();
+    assert!(text.contains("other users can change"), "{text}");
+    assert_eq!(fs::read_to_string(&programs).unwrap(), bad);
+    assert!(!programs.with_file_name("started").exists());
+}

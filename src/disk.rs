@@ -27,7 +27,7 @@ fn place() -> PathBuf {
 }
 
 /// Cleaning up must never happen in another folder.
-fn ensure_no_link(place: &Path) -> Result<()> {
+pub fn ensure_no_link(place: &Path) -> Result<()> {
     ensure!(
         !fs::symlink_metadata(place)?.is_symlink(),
         "{} is a link to another place; remove that link",
@@ -40,30 +40,35 @@ fn ensure_no_link(place: &Path) -> Result<()> {
 /// also looks at the cache, which has the folder in it.
 #[cfg(unix)]
 fn ensure_own(place: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    ensure_no_link(place)?;
     let chosen = std::env::var_os("FILE2VIDEO_CACHE").is_some();
-    for (folder, ours) in [(crate::parent(place), !chosen), (place, true)] {
-        let about = fs::metadata(folder)?;
-        // SAFETY: this only asks for a number.
-        let own = about.uid() == unsafe { libc::geteuid() };
-        let open = about.mode() & 0o022 != 0;
-        #[cfg(target_os = "macos")]
-        let open = open || crate::rights::list_allows_changes(folder)?;
-        if own && open && ours {
-            // Made by an earlier version, where new folders are open to a group,
-            // or in a folder that gives such rights to what is in it.
-            crate::rights::close_folder(folder)?;
-            let rights = fs::Permissions::from_mode(about.mode() & 0o7755);
-            fs::set_permissions(folder, rights)?;
-            continue;
-        }
-        ensure!(
-            own && !open,
-            "other users can change {}, so the files would not be safe there; make it a folder that only you can change, or choose another one with FILE2VIDEO_CACHE",
-            folder.display()
-        );
+    ensure_only_we_change(crate::parent(place), !chosen)?;
+    ensure_no_link(place)?;
+    ensure_only_we_change(place, true)
+}
+
+/// A folder that is `ours` is closed to others when that is possible.
+#[cfg(unix)]
+pub fn ensure_only_we_change(folder: &Path, ours: bool) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let about = fs::metadata(folder)?;
+    // SAFETY: this only asks for a number.
+    let own = about.uid() == unsafe { libc::geteuid() };
+    let open = about.mode() & 0o022 != 0;
+    #[cfg(target_os = "macos")]
+    let open = open || crate::rights::list_allows_changes(folder)?;
+    if own && open && ours {
+        // Made by an earlier version, where new folders are open to a group,
+        // or in a folder that gives such rights to what is in it.
+        crate::rights::close_folder(folder)?;
+        let rights = fs::Permissions::from_mode(about.mode() & 0o7755);
+        fs::set_permissions(folder, rights)?;
+        return Ok(());
     }
+    ensure!(
+        own && !open,
+        "other users can change {}, so the files would not be safe there; make it a folder that only you can change, or choose another one with FILE2VIDEO_CACHE",
+        folder.display()
+    );
     Ok(())
 }
 

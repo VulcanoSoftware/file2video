@@ -1,7 +1,7 @@
 """Pack ffmpeg and ffprobe into the file that build.rs puts in the program; CI only.
 
-The file has the SHA-256 of both programs together, their sizes, and then both
-programs in one xz stream, because most of the code in them is the same.
+The file has the size and the SHA-256 of each program, and then both programs
+in one xz stream, because most of the code in them is the same.
 """
 import hashlib
 import lzma
@@ -17,8 +17,7 @@ def pack(programs, x86):
     if x86:
         filters.insert(0, {"id": lzma.FILTER_X86})
     return (
-        hashlib.sha256(data).digest()
-        + struct.pack("<2Q", *map(len, programs))
+        b"".join(struct.pack("<Q", len(p)) + hashlib.sha256(p).digest() for p in programs)
         + lzma.compress(data, check=lzma.CHECK_CRC64, filters=filters)
     )
 
