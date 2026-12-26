@@ -3341,11 +3341,16 @@ fn ffmpeg_never_starts_from_a_folder_of_others() {
         .map(|entry| entry.unwrap().path().join("ffmpeg"))
         .find(|path| path.exists())
         .unwrap();
-    let bad = "#!/bin/sh\necho started > \"$(dirname \"$0\")/started\"\n";
+    let bad = "#!/bin/sh\necho started > \"${0%/*}/started\"\n";
     fs::write(&programs, bad).unwrap();
+    // It does leave a trace when somebody starts it like file2video would.
+    let started = programs.with_file_name("started");
+    let mut command = Command::new(&programs);
+    success(command.env("PATH", dir.join("nothing")).output().unwrap());
+    fs::remove_file(&started).unwrap();
     fs::set_permissions(dir.join("cache"), fs::Permissions::from_mode(0o777)).unwrap();
     let text = run();
     assert!(text.contains("other users can change"), "{text}");
     assert_eq!(fs::read_to_string(&programs).unwrap(), bad);
-    assert!(!programs.with_file_name("started").exists());
+    assert!(!started.exists());
 }
