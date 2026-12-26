@@ -7,17 +7,23 @@ tool that turns any file into an H.264 MP4 video and restores it byte for byte. 
 ## Requirements
 
 - A prebuilt binary from [GitHub Releases](https://github.com/VulcanoSoftware/file2video/releases) (no Rust or Python needed).
-- [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and `libvpx-vp9`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
+- Nothing else. FFmpeg, which reads and makes most kinds of video, is [inside the program](#built-in-ffmpeg).
 
-| Platform | Manual install |
-| --- | --- |
-| Windows x64 | `winget install --id Gyan.FFmpeg -e`, then reopen your terminal |
-| Ubuntu / Debian | `sudo apt install ffmpeg` |
-| macOS | `brew install ffmpeg` |
+A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
 
-Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `PATH`, pass `--ffmpeg /path/to/ffmpeg`; `ffprobe` is looked up next to it unless you set `--ffprobe`. FFmpeg versions before and after 5.1 are both supported.
+## Built-in FFmpeg
+
+The released programs contain `ffmpeg` and `ffprobe`, so everything works without installing anything and without internet, also when the computer has no FFmpeg or an incomplete one.
+
+- An operating system can only start a program from a file. So the first job that needs FFmpeg unpacks it, once, to a folder `ffmpeg-<id>` in `%LOCALAPPDATA%\file2video` (Windows) or `$XDG_CACHE_HOME/file2video` or `~/.cache/file2video` (Linux and macOS). That takes about a second and 60 to 80 MB. You can delete that folder; it comes back when it is needed. Set the `FILE2VIDEO_CACHE` environment variable to choose another place. When programs cannot start from there, file2video tries the folder that it is in itself.
+- It is always the same FFmpeg, whatever is installed on the computer. `--ffmpeg <PATH>` uses another one.
+- **GPUs:** it can use those of AMD, NVIDIA and Intel on Windows, those of NVIDIA on Linux, and VideoToolbox on macOS. On Linux, AMD and Intel GPUs need libraries of the system. With such a GPU, `encode` and `benchmark` use the FFmpeg of the system when that one supports the GPU, and otherwise [download one](#ffmpeg-auto-download). When that does not work, or with `--no-download`, the built-in one makes the video with the processor. `linux-static` has no GPU support.
+- It reads all common video files, with AV1 too. It has no network support and no other encoders than file2video needs.
+- [`scripts/build_ffmpeg.sh`](scripts/build_ffmpeg.sh) builds it from fixed versions of the source code of FFmpeg, x264, libvpx, dav1d and zlib. FFmpeg is a separate program with its own license, the GPL version 2 or later; `FFMPEG-LICENSE.txt` in every download has the text.
 
 ## FFmpeg auto-download
+
+This is for a program that you built yourself, without [FFmpeg inside](#built-in-ffmpeg), and for AMD and Intel GPUs on Linux.
 
 `encode` and `decode` need FFmpeg, and GPU-accelerated encoding needs a build that includes hardware H.264 encoders. When the FFmpeg on the `PATH` is missing or not complete (no ffprobe, no libx264, or no hardware encoder for your GPU), the tool downloads a full static build on first use and caches it:
 
@@ -26,6 +32,8 @@ Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `P
 | Windows x64 | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest) (includes AMF, NVENC, Quick Sync) | `%LOCALAPPDATA%\file2video` |
 | Linux x64 / ARM64 | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest) (includes VA-API, NVENC, Quick Sync) | `$XDG_CACHE_HOME/file2video` or `~/.cache/file2video` |
 | macOS | [evermeet.cx](https://evermeet.cx/ffmpeg/) | as on Linux |
+
+To install it yourself: `winget install --id Gyan.FFmpeg -e` on Windows (then reopen your terminal), `sudo apt install ffmpeg` on Ubuntu and Debian, `brew install ffmpeg` on macOS. It needs `libx264`, `libvpx-vp9` and `ffprobe`. If FFmpeg is not on your `PATH`, pass `--ffmpeg /path/to/ffmpeg`; `ffprobe` is looked up next to it unless you set `--ffprobe`. FFmpeg versions before and after 5.1 are both supported.
 
 - Downloading needs `curl` (or `wget`) and `tar`, on Linux also `xz`. Windows 10+ and macOS have them; when a Linux system does not, file2video offers to install them. Archives are fetched over HTTPS from the sources above.
 - On Linux the download needs glibc 2.28 or newer. Elsewhere, for example on Alpine, file2video offers to install FFmpeg with the system's package manager.
@@ -78,7 +86,7 @@ More that the window can do:
 - **Colours:** choose light, dark, black, sand or your own background, and a colour for the buttons. The window remembers it.
 - **Tour:** the first time, a short tour shows where everything is. You can skip it and open it again with *Tour*.
 
-You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder; FFmpeg is downloaded when it is missing.
+You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder.
 
 - **Windows:** a console window may flash for a moment, because the same program is also the command-line tool. If SmartScreen appears, choose *More info* → *Run anyway*.
 - **macOS:** allow the unsigned program once with `xattr -d com.apple.quarantine ./file2video`. Finder opens a Terminal window next to it.
@@ -471,7 +479,7 @@ Checks whether every GPU can encode and offers to install the driver it needs. S
 
 | Option | Description |
 | --- | --- |
-| `--ffmpeg <PATH>` | FFmpeg executable (default: from `PATH`, auto-downloaded when missing). |
+| `--ffmpeg <PATH>` | FFmpeg executable (default: the [built-in one](#built-in-ffmpeg), otherwise from `PATH`, auto-downloaded when missing). |
 | `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. |
 | `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. For `--online` videos and stealth videos in VP9 it also has the time that each step took, and restoring an `--online` video adds how many bits a website damaged. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
@@ -699,6 +707,15 @@ cargo test --release --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+A program that you build like this has no FFmpeg inside. To put it in, on Linux or macOS (this needs `git`, `cmake`, `nasm`, `pkg-config` and, from `pip`, `meson`, `ninja` and `ziglang`):
+
+```sh
+scripts/build_ffmpeg.sh linux-x86_64 ffmpeg-build
+mkdir -p bundle
+python3 scripts/pack_ffmpeg.py linux-x86_64 ffmpeg-build bundle/ffmpeg.bundle
+FILE2VIDEO_FFMPEG=bundle/ffmpeg.bundle cargo build --release --locked
+```
+
 On ARM64, [`.cargo/config.toml`](.cargo/config.toml) turns on the hardware AES and GHASH code paths. Setting `RUSTFLAGS` yourself overrides that file, so repeat its `--cfg` flags if you do. ARM64 builds also need a C compiler (for the SHA-256 dependency).
 
 [`tests/damage.rs`](tests/damage.rs) compresses every kind of video more and more until it breaks, and fails when one survives less than before. On GitHub, the page of every run shows the result as a table.
@@ -713,7 +730,7 @@ CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 
 ## Releases
 
-- Every push to `main` that passes all platform builds publishes a release tagged `build-<commit>` with all five archives and their SHA-256 files. A rerun never creates a duplicate.
+- Every push to `main` that passes all platform builds publishes a release tagged `build-<commit>` with all six archives and their SHA-256 files. A rerun never creates a duplicate.
 - The [performance workflow](.github/workflows/performance.yml) measures encode/decode speed and MP4 size for several x264 presets and block sizes on Linux x64/ARM64, Windows x64 and macOS ARM64, and publishes the combined results as a workflow artifact plus a commit to the repository as `benchmark-workflow-results-<UTC timestamp>.csv` and `.md`. Run it from the Actions tab (with a custom payload size or preset list) or wait for the weekly scheduled run.
 - Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` publishes a numbered release.
 - Every pull request gets one comment with download links for all five platforms, built from its latest commit and updated after each push. Downloading requires a GitHub account; the builds expire after 30 days.
