@@ -4,8 +4,9 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
-use crate::download::HARDWARE_ENCODERS;
+use crate::download::{HARDWARE_ENCODERS, query};
 
 fn platform_encoders() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -38,7 +39,19 @@ fn gigabytes(bytes: &str) -> String {
     format!("{:.1} GB", value as f64 / 1e9)
 }
 
+// The probes start slow helper programs on Windows and macOS, and the same
+// answers are needed for the banner, the fingerprint and the GPU choice.
 fn cpu() -> Option<String> {
+    static CPU: OnceLock<Option<String>> = OnceLock::new();
+    CPU.get_or_init(probe_cpu).clone()
+}
+
+fn gpu() -> Option<Vec<String>> {
+    static GPU: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    GPU.get_or_init(probe_gpu).clone()
+}
+
+fn probe_cpu() -> Option<String> {
     if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/cpuinfo")
             .ok()?
@@ -63,26 +76,26 @@ fn cpu() -> Option<String> {
 }
 
 fn memory() -> Option<String> {
+    memory_bytes().map(|bytes| gigabytes(&bytes.to_string()))
+}
+
+/// The memory of this computer.
+pub(crate) fn memory_bytes() -> Option<u64> {
     if cfg!(target_os = "linux") {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()?
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let value = info
             .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))
-            .map(|value| {
-                let kib: u64 = value
-                    .trim()
-                    .trim_end_matches(" kB")
-                    .trim()
-                    .parse()
-                    .unwrap_or(0);
-                gigabytes(&(kib * 1024).to_string())
-            })
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        let kib: u64 = value.trim().trim_end_matches(" kB").trim().parse().ok()?;
+        Some(kib * 1024)
     } else if cfg!(target_os = "macos") {
-        command_output(Command::new("sysctl").arg("-n").arg("hw.memsize"))
-            .map(|value| gigabytes(value.trim()))
+        command_output(Command::new("sysctl").arg("-n").arg("hw.memsize"))?
+            .trim()
+            .parse()
+            .ok()
     } else if cfg!(windows) {
         let mut command = powershell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory");
-        command_output(&mut command).map(|value| gigabytes(value.trim()))
+        command_output(&mut command)?.trim().parse().ok()
     } else {
         None
     }
@@ -134,7 +147,7 @@ pub fn gpu_names() -> Vec<String> {
         .collect()
 }
 
-fn cpu_name() -> Option<String> {
+pub fn cpu_name() -> Option<String> {
     cpu().filter(|name| !name.trim().is_empty())
 }
 
@@ -157,6 +170,7 @@ pub fn fingerprint(ffmpeg: &Path) -> String {
     } else {
         format!("gpus: {}", gpus.join("; "))
     });
+    parts.extend(crate::driver::state());
     if let Some(summary) = ffmpeg_summary(ffmpeg) {
         parts.push(summary);
     } else {
@@ -165,15 +179,29 @@ pub fn fingerprint(ffmpeg: &Path) -> String {
     parts.join(" | ")
 }
 
-fn gpu() -> Option<Vec<String>> {
+fn probe_gpu() -> Option<Vec<String>> {
     if cfg!(target_os = "linux") {
-        command_output(Command::new("lspci").args(["-nn", "-d", "::03xx"])).map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
+        // `-d ::03xx` would be shorter, but older versions do not know it.
+        let listed: Vec<String> = command_output(Command::new("lspci").arg("-nn"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                ["[0300]", "[0302]", "[0380]"]
+                    .iter()
+                    .any(|c| line.contains(c))
+            })
+            .map(|line| line.trim().to_owned())
+            .collect();
+        if !listed.is_empty() {
+            return Some(listed);
+        }
+        // Small installations have no lspci.
+        Some(
+            crate::driver::cards()
+                .into_iter()
+                .map(|card| card.name)
+                .collect(),
+        )
     } else if cfg!(target_os = "macos") {
         command_output(Command::new("system_profiler").args([
             "SPDisplaysDataType",
@@ -203,16 +231,9 @@ fn gpu() -> Option<Vec<String>> {
 }
 
 fn ffmpeg_summary(ffmpeg: &Path) -> Option<String> {
-    let mut command = Command::new(ffmpeg);
-    command.args(["-hide_banner", "-version"]);
-    let version = command_output(&mut command)?
-        .lines()
-        .next()?
-        .trim()
-        .to_owned();
-    let mut command = Command::new(ffmpeg);
-    command.args(["-hide_banner", "-encoders"]);
-    let list = command_output(&mut command)?;
+    let version = query(ffmpeg, "-version").ok()?;
+    let version = version.lines().next()?.trim();
+    let list = query(ffmpeg, "-encoders").ok()?;
     let found: Vec<String> = HARDWARE_ENCODERS
         .iter()
         .filter(|name| list.split_whitespace().any(|word| word == **name))
@@ -227,28 +248,58 @@ pub fn print(ffmpeg: &Path) {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    // Independent programs answer these, so ask them all at once.
+    let (cpu, memory, gpu, summary) = std::thread::scope(|scope| {
+        let cpu = scope.spawn(cpu);
+        let memory = scope.spawn(memory);
+        let gpu = scope.spawn(gpu);
+        let summary = ffmpeg_summary(ffmpeg);
+        (
+            cpu.join().ok().flatten(),
+            memory.join().ok().flatten(),
+            gpu.join().ok().flatten(),
+            summary,
+        )
+    });
+    let window = |name: &str, value: &str| {
+        crate::details::window(crate::details::Group::Computer, name, value);
+    };
+    window(
+        "System",
+        &format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+    );
+    if let Some(memory) = &memory {
+        window("Memory", memory);
+    }
+    if let Some(gpus) = gpu.as_ref().filter(|gpus| !gpus.is_empty()) {
+        window("Graphics", &gpus.join("; "));
+    }
+    if let Some(summary) = &summary {
+        // Without the list of encoders.
+        window("FFmpeg", summary.split(" | ").next().unwrap_or(summary));
+    }
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!(
         "{} {}",
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
-    if let Some(cpu) = cpu() {
+    if let Some(cpu) = cpu {
         parts.push(format!("{cpu} ({cores} threads)"));
     } else {
         parts.push(format!("{cores} threads"));
     }
-    if let Some(memory) = memory() {
+    if let Some(memory) = memory {
         parts.push(memory);
     }
     eprintln!("System: {}", parts.join(" | "));
-    match gpu() {
+    match gpu {
         Some(gpus) if !gpus.is_empty() => {
             eprintln!("GPU: {}", gpus.join("; "));
         }
         _ => eprintln!("GPU: unknown ({})", platform_encoders()),
     }
-    match ffmpeg_summary(ffmpeg) {
+    match summary {
         Some(summary) => eprintln!("FFmpeg: {summary}"),
         None => eprintln!("FFmpeg: {} (could not be queried)", ffmpeg.display()),
     }

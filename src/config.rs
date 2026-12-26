@@ -48,9 +48,14 @@ pub struct Config {
     pub intra: Option<bool>,
     pub gpu: Option<Gpu>,
     pub optimise: Option<Target>,
+    pub online: Option<bool>,
+    pub cells: Option<bool>,
+    pub h264: Option<bool>,
+    pub photos: Option<bool>,
     pub stealth_intensity: Option<usize>,
     pub stealth_block: Option<usize>,
     pub stealth_dense: Option<bool>,
+    pub stealth_gaps: Option<bool>,
     pub stealth_no_audio: Option<bool>,
 }
 
@@ -149,9 +154,24 @@ impl Config {
                     );
                     config.stealth_block = Some(parsed as usize);
                 }
+                "cells" => {
+                    config.cells = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
+                "photos" => {
+                    config.photos = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
+                "h264" => {
+                    config.h264 = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
+                "online" => {
+                    config.online = Some(parse_bool(value).with_context(|| which().clone())?);
+                }
                 "stealth_dense" => {
                     config.stealth_dense =
                         Some(parse_bool(value).with_context(|| which().clone())?);
+                }
+                "stealth_gaps" => {
+                    config.stealth_gaps = Some(parse_bool(value).with_context(|| which().clone())?);
                 }
                 "stealth_no_audio" => {
                     config.stealth_no_audio =
@@ -239,6 +259,10 @@ mod tests {
             optimise = balanced
             stealth_intensity = 40
             stealth_dense = on
+            stealth_gaps = on
+            h264 = on
+            photos = off
+            online = on
             stealth_block = 6
         ";
         let config = Config::from_text(text, "file2video.conf").unwrap();
@@ -258,6 +282,10 @@ mod tests {
         assert_eq!(config.optimise, Some(Target::Balanced));
         assert_eq!(config.stealth_intensity, Some(40));
         assert_eq!(config.stealth_dense, Some(true));
+        assert_eq!(config.stealth_gaps, Some(true));
+        assert_eq!(config.h264, Some(true));
+        assert_eq!(config.photos, Some(false));
+        assert_eq!(config.online, Some(true));
         assert_eq!(config.stealth_block, Some(6));
     }
 

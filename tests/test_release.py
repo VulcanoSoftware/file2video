@@ -24,7 +24,7 @@ class ReleaseTests(unittest.TestCase):
     def test_complete_asset_set(self):
         version, assets = verify_assets(self.dist)
         self.assertEqual(version, "0.1.0")
-        self.assertEqual(len(assets), 10)
+        self.assertEqual(len(assets), 12)
 
     def test_missing_architecture(self):
         (self.dist / "file2video-0.1.0-macos-x86_64.tar.gz").unlink()
@@ -89,7 +89,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(create_release[:4], ["gh", "release", "create", tag])
                 self.assertIn("--verify-tag", create_release)
                 self.assertIn(latest, create_release)
-                self.assertEqual(create_release[-10:], [str(asset) for asset in assets])
+                self.assertEqual(create_release[-12:], [str(asset) for asset in assets])
 
     @patch("scripts.publish_release.subprocess.run")
     def test_do_not_move_existing_tag_at_wrong_commit(self, run):

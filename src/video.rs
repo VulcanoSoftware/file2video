@@ -1,11 +1,14 @@
-use crate::format::{BLOCK_SIZES, Grid, TRANSPORT_SIZE, parse_transport, validate_resolution};
+use crate::format::{
+    BLOCK_SIZES, Grid, TRANSPORT_SIZE, filler, parse_transport, resembles_transport,
+    validate_resolution,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -14,10 +17,44 @@ use std::time::Instant;
 // every supported parity count while still letting the encoder do most of
 // the compression work.
 const COMPACT_MAX_CRF: u8 = 8;
-// All-intra frames get no relief from temporal prediction, and crf 8 damages
-// 10x more cells than crf 6 while the video only shrinks by 8%, so the intra
-// mode holds one CRF step in reserve.
-const INTRA_MAX_CRF: u8 = 6;
+// All-intra frames get no relief from temporal prediction: on random cells
+// CRF 6 damages up to 17 bytes of a codeword, more than the default parity
+// repairs.
+const INTRA_MAX_CRF: u8 = 5;
+
+/// The lossiest CRF a cell video survives with margin: at most half of the
+/// repairable bytes per codeword were damaged in measured round trips.
+pub fn max_crf(preset: &str, intra: bool, parity: usize) -> u8 {
+    let little_parity = u8::from(parity < 32);
+    if intra {
+        let rough = matches!(preset, "veryfast" | "veryslow" | "placebo");
+        INTRA_MAX_CRF - u8::from(rough) - little_parity
+    } else {
+        match preset {
+            "superfast" => COMPACT_MAX_CRF - 1 - little_parity,
+            "veryfast" => COMPACT_MAX_CRF - little_parity,
+            _ => COMPACT_MAX_CRF,
+        }
+    }
+}
+
+// Encrypted cells are noise: no block resembles an earlier frame, so x264's
+// motion search, extra references, B-frames and lookahead cost time without
+// saving bits. Measured on random cells at crf 8, dropping them and spreading
+// the quality evenly (aq-mode 0) makes `faster` ~25% faster and 3% smaller and
+// `veryslow` ~4x faster (1% larger), with at most 3 damaged bytes per 255-byte codeword.
+const NOISE_PARAMS: &str = "ref=1:me=dia:bframes=0:rc-lookahead=0:mbtree=0:weightp=0:aq-mode=0";
+
+/// Extra libx264 parameters for a cell video. The presets below `faster`
+/// already skip most of that analysis and lose recovery margin or size with
+/// the override; all-intra videos have no motion search to begin with.
+fn noise_params(settings: &Settings) -> Option<&'static str> {
+    let fast = matches!(
+        settings.preset.as_str(),
+        "ultrafast" | "superfast" | "veryfast"
+    );
+    (settings.compact && !settings.intra && !fast).then_some(NOISE_PARAMS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Gpu {
@@ -38,8 +75,6 @@ pub enum Gpu {
 }
 
 impl Gpu {
-    const VAAPI_DEVICE: &'static str = "/dev/dri/renderD128";
-
     pub fn encoder_name(self) -> &'static str {
         match self {
             Self::Amf => "h264_amf",
@@ -157,7 +192,7 @@ impl Gpu {
         if self == Self::Vaapi {
             vec![
                 "-init_hw_device".to_owned(),
-                format!("vaapi=hw:{}", Self::VAAPI_DEVICE),
+                format!("vaapi=hw:{}", vaapi_node().display()),
             ]
         } else {
             Vec::new()
@@ -232,6 +267,31 @@ impl Gpu {
     }
 }
 
+/// The GPU VA-API uses: the first one that passed a trial encode.
+static VAAPI_NODE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn vaapi_node() -> PathBuf {
+    let known = VAAPI_NODE.lock().unwrap_or_else(|error| error.into_inner());
+    known
+        .clone()
+        .unwrap_or_else(|| "/dev/dri/renderD128".into())
+}
+
+fn use_vaapi_node(node: &Path) {
+    *VAAPI_NODE.lock().unwrap_or_else(|error| error.into_inner()) = Some(node.to_owned());
+}
+
+type Trials = Mutex<Vec<(PathBuf, Gpu, Result<(), String>)>>;
+static TRIALS: Trials = Mutex::new(Vec::new());
+
+/// Tries every encoder again, because a driver was installed.
+pub fn forget_trials() {
+    TRIALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
 pub fn local_path(path: &Path) -> PathBuf {
     // Force FFmpeg's local-file protocol, including paths containing colons.
     let mut url = std::ffi::OsString::from("file:");
@@ -259,6 +319,68 @@ impl Tools {
     }
 
     pub fn dimensions(&self, input: &Path) -> Result<(usize, usize)> {
+        let stream = self.probe(input)?;
+        Ok((stream.width, stream.height))
+    }
+
+    /// Whether the frames of a video come in groups of `hold`, of which all
+    /// but the first only repeat it, as file2video writes them.
+    pub fn repeats(&self, input: &Path, hold: u8) -> bool {
+        let count = 4 * usize::from(hold);
+        let out = Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS, "-select_streams", "v:0"])
+            .args(["-show_entries", "packet=size"])
+            .args(["-read_intervals", &format!("%+#{count}")])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let Ok(out) = out else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sizes: Vec<&str> = text.split_whitespace().collect();
+        hold > 1
+            && sizes.len() == count
+            && (0..)
+                .zip(sizes)
+                .all(|(at, size)| (size == "1") == (at % usize::from(hold) != 0))
+    }
+
+    /// Whether a video has sound.
+    pub fn has_sound(&self, input: &Path) -> bool {
+        Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS, "-select_streams", "a:0"])
+            .args(["-show_entries", "stream=codec_name"])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| !out.stdout.trim_ascii().is_empty())
+    }
+
+    /// How long a video takes in seconds, when that is known.
+    pub fn duration(&self, input: &Path) -> Option<f64> {
+        let out = Command::new(self.probe_path())
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-format_whitelist", FORMATS])
+            .args(["-show_entries", "format=duration"])
+            .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(local_path(input))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let seconds: f64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    }
+
+    /// Reads the properties of the first video stream.
+    pub fn probe(&self, input: &Path) -> Result<Stream> {
         let probe = self.probe_path();
         let out = Command::new(&probe)
             .args([
@@ -266,14 +388,14 @@ impl Tools {
                 "error",
                 "-protocol_whitelist",
                 "file",
-                "-f",
-                "mov",
+                "-format_whitelist",
+                FORMATS,
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height",
+                "stream=codec_name,width,height,r_frame_rate,nb_frames:format=duration",
                 "-of",
-                "csv=p=0:s=x",
+                "default=noprint_wrappers=1",
             ])
             .arg(local_path(input))
             .stdin(Stdio::null())
@@ -287,10 +409,9 @@ impl Tools {
             })?;
         ensure!(out.status.success(), "ffprobe failed ({})", out.status);
         let text = std::str::from_utf8(&out.stdout)?.trim();
-        let (w, h) = text.split_once('x').context("video dimensions not found")?;
-        let dimensions = (w.parse()?, h.parse()?);
-        validate_resolution(dimensions.0, dimensions.1)?;
-        Ok(dimensions)
+        let stream = Stream::parse(text).context("video dimensions not found")?;
+        validate_resolution(stream.width, stream.height)?;
+        Ok(stream)
     }
 
     pub fn encode(&self, settings: &Settings, output: &Path) -> Result<Process> {
@@ -313,11 +434,9 @@ impl Tools {
         // whose Reed-Solomon overhead stays comfortably below the correction
         // capacity of the frame, regardless of what the caller passed.
         let crf = if settings.compact {
-            settings.crf.min(if settings.intra {
-                INTRA_MAX_CRF
-            } else {
-                COMPACT_MAX_CRF
-            })
+            settings
+                .crf
+                .min(max_crf(&settings.preset, settings.intra, 32))
         } else {
             settings.crf
         };
@@ -352,8 +471,11 @@ impl Tools {
                 cmd.arg(&scale)
                     .args(["-c:v", "libx264", "-preset", &settings.preset])
                     .args(["-crf", &crf.to_string()])
-                    .args(["-threads:v", &self.threads.to_string()])
-                    .args(["-pix_fmt", "yuv420p", "-f", "mp4"]);
+                    .args(["-threads:v", &self.threads.to_string()]);
+                if let Some(params) = noise_params(settings) {
+                    cmd.args(["-x264-params", params]);
+                }
+                cmd.args(["-pix_fmt", "yuv420p", "-f", "mp4"]);
             }
             Encoder::Gpu(backend) => {
                 cmd.arg(backend.filter_chain(&scale))
@@ -387,19 +509,15 @@ impl Tools {
             .collect()
     }
 
-    fn encoder_list(&self) -> Result<String> {
-        let out = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .with_context(|| format!("could not run {}", self.ffmpeg.display()))?;
-        ensure!(
-            out.status.success(),
-            "FFmpeg encoder list failed ({})",
-            out.status
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    /// Whether this FFmpeg build has the named encoder.
+    pub fn has_encoder(&self, name: &str) -> bool {
+        self.encoder_list()
+            .is_ok_and(|list| list.split_whitespace().any(|word| word == name))
+    }
+
+    fn encoder_list(&self) -> Result<Arc<str>> {
+        crate::download::query(&self.ffmpeg, "-encoders")
+            .with_context(|| format!("could not list the encoders of {}", self.ffmpeg.display()))
     }
 
     // A tiny trial encode: hardware encoders can be listed yet still fail
@@ -407,7 +525,69 @@ impl Tools {
     // encoder's minimum frame size (AMF rejects 64x64 with AMF_OUT_OF_RANGE)
     // and emit more frames than the encoder buffers internally, or the null
     // muxer receives no packets and FFmpeg aborts with an unrelated error.
+    // The answer is remembered: one run can encode many times.
     fn preflight(&self, backend: Gpu, crf: u8) -> Result<(), String> {
+        let answers = || TRIALS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((_, _, known)) = answers()
+            .iter()
+            .find(|(ffmpeg, gpu, _)| *ffmpeg == self.ffmpeg && *gpu == backend)
+        {
+            return known.clone();
+        }
+        #[cfg(target_os = "linux")]
+        let answer = if backend == Gpu::Vaapi {
+            self.first_vaapi_node(crf)
+        } else {
+            self.trial_encode(backend, crf)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let answer = self.trial_encode(backend, crf);
+        answers().push((self.ffmpeg.clone(), backend, answer.clone()));
+        answer
+    }
+
+    /// Whether a hardware encoder really runs on this machine.
+    pub fn usable(&self, backend: Gpu) -> bool {
+        self.preflight(backend, 18).is_ok()
+    }
+
+    /// With several GPUs, the best one is not always the first device.
+    #[cfg(target_os = "linux")]
+    fn first_vaapi_node(&self, crf: u8) -> Result<(), String> {
+        let mut first_error = None;
+        let nodes = crate::driver::render_nodes();
+        for node in &nodes {
+            use_vaapi_node(node);
+            match self.trial_encode(Gpu::Vaapi, crf) {
+                Ok(()) => return Ok(()),
+                Err(error) => first_error.get_or_insert(error),
+            };
+        }
+        use_vaapi_node(&nodes[0]);
+        Err(first_error.unwrap_or_default())
+    }
+
+    /// Whether this particular GPU can encode.
+    pub fn try_card(&self, backend: Gpu, node: Option<&Path>) -> Result<(), String> {
+        let listed = self
+            .encoder_list()
+            .is_ok_and(|list| list.split_whitespace().any(|w| w == backend.encoder_name()));
+        if !listed {
+            return Err("this FFmpeg build has no encoder for it".to_owned());
+        }
+        match (backend, node) {
+            (Gpu::Vaapi, Some(node)) => {
+                let before = vaapi_node();
+                use_vaapi_node(node);
+                let answer = self.trial_encode(backend, 18);
+                use_vaapi_node(&before);
+                answer
+            }
+            _ => self.preflight(backend, 18),
+        }
+    }
+
+    fn trial_encode(&self, backend: Gpu, crf: u8) -> Result<(), String> {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .stdin(Stdio::null());
@@ -427,19 +607,11 @@ impl Tools {
             cmd.arg(arg);
         }
         cmd.args(["-f", "null", "-"]);
+        crate::log::command(&cmd);
         if debug() {
-            let quoted: Vec<String> = cmd
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            eprintln!(
-                "Trial encode with {}: {} {}",
-                backend.encoder_name(),
-                cmd.get_program().to_string_lossy(),
-                quoted.join(" ")
-            );
+            eprintln!("Trial encode with {}: {cmd:?}", backend.encoder_name());
         }
-        match cmd.stderr(Stdio::piped()).spawn() {
+        let answer = match cmd.stderr(Stdio::piped()).spawn() {
             Ok(mut child) => {
                 let mut pipe = child.stderr.take().unwrap();
                 let mut text = String::new();
@@ -452,12 +624,15 @@ impl Tools {
                 }
             }
             Err(error) => Err(trial_failure("", &error.to_string())),
-        }
+        };
+        crate::log::note(format_args!("Trial encode: {answer:?}"));
+        answer
     }
 
     pub(crate) fn select_encoder(&self, crf: u8, preset: &str) -> Result<Encoder> {
         if self.gpu == Gpu::Off {
-            eprintln!("Encoding with libx264 on the CPU (preset {preset}, CRF {crf}).");
+            crate::details::runs_on_cpu();
+            crate::details::show("Encoder", &format!("libx264, preset {preset}, CRF {crf}"));
             return Ok(Encoder::Cpu);
         }
         let forced = self.gpu != Gpu::Auto && self.gpu != Gpu::Off;
@@ -493,10 +668,9 @@ impl Tools {
             }
             match self.preflight(backend, crf) {
                 Ok(()) => {
-                    eprintln!(
-                        "Encoding with {name} on the GPU ({}).",
-                        backend.mode_label(crf, preset)
-                    );
+                    crate::details::runs_on_gpu(backend);
+                    let mode = backend.mode_label(crf, preset);
+                    crate::details::show("Encoder", &format!("{name}, {mode}"));
                     return Ok(Encoder::Gpu(backend));
                 }
                 Err(reason) if forced => bail!(
@@ -511,13 +685,48 @@ impl Tools {
         }
         if self.gpu == Gpu::Auto {
             eprintln!(
-                "No usable GPU encoder found; falling back to CPU encoding (libx264).\nUpdate your GPU drivers so that the encoder becomes usable, or pass --gpu off to silence this."
+                "No usable GPU encoder found; falling back to CPU encoding (libx264).\nRun \"file2video drivers\" to check your GPU driver, or pass --gpu off to silence this."
             );
         }
+        crate::details::runs_on_cpu();
+        crate::details::show("Encoder", &format!("libx264, preset {preset}, CRF {crf}"));
         Ok(Encoder::Cpu)
     }
 
     pub fn decode(&self, input: &Path) -> Result<Process> {
+        self.decode_with(input, None, None)
+    }
+
+    /// Gives the brightness of a video, or only of its first `frames` frames,
+    /// at another size. Only gives one of `every` frames.
+    pub fn decode_scaled(
+        &self,
+        input: &Path,
+        (width, height): (usize, usize),
+        frames: Option<usize>,
+        every: u8,
+    ) -> Result<Process> {
+        let skip = match every {
+            0 | 1 => String::new(),
+            _ => format!("select=not(mod(n\\,{every})),"),
+        };
+        let filter =
+            format!("{skip}scale={width}:{height}:flags=bicubic,format=yuv420p,extractplanes=y");
+        // FFmpeg gives every frame to another thread. Most of them only repeat
+        // the previous one here, so few of the threads would have work.
+        let mut tools = self.clone();
+        if every > 1 && tools.threads == 0 {
+            tools.threads = 32;
+        }
+        tools.decode_with(input, Some(&filter), frames)
+    }
+
+    fn decode_with(
+        &self,
+        input: &Path,
+        filter: Option<&str>,
+        frames: Option<usize>,
+    ) -> Result<Process> {
         let frame_sync = self.frame_sync_args()?;
         let mut cmd = self.command();
         cmd.args([
@@ -526,8 +735,8 @@ impl Tools {
             "-threads",
             &self.threads.to_string(),
             "-noautorotate",
-            "-f",
-            "mov",
+            "-format_whitelist",
+            FORMATS,
             "-i",
         ])
         .arg(local_path(input))
@@ -545,12 +754,17 @@ impl Tools {
             "1",
             "-f",
             "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+        ]);
+        match filter {
+            Some(filter) => cmd.args(["-vf", filter]),
+            None => cmd.args(["-pix_fmt", "yuv420p"]),
+        };
+        if let Some(frames) = frames {
+            cmd.args(["-frames:v", &frames.to_string()]);
+        }
+        cmd.arg("pipe:1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
         self.spawn(cmd)
     }
 
@@ -574,27 +788,16 @@ impl Tools {
         )
     }
 
-    fn version_line(&self) -> Result<String> {
-        let out = Command::new(&self.ffmpeg)
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .with_context(|| {
-                format!(
-                    "could not run {} (install FFmpeg or pass --ffmpeg)",
-                    self.ffmpeg.display()
-                )
-            })?;
-        ensure!(
-            out.status.success(),
-            "FFmpeg version check failed ({})",
-            out.status
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    fn version_line(&self) -> Result<Arc<str>> {
+        crate::download::query(&self.ffmpeg, "-version").with_context(|| {
+            format!(
+                "could not run {} (install FFmpeg or pass --ffmpeg)",
+                self.ffmpeg.display()
+            )
+        })
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .stderr(Stdio::inherit());
@@ -606,6 +809,7 @@ impl Tools {
         // last lines means a mid-run failure reports the actual FFmpeg error
         // instead of a bare broken pipe, without risking a full pipe buffer.
         const TAIL_BYTES: usize = 8192;
+        crate::log::command(&cmd);
         let tail_shared = Arc::new(Mutex::new(Vec::new()));
         let mut child = cmd.stderr(Stdio::piped()).spawn().with_context(|| {
             format!(
@@ -655,6 +859,9 @@ impl Process {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let text = String::from_utf8_lossy(tail.as_slice()).into_owned();
+            if !text.trim().is_empty() {
+                crate::log::note(format_args!("FFmpeg: {}", text.trim()));
+            }
             let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim)
@@ -666,11 +873,27 @@ impl Process {
         String::new()
     }
 
-    pub fn finish(mut self) -> Result<()> {
-        let status = self.child.wait()?;
+    /// Waits for the end, but stops as soon as `check` fails.
+    fn wait(&mut self, check: impl Fn() -> io::Result<()>) -> io::Result<ExitStatus> {
+        // FFmpeg may wait for the end of its input.
+        drop(self.child.stdin.take());
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            check()?;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         self.waited = true;
+        Ok(status)
+    }
+
+    /// Waits until FFmpeg is ready, or stops it when the job is cancelled.
+    pub fn finish(mut self) -> Result<()> {
+        let status = self.wait(crate::worker::check)?;
+        // Also collects the warnings of a successful run for the log.
+        let tail = self.stderr_tail();
         if !status.success() {
-            let tail = self.stderr_tail();
             if tail.is_empty() {
                 bail!("FFmpeg failed ({status})");
             }
@@ -803,10 +1026,50 @@ impl Drop for Process {
     }
 }
 
+/// The first video stream of a file.
+#[derive(Debug, PartialEq)]
+pub struct Stream {
+    pub codec: String,
+    pub width: usize,
+    pub height: usize,
+    /// Frames per second; zero when unknown.
+    pub fps: f64,
+    /// Only when the file tells.
+    pub frames: Option<u64>,
+    pub seconds: Option<f64>,
+}
+
+impl Stream {
+    fn parse(text: &str) -> Option<Self> {
+        let field = |name: &str| {
+            text.lines()
+                .filter_map(|line| line.trim().split_once('='))
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let fps = field("r_frame_rate").and_then(|rate| {
+            let (frames, seconds) = rate.split_once('/')?;
+            Some(frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?)
+        });
+        Some(Self {
+            codec: field("codec_name").unwrap_or("unknown").to_owned(),
+            width: field("width")?.parse().ok()?,
+            height: field("height")?.parse().ok()?,
+            fps: fps.filter(|fps| fps.is_finite()).unwrap_or(0.0),
+            frames: field("nb_frames").and_then(|count| count.parse().ok()),
+            seconds: field("duration")
+                .and_then(|seconds| seconds.parse().ok())
+                .filter(|seconds: &f64| seconds.is_finite() && *seconds > 0.0),
+        })
+    }
+}
+
+/// The containers that may hold a video: those of file2video and of websites.
+const FORMATS: &str = "mov,matroska,webm";
+
 pub struct Progress {
     label: &'static str,
-    started: Instant,
     interval: Instant,
+    reported: Instant,
     enabled: bool,
     total: u64,
 }
@@ -816,36 +1079,57 @@ impl Progress {
         use std::io::IsTerminal;
         Self {
             label,
-            started: Instant::now(),
             interval: Instant::now(),
+            reported: Instant::now(),
             enabled: io::stderr().is_terminal(),
             total,
         }
     }
 
-    pub fn update(&mut self, n: u64, bytes: u64) {
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Reports a finished frame; fails when the window cancelled the job.
+    pub fn update(&mut self, n: u64, bytes: u64) -> io::Result<()> {
+        crate::worker::check()?;
+        let status = crate::details::advance(n, self.total, bytes);
+        let crate::details::Status { seconds, bytes } = status;
+        if crate::worker::active()
+            && (n == self.total || self.reported.elapsed().as_millis() >= 200)
+        {
+            crate::worker::progress(n, self.total);
+            crate::worker::ready(bytes);
+            crate::worker::live(&crate::details::live(n, self.total, &status));
+            self.reported = Instant::now();
+        }
         if self.enabled && self.interval.elapsed().as_secs() >= 2 {
-            let elapsed = self.started.elapsed().as_secs_f64();
             let eta = if n > 0 && self.total > n {
-                human_duration((elapsed / n as f64 * (self.total - n) as f64).ceil() as u64)
+                human_duration((seconds / n as f64 * (self.total - n) as f64).ceil() as u64)
             } else {
                 "?".to_owned()
             };
             eprintln!(
-                "{}: {n}/{} frames ({:.1}%) | {} | elapsed {} | eta {}",
+                "{}: {n}/{} frames ({:.1}%) | {} | {} | elapsed {} | eta {}{}",
                 self.label,
                 self.total,
                 (n as f64 / self.total as f64) * 100.0,
-                speed(bytes, elapsed),
-                human_duration(elapsed.ceil() as u64),
-                eta
+                crate::details::frame_rate(n, seconds),
+                crate::details::rate(bytes, seconds),
+                human_duration(seconds.ceil() as u64),
+                eta,
+                crate::details::written().map_or(String::new(), |size| format!(
+                    " | video {}",
+                    size_text(size)
+                )),
             );
             self.interval = Instant::now();
         }
+        Ok(())
     }
 }
 
-fn human_duration(seconds: u64) -> String {
+pub fn human_duration(seconds: u64) -> String {
     let (minutes, seconds) = (seconds / 60, seconds % 60);
     if minutes >= 60 {
         format!("{}h{:02}m{:02}s", minutes / 60, minutes % 60, seconds)
@@ -856,24 +1140,35 @@ fn human_duration(seconds: u64) -> String {
     }
 }
 
+/// A file size in the units that Windows shows.
+pub fn size_text(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "bytes";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "bytes" {
+        format!("{bytes} bytes")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
 pub fn speed(bytes: u64, seconds: f64) -> String {
     let rate = bytes as f64 / seconds / (1024.0 * 1024.0);
     format!("{rate:.1} MB/s")
 }
 
-const fn luma_levels() -> [u8; 16] {
-    let mut levels = [0; 16];
-    let mut level = 0;
-    while level < 16 {
-        levels[level] = (level * 17) as u8;
-        level += 1;
-    }
-    levels
-}
-static LUMA_LEVELS: [u8; 16] = luma_levels();
+/// Rows of noise behind the last data cell: two macroblocks.
+const FILLER_ROWS: usize = 32;
 
 pub struct Sink<W> {
     pipe: W,
+    width: usize,
     grid: Vec<u8>,
     pos: usize,
     sent: u64,
@@ -888,6 +1183,7 @@ impl<W: Write> Sink<W> {
         let cells = grid.bits() + if chroma { grid.bits() / 2 } else { 0 };
         Self {
             pipe,
+            width: grid.width,
             grid: vec![0; cells],
             pos: 0,
             sent: 0,
@@ -898,18 +1194,28 @@ impl<W: Write> Sink<W> {
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
         self.bytes += bytes.len() as u64;
-        for &byte in bytes {
-            self.place(byte >> 4)?;
-            self.place(byte & 0x0f)?;
-        }
-        Ok(())
-    }
-
-    fn place(&mut self, nibble: u8) -> Result<()> {
-        self.grid[self.pos] = LUMA_LEVELS[usize::from(nibble)];
-        self.pos += 1;
-        if self.pos == self.grid.len() {
-            self.flush_frame()?;
+        let mut bytes = bytes;
+        while let Some((&first, rest)) = bytes.split_first() {
+            let room = self.grid.len() - self.pos;
+            if room == 1 {
+                // An odd cell count splits this byte over two frames.
+                self.grid[self.pos] = (first >> 4) * 17;
+                self.flush_frame()?;
+                self.grid[0] = (first & 0x0f) * 17;
+                self.pos = 1;
+                bytes = rest;
+                continue;
+            }
+            let (now, later) = bytes.split_at(bytes.len().min(room / 2));
+            let cells = &mut self.grid[self.pos..self.pos + 2 * now.len()];
+            for (pair, &byte) in cells.as_chunks_mut::<2>().0.iter_mut().zip(now) {
+                *pair = [(byte >> 4) * 17, (byte & 0x0f) * 17];
+            }
+            self.pos += 2 * now.len();
+            if self.pos == self.grid.len() {
+                self.flush_frame()?;
+            }
+            bytes = later;
         }
         Ok(())
     }
@@ -920,13 +1226,23 @@ impl<W: Write> Sink<W> {
             .context("could not send frame to FFmpeg")?;
         self.pos = 0;
         self.sent += 1;
-        self.progress.update(self.sent, self.bytes);
+        self.progress.update(self.sent, self.bytes)?;
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
         if self.pos > 0 {
-            self.grid[self.pos..].fill(0);
+            // A border of noise keeps the flat rest away from the data.
+            let border = FILLER_ROWS * self.width;
+            let (noisy, flat) = {
+                let rest = &mut self.grid[self.pos..];
+                let border = border.min(rest.len());
+                rest.split_at_mut(border)
+            };
+            for (cell, noise) in noisy.iter_mut().zip(filler()) {
+                *cell = (noise >> 4) * 17;
+            }
+            flat.fill(0);
             self.flush_frame()?;
         }
         Ok(())
@@ -934,11 +1250,9 @@ impl<W: Write> Sink<W> {
 }
 
 type Sampler = fn(&[u8], Grid, &mut [u8]);
-type Packer = fn(&[u8]) -> u8;
 
 fn sampler(block: usize) -> Sampler {
     match block {
-        1 => sample4::<1>,
         8 => sample4::<8>,
         10 => sample4::<10>,
         12 => sample4::<12>,
@@ -981,18 +1295,114 @@ fn unmap_studio_range(plane: &mut [u8]) {
     }
 }
 
+/// A full-range pixel's nearest of the 16 levels: exactly `(v + 8) / 17`.
+fn full_range_nibble(value: u8) -> u8 {
+    ((u16::from(value) * 15 + 135) >> 8) as u8
+}
+
+/// The same level for a limited-range pixel: exactly `unmap_studio_range`
+/// followed by `(v + 8) / 17`, in one step that vectorizes well.
+fn studio_range_nibble(value: u8) -> u8 {
+    let scaled = u16::from(value.saturating_sub(16).min(219)) * 5 + 36;
+    ((u32::from(scaled) * 898) >> 16) as u8
+}
+
+/// Packs one-pixel cells straight into payload bytes. In chroma mode the
+/// planes follow each other just like the cells the encoder wrote.
+fn pack_pixels(pixels: &[u8], studio: bool, out: &mut [u8]) {
+    let pairs = pixels.as_chunks::<2>().0;
+    if studio {
+        for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+            *byte = (studio_range_nibble(high) << 4) | studio_range_nibble(low);
+        }
+    } else {
+        for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
+            *byte = (full_range_nibble(high) << 4) | full_range_nibble(low);
+        }
+    }
+}
+
+/// Reads a pipe ahead on its own thread, so FFmpeg keeps decoding while the
+/// previous frames are corrected, decrypted and written. The thread ends when
+/// the pipe closes or this reader is dropped.
+pub struct Prefetch {
+    chunks: mpsc::Receiver<io::Result<Vec<u8>>>,
+    spare: mpsc::Sender<Vec<u8>>,
+    current: Vec<u8>,
+    pos: usize,
+}
+
+impl Prefetch {
+    const CHUNK: usize = 1 << 20;
+    /// Finished chunks that may wait for the consumer.
+    const AHEAD: usize = 16;
+
+    pub fn new(mut pipe: impl Read + Send + 'static) -> Self {
+        let (ready, chunks) = mpsc::sync_channel(Self::AHEAD);
+        let (spare, spares) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            loop {
+                let mut chunk = spares.try_recv().unwrap_or_default();
+                chunk.clear();
+                chunk.reserve_exact(Self::CHUNK);
+                let outcome = pipe
+                    .by_ref()
+                    .take(Self::CHUNK as u64)
+                    .read_to_end(&mut chunk);
+                let message = match outcome {
+                    Ok(0) => return,
+                    Ok(_) => Ok(chunk),
+                    Err(error) => Err(error),
+                };
+                let failed = message.is_err();
+                if ready.send(message).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Self {
+            chunks,
+            spare,
+            current: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for Prefetch {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.current.len() {
+            // A closed channel is the end of the stream.
+            let Ok(chunk) = self.chunks.recv() else {
+                return Ok(0);
+            };
+            let _ = self
+                .spare
+                .send(std::mem::replace(&mut self.current, chunk?));
+            self.pos = 0;
+        }
+        let n = out.len().min(self.current.len() - self.pos);
+        out[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 pub struct Source<R> {
     pipe: R,
     image: Vec<u8>,
+    /// The current frame: packed payload bytes in compact mode, otherwise
+    /// one nibble per cell.
     units: Vec<u8>,
     pos: usize,
     grid: Grid,
-    sampler: Sampler,
-    packer: Packer,
+    /// Averages block-scaled cells; compact videos have one pixel per cell.
+    sampler: Option<Sampler>,
     cell_bits: u8,
-    compact: bool,
     chroma: bool,
-    luma_cells: usize,
     read: u64,
     bytes: u64,
     progress: Progress,
@@ -1052,12 +1462,9 @@ impl<R: Read> Source<R> {
                         units: cells,
                         pos: TRANSPORT_SIZE * 2,
                         grid,
-                        sampler: sample,
-                        packer: pack_nibbles,
+                        sampler: Some(sample),
                         cell_bits: 4,
-                        compact: false,
                         chroma: false,
-                        luma_cells: grid.bits(),
                         read: 1,
                         bytes: 0,
                         progress: Progress::new("Decode", 1),
@@ -1073,56 +1480,43 @@ impl<R: Read> Source<R> {
                 height,
                 block: 1,
             };
-            let sample = sampler(1);
-            let chroma_grid = Grid {
-                width: width / 2,
-                height: height / 2,
-                block: 1,
-            };
             for chroma in [false, true] {
-                let mut cells = vec![0u8; grid.bits() + if chroma { quarter_plane * 2 } else { 0 }];
-                if chroma {
-                    sample(&image[..luma_pixels], grid, &mut cells[..grid.bits()]);
-                    sample4::<1>(
-                        &image[luma_pixels..luma_pixels + quarter_plane],
-                        chroma_grid,
-                        &mut cells[grid.bits()..grid.bits() + quarter_plane],
-                    );
-                    sample4::<1>(
-                        &image[luma_pixels + quarter_plane..],
-                        chroma_grid,
-                        &mut cells[grid.bits() + quarter_plane..],
-                    );
-                } else {
-                    sample(&luma, grid, &mut cells);
-                }
-                for (byte, unit) in head.iter_mut().zip(cells.as_chunks::<2>().0) {
-                    *byte = pack_nibbles(unit);
-                }
-                if let Ok(header) = parse_transport(&head)
-                    && header.compact
-                    && header.cell_bits == 4
-                    && header.chroma == chroma
+                pack_pixels(&image[..TRANSPORT_SIZE * 2], !chroma, &mut head);
+                let voted = parse_transport(&head)
+                    .ok()
+                    .filter(|header| header.compact && header.chroma == chroma);
+                let mut found = voted.map(|header| (header.parity, header.protected));
+                let first = TRANSPORT_SIZE * 2..(TRANSPORT_SIZE + crate::ecc::WORD) * 2;
+                if (voted.is_some() || resembles_transport(&head))
+                    && let Some(pixels) = image.get(first)
                 {
+                    let mut word = [0; crate::ecc::WORD];
+                    pack_pixels(pixels, !chroma, &mut word);
+                    let expected = voted.map(|header| header.parity);
+                    if let Some((parity, layout)) = crate::ecc::first_layout(&word, expected) {
+                        found = Some((parity, layout.protected));
+                    }
+                }
+                if let Some((parity, protected)) = found {
+                    let pixels = if chroma { image.len() } else { luma_pixels };
+                    let mut units = vec![0; pixels / 2];
+                    pack_pixels(&image[..pixels], !chroma, &mut units);
                     return Ok((
                         Self {
                             pipe,
                             image,
-                            units: cells,
-                            pos: TRANSPORT_SIZE * 2,
+                            units,
+                            pos: TRANSPORT_SIZE,
                             grid,
-                            sampler: sample,
-                            packer: pack_nibbles,
+                            sampler: None,
                             cell_bits: 4,
-                            compact: true,
                             chroma,
-                            luma_cells: grid.bits(),
                             read: 1,
                             bytes: 0,
                             progress: Progress::new("Decode", 1),
                         },
-                        header.parity,
-                        header.protected,
+                        parity,
+                        protected,
                     ));
                 }
             }
@@ -1147,39 +1541,22 @@ impl<R: Read> Source<R> {
     }
 
     pub fn compact(&self) -> bool {
-        self.compact
+        self.sampler.is_none()
     }
 
     fn next_frame(&mut self) -> io::Result<()> {
         self.pipe.read_exact(&mut self.image)?;
-        if !self.chroma {
-            let luma_pixels = self.image.len() * 2 / 3;
-            unmap_studio_range(&mut self.image[..luma_pixels]);
-        }
-        (self.sampler)(&self.image, self.grid, &mut self.units[..self.luma_cells]);
-        if self.chroma {
-            let luma = self.luma_cells;
-            let quarter = luma / 4;
-            let image = &self.image;
-            let chroma_grid = Grid {
-                width: self.grid.width / 2,
-                height: self.grid.height / 2,
-                block: 1,
-            };
-            sample4::<1>(
-                &image[luma..luma + quarter],
-                chroma_grid,
-                &mut self.units[luma..luma + quarter],
-            );
-            sample4::<1>(
-                &image[luma + quarter..luma + 2 * quarter],
-                chroma_grid,
-                &mut self.units[luma + quarter..luma + 2 * quarter],
-            );
+        if let Some(sample) = self.sampler {
+            let luma = &mut self.image[..self.grid.width * self.grid.height];
+            unmap_studio_range(luma);
+            sample(luma, self.grid, &mut self.units);
+            self.bytes += self.units.len() as u64 / 2;
+        } else {
+            pack_pixels(&self.image, !self.chroma, &mut self.units);
+            self.bytes += self.units.len() as u64;
         }
         self.read += 1;
-        self.bytes += self.units.len() as u64;
-        self.progress.update(self.read, self.bytes);
+        self.progress.update(self.read, self.bytes)?;
         self.pos = 0;
         Ok(())
     }
@@ -1194,16 +1571,23 @@ impl<R: Read> Source<R> {
     }
 }
 
+impl<R: Read> crate::ecc::Reread for Source<R> {}
+
 impl<R: Read> Read for Source<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
-        let units = usize::from(8 / self.cell_bits);
-        let packer = self.packer;
         if self.pos == self.units.len() {
             self.next_frame()?;
         }
+        if self.sampler.is_none() {
+            let n = out.len().min(self.units.len() - self.pos);
+            out[..n].copy_from_slice(&self.units[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        let units = usize::from(8 / self.cell_bits);
         let n = out.len().min((self.units.len() - self.pos) / units);
         if n != 0 {
             let end = self.pos + n * units;
@@ -1211,7 +1595,7 @@ impl<R: Read> Read for Source<R> {
                 .iter_mut()
                 .zip(self.units[self.pos..end].chunks_exact(units))
             {
-                *byte = packer(chunk);
+                *byte = pack_nibbles(chunk);
             }
             self.pos = end;
             return Ok(n);
@@ -1222,7 +1606,7 @@ impl<R: Read> Read for Source<R> {
         self.next_frame()?;
         chunk[tail..units].copy_from_slice(&self.units[..units - tail]);
         self.pos = units - tail;
-        out[0] = packer(&chunk[..units]);
+        out[0] = pack_nibbles(&chunk[..units]);
         Ok(1)
     }
 }
@@ -1238,11 +1622,67 @@ pub fn default_ffmpeg() -> &'static OsStr {
 #[cfg(test)]
 mod tests {
     use super::{
-        Gpu, Sink, Source, amf_quality, frame_sync_for, human_duration, nvenc_preset, pack_nibbles,
-        sampler, speed, trial_failure, vt_quality,
+        Gpu, Prefetch, Settings, Sink, Source, Stream, amf_quality, frame_sync_for,
+        full_range_nibble, human_duration, noise_params, nvenc_preset, pack_nibbles, sampler,
+        speed, studio_range_nibble, trial_failure, unmap_studio_range, vt_quality,
     };
     use crate::format::{self, Grid};
     use std::io::{Cursor, Read};
+
+    #[test]
+    fn fast_nibble_conversion_matches_the_reference_for_every_pixel() {
+        for value in 0..=255u8 {
+            assert_eq!(
+                full_range_nibble(value),
+                ((u16::from(value) + 8) / 17) as u8
+            );
+            let mut plane = [value];
+            unmap_studio_range(&mut plane);
+            assert_eq!(
+                studio_range_nibble(value),
+                ((u16::from(plane[0]) + 8) / 17) as u8,
+                "pixel {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefetch_keeps_the_stream_intact() {
+        let data: Vec<u8> = (0..Prefetch::CHUNK * 3 + 17)
+            .map(|i| (i * 31 + i / 251) as u8)
+            .collect();
+        let mut out = Vec::new();
+        Prefetch::new(Cursor::new(data.clone()))
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, data);
+        // Dropping it early must not hang on the waiting thread.
+        drop(Prefetch::new(std::io::repeat(1)));
+    }
+
+    #[test]
+    fn only_motion_searching_cell_encodes_get_the_noise_parameters() {
+        let grid = Grid {
+            width: 256,
+            height: 256,
+            block: 1,
+        };
+        let settings = |preset: &str, intra| Settings {
+            grid,
+            display: grid,
+            fps: 30,
+            crf: 8,
+            preset: preset.to_owned(),
+            cell_bits: 4,
+            compact: true,
+            chroma: false,
+            intra,
+        };
+        assert!(noise_params(&settings("faster", false)).is_some());
+        assert!(noise_params(&settings("veryslow", false)).is_some());
+        assert!(noise_params(&settings("ultrafast", false)).is_none());
+        assert!(noise_params(&settings("faster", true)).is_none());
+    }
 
     #[test]
     fn packs_nibbles() {
@@ -1511,6 +1951,20 @@ mod tests {
     }
 
     #[test]
+    fn stream_properties_are_understood() {
+        let text = "codec_name=h264\nwidth=1280\r\nheight=720\nr_frame_rate=30000/1001";
+        let stream = Stream::parse(text).unwrap();
+        assert_eq!(
+            (&*stream.codec, stream.width, stream.height),
+            ("h264", 1280, 720)
+        );
+        assert!((stream.fps - 29.97).abs() < 0.01);
+        let stream = Stream::parse("width=2\nheight=4\nr_frame_rate=0/0").unwrap();
+        assert_eq!(stream.fps, 0.0);
+        assert_eq!(Stream::parse("codec_name=h264"), None);
+    }
+
+    #[test]
     fn formats_durations_and_speeds() {
         assert_eq!(human_duration(45), "45s");
         assert_eq!(human_duration(65), "1m05s");
@@ -1550,6 +2004,24 @@ mod tests {
     fn gpu_backends_have_expected_encoders() {
         assert_eq!(Gpu::Nvenc.encoder_name(), "h264_nvenc");
         assert_eq!(Gpu::Vaapi.encoder_name(), "h264_vaapi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_job_does_not_wait_for_ffmpeg() {
+        use super::{Command, Instant, Process, io};
+        let start = |name: &str, argument: &str| Process {
+            child: Command::new(name).arg(argument).spawn().unwrap(),
+            waited: false,
+            tail: None,
+        };
+        assert!(start("sleep", "0.05").wait(|| Ok(())).unwrap().success());
+        let started = Instant::now();
+        let mut process = start("sleep", "60");
+        let stopped = process.wait(|| Err(io::Error::other("cancelled")));
+        assert_eq!(stopped.unwrap_err().to_string(), "cancelled");
+        drop(process);
+        assert!(started.elapsed().as_secs() < 30);
     }
 
     #[test]

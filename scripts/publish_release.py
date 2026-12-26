@@ -11,6 +11,7 @@ import subprocess
 PLATFORMS = {
     "linux-x86_64": "tar.gz",
     "linux-aarch64": "tar.gz",
+    "linux-static-x86_64": "tar.gz",
     "macos-x86_64": "tar.gz",
     "macos-aarch64": "tar.gz",
     "windows-x86_64": "zip",
@@ -57,8 +58,8 @@ def release_plan(env, version):
         "--notes", (
             f"Automated binaries for [commit {sha[:7]}]({repo_url}/commit/{sha}), "
             f"built and tested in [GitHub Actions]({run_url}).\n\n"
-            "Download the archive for your OS and CPU. FFmpeg with libx264 and ffprobe "
-            "must be installed separately. SHA-256 files verify the matching archives."
+            "Download the archive for your OS and CPU. FFmpeg is inside. "
+            "SHA-256 files verify the matching archives."
         ),
     ]
 

@@ -1,25 +1,32 @@
 # file2video
 
-command-line tool that turns any file into an encrypted H.264 MP4 video and restores it byte for byte. Encryption is the default and can be turned off with `--no-password`.
+tool that turns any file into an H.264 MP4 video and restores it byte for byte. Double-click it for a simple window, or use it from the command line, where encryption is the default and can be turned off with `--no-password`.
 
-**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, drawn as cells with 16 brightness levels on video frames (optionally also in the color planes), and encoded with x264 or a hardware GPU encoder. Decoding reverses the process and publishes the output only after the password and integrity checks pass.
+**How it works:** the file (and its name) is encrypted with AES-256-GCM (optional with `--no-password`), protected with Reed-Solomon error correction, and stored as the pixels of an H.264 video. The video is about 2% larger than the file, and needs no video encoder. Files that can be compressed are compressed first, so their videos are often smaller than the file. The file can also be [hidden in another video](#stealth-mode), or made to [survive YouTube](#videos-for-youtube-and-other-sites). Decoding reverses the process and publishes the output only after the password and integrity checks pass.
 
 ## Requirements
 
 - A prebuilt binary from [GitHub Releases](https://github.com/VulcanoSoftware/file2video/releases) (no Rust or Python needed).
-- [FFmpeg](https://ffmpeg.org/download.html) with `libx264`, plus `ffprobe` — downloaded automatically on first use when it is missing (see [FFmpeg auto-download](#ffmpeg-auto-download)), or installed manually. A GPU with a hardware H.264 encoder is used automatically when available (for example, an AMD GPU on Windows uses AMF).
+- Nothing else. FFmpeg, which reads and makes most kinds of video, is [inside the program](#built-in-ffmpeg).
 
-| Platform | Manual install |
-| --- | --- |
-| Windows x64 | `winget install --id Gyan.FFmpeg -e`, then reopen your terminal |
-| Ubuntu / Debian | `sudo apt install ffmpeg` |
-| macOS | `brew install ffmpeg` |
+A regular video needs no encoder and no GPU. Where a video encoder is used, a GPU is used automatically when available (for example, an AMD GPU on Windows uses AMF).
 
-Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `PATH`, pass `--ffmpeg /path/to/ffmpeg`; `ffprobe` is looked up next to it unless you set `--ffprobe`. FFmpeg versions before and after 5.1 are both supported.
+## Built-in FFmpeg
+
+The released programs contain `ffmpeg` and `ffprobe`, so everything works without installing anything and without internet, also when the computer has no FFmpeg or an incomplete one.
+
+- An operating system can only start a program from a file. So the first job that needs FFmpeg unpacks it, once, to a folder `ffmpeg-<id>` in `%LOCALAPPDATA%\file2video` (Windows) or `$XDG_CACHE_HOME/file2video` or `~/.cache/file2video` (Linux and macOS). That takes about a second and 60 to 80 MB. You can delete that folder; it comes back when it is needed. Set the `FILE2VIDEO_CACHE` environment variable to choose another place.
+- The first time that file2video needs FFmpeg after it starts, it checks that both programs are still exactly the ones that it brought, and repairs them when they are not. It does not check them again until you start it again. On Linux and macOS it does not use a folder that other users can change. On Windows it does not look at the rights: when you set `FILE2VIDEO_CACHE` there, choose a folder that only you can change. When the folder cannot be used, or programs cannot start from there, it tries the folder for temporary files and then the folder that it is in itself.
+- It is always the same FFmpeg, whatever is installed on the computer. `--ffmpeg <PATH>` uses another one.
+- **GPUs:** it can use those of AMD, NVIDIA and Intel on Windows, those of NVIDIA on Linux, and VideoToolbox on macOS. On Linux, AMD and Intel GPUs need libraries of the system. With such a GPU, `encode` and `benchmark` use the FFmpeg of the system when that one supports the GPU, and otherwise [download one](#ffmpeg-auto-download). When that does not work, or with `--no-download`, the built-in one makes the video with the processor. `linux-static` has no GPU support.
+- It reads all common video files, with AV1 too. It has no network support and no other encoders than file2video needs.
+- [`scripts/build_ffmpeg.sh`](scripts/build_ffmpeg.sh) builds it from fixed versions of the source code of FFmpeg, x264, libvpx, dav1d and zlib. FFmpeg is a separate program with its own license, the GPL version 2 or later; `FFMPEG-LICENSE.txt` in every download has the text.
 
 ## FFmpeg auto-download
 
-`encode` and `decode` need FFmpeg, and GPU-accelerated encoding needs a build that includes hardware H.264 encoders. When the FFmpeg on the `PATH` is missing (or has no hardware encoders), the tool downloads a full static build on first use and caches it:
+This is for a program that you built yourself, without [FFmpeg inside](#built-in-ffmpeg), and for AMD and Intel GPUs on Linux.
+
+`encode` and `decode` need FFmpeg, and GPU-accelerated encoding needs a build that includes hardware H.264 encoders. When the FFmpeg on the `PATH` is missing or not complete (no ffprobe, no libx264, or no hardware encoder for your GPU), the tool downloads a full static build on first use and caches it:
 
 | System | Source | Cached in |
 | --- | --- | --- |
@@ -27,9 +34,13 @@ Check with `ffmpeg -version` and `ffprobe -version`. If FFmpeg is not on your `P
 | Linux x64 / ARM64 | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest) (includes VA-API, NVENC, Quick Sync) | `$XDG_CACHE_HOME/file2video` or `~/.cache/file2video` |
 | macOS | [evermeet.cx](https://evermeet.cx/ffmpeg/) | as on Linux |
 
-- Downloading needs `curl` (shipping with Windows 10+, macOS, and most Linux distributions) and `tar`. Archives are fetched over HTTPS from the sources above.
-- The hardware encoder support is compiled into the downloaded FFmpeg build. GPU **drivers** come from your GPU vendor and are never installed by this tool.
+To install it yourself: `winget install --id Gyan.FFmpeg -e` on Windows (then reopen your terminal), `sudo apt install ffmpeg` on Ubuntu and Debian, `brew install ffmpeg` on macOS. It needs `libx264`, `libvpx-vp9` and `ffprobe`. If FFmpeg is not on your `PATH`, pass `--ffmpeg /path/to/ffmpeg`; `ffprobe` is looked up next to it unless you set `--ffprobe`. FFmpeg versions before and after 5.1 are both supported.
+
+- Downloading needs `curl` (or `wget`) and `tar`, on Linux also `xz`. Windows 10+ and macOS have them; when a Linux system does not, file2video offers to install them. Archives are fetched over HTTPS from the sources above.
+- On Linux the download needs glibc 2.28 or newer. Elsewhere, for example on Alpine, file2video offers to install FFmpeg with the system's package manager.
+- The hardware encoder support is compiled into the downloaded FFmpeg build. The GPU also needs a driver; see [GPU drivers](#gpu-drivers).
 - Set the `FILE2VIDEO_CACHE` environment variable to choose the cache location, pass `--no-download` to keep everything local, or `--ffmpeg <PATH>` to use a specific FFmpeg. When no download is possible, the tool continues with the FFmpeg on your system as before.
+- Regular videos and `--online` without a background need no FFmpeg to encode, and regular videos need none to decode, so nothing is downloaded for those.
 - The download happens once; later runs reuse the cached build. Delete the cache directory to force a fresh download of the current build.
 
 ## Install
@@ -40,9 +51,49 @@ Download the archive for your system from [Releases](https://github.com/VulcanoS
 | --- | --- |
 | Windows x64 | `file2video-<version>-windows-x86_64.zip` |
 | Linux x64 / ARM64 | `file2video-<version>-linux-x86_64.tar.gz` / `-linux-aarch64.tar.gz` |
+| Alpine, NixOS and other Linux x64 | `file2video-<version>-linux-static-x86_64.tar.gz` (command line only, no window) |
 | macOS Intel / Apple Silicon | `file2video-<version>-macos-x86_64.tar.gz` / `-macos-aarch64.tar.gz` |
 
-The Linux x64 build is made on Ubuntu 22.04 and the Linux ARM64 build on Ubuntu 24.04. On older distributions, [build from source](#build-from-source).
+The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such as Ubuntu, Debian, Fedora, RHEL, Arch and openSUSE.
+
+## The window
+
+Double-click `file2video` (or start it without arguments) to use it without a terminal:
+
+- **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
+- **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
+- **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
+
+More that the window can do:
+
+- **Several files and folders:** drop them together, or click *Add files* or *Add a folder*. Each becomes its own video, one after the other, and one that fails does not stop the rest. Or tick *Put everything in one video*. A folder is always one video, and comes back as a folder.
+- **Only some files back:** click *What is in it?* on a video with several files, tick the ones you want and restore only those.
+- **Look before you restore:** *What is in it?* also shows photos and text files right in the window. *Search in the files* finds words in the names and in plain text (not in PDF or Word files). The video is checked first, and nothing of your files is written to the disk.
+- **Use the files without restoring them:** *Open as a drive* (Windows) or *Open as a folder* shows all files read-only until you click *Close*. See [`open`](#open-input).
+- **Put more files in a video:** also under *What is in it?*. The old video only goes away after the new one was checked completely.
+- **Play it** plays a video in the window, without sound. *Open in your own player* gives the sound too.
+- **What to expect:** before you start, the window shows about how large and how long the video becomes. After the first larger video of a kind it also knows how long that takes on your computer; it keeps those speeds in its cache folder and sends them nowhere.
+- **An example of stealth:** tick *Show an example* to see a piece of the background without and with your file, and move the slider until you like it. It moves like the real video, because some patterns only show then.
+- **Passwords:** the window says how strong a password is, and *Make a strong one* makes a random one. Copy it to a safe place, because nobody can recover it.
+- **Check the video afterwards** reads the finished video back and compares every byte with your file. After that you can delete the file safely.
+- **Spread a large file** over several videos. To restore, choose one of the videos (the others are found when they are in the same folder and kept their names) or drop all of them, in any order.
+- **After an interruption**, choose the same file again: a stealth video or a video for websites continues where it stopped, and so does a file in several videos. *Start over* forgets the earlier job.
+- **Pause** lets a job stand still until you click *Continue*, and *Keep the computer usable* makes it use half of the processor and wait for every other program.
+- **When it is ready** and you are in another window, you get a notification (on Windows the button in the taskbar flashes). While a job runs you can also tick *Shut the computer down when everything is ready*. That only happens when everything worked, and you have a minute to stop it.
+- **What is in it?** and **Only check it** look into a video without restoring it.
+- **The queue:** drag files by the dots in front of them to change the order, or select the dots and use the arrow keys.
+- **Several videos at the same time:** when the computer has enough processor threads and memory, the window makes up to four videos of the queue at once. Measured with 4 threads, that makes small files twice as fast and stealth videos 1.1 to 1.3 times. Large files with a compact video still go one by one, because they wait for the disk, and so does everything with *Keep the computer usable* or a log file.
+- **Speed:** while a job runs, a graph shows how fast it goes. Point at it to see the numbers.
+- **Colours:** choose light, dark, black, sand or your own background, and a colour for the buttons. The window remembers it.
+- **Tour:** the first time, a short tour shows where everything is. You can skip it and open it again with *Tour*.
+
+You can also drop a file on the program itself: a video opens *Restore a file*, anything else opens *Create a video*. The first time, file2video measures which encoder settings work best on your computer and remembers them in its cache folder.
+
+- **Windows:** a console window may flash for a moment, because the same program is also the command-line tool. If SmartScreen appears, choose *More info* → *Run anyway*.
+- **macOS:** allow the unsigned program once with `xattr -d com.apple.quarantine ./file2video`. Finder opens a Terminal window next to it.
+- **Linux:** the window needs X11 or Wayland. Missing system libraries are installed after you agree, and when OpenGL or Wayland does not work, file2video tries software rendering and X11 by itself. Without a screen, the program prints its help instead.
+
+Tick *Write a log file* to save everything the program does in `file2video-log.txt`, in the same folder as the result. Attach that file when you report a problem. New runs are added at the end, so the names of files from earlier runs are in it too: delete the file first when you only want to share the last one.
 
 ## Quick start
 
@@ -59,35 +110,93 @@ On Windows, use `.\file2video.exe` in PowerShell. To check the result:
 Get-FileHash .\archive.zip, .\recovered\archive.zip
 ```
 
-Decode the result once after encoding to confirm that the video works, especially when you use non-default settings.
+Or let file2video do that: `encode --verify` reads the finished video back and compares every byte with the file.
 
 ## Commands
 
-### `encode <INPUT> <OUTPUT>`
+### `encode <INPUT>... <OUTPUT>`
 
-Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet.
+Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, except with `--add`. `INPUT` can also be a folder, or several files and folders: see [Folders and several files](#folders-and-several-files).
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--width`, `--height` | `1920`, `1080` | Storage grid that sets the per-frame capacity. Even numbers, at most 8192 per side and 35.4 megapixels, divisible by the block size. The MP4 itself is stored at cell resolution (256×256 or larger, one cell per pixel) and upscaled while viewing. |
 | `--block-size` | `8` | Pixels per bit. One of `8`, `10`, `12`, `16`, `20`. Larger blocks hold less data per frame, so the video gets longer. |
 | `--fps` | `30` | Frames per second (1–60). |
-| `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (6 with `--intra`) because every cell must survive H.264 quantization exactly. |
-| `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. |
+| `--cells` | off | Draw the data as cells with 16 brightness levels and compress those with a video encoder, like older versions of file2video. Those can read it, but the video is about 1.65 times the size of the file and several times slower. `--crf`, `--preset`, `--compress`, `--chroma`, `--intra` and an explicit GPU `--gpu` imply this. See [Size, duration and disk space](#size-duration-and-disk-space). |
+| `--crf` | `8` | x264 quality (0–51, lower is better). This mode caps the quality at 8 (4–5 with `--intra`, and slightly lower for the fastest presets) because every cell must survive H.264 quantization exactly. |
+| `--preset` | `faster` | x264 preset, `ultrafast` to `veryslow`; also selects the speed tier of the hardware GPU encoders. Encrypted cells are noise, so from `faster` upwards the CPU encoder skips x264's motion search and lookahead (they cost time without saving bits). `ultrafast` is roughly 2.5x faster than the default for a ~20% larger MP4. |
 | `--chroma` | off | Also store data in the U and V color planes: +50% capacity per frame with about the same compression, so roughly a third fewer frames and a third faster to encode and decode. Verify with `benchmark` or a round trip, since hardware encoders handle color planes differently. |
-| `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 6 to keep the error-correction margin. |
-| `--ecc-symbols` | `32` | Reed-Solomon parity bytes per 255-byte codeword (1–127). |
+| `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
+| `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
-| `--pbkdf2-iterations` | `600000` | PBKDF2-HMAC-SHA256 iterations (1–10,000,000). |
+| `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or `youtube` for the longest video that YouTube accepts (with `--online`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
+| `--missing <WHAT>` | none | When a job with `--split` continues and videos that it made earlier are gone: `moved` when you put them somewhere else, or `again` to make them once more. Without this, the job does not end well. For some of the parts, give their numbers: `moved:1,3-5`. |
+| `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
+| `--add` | off | `OUTPUT` is a video that exists: put the files in it too. See [Adding files to a video](#adding-files-to-a-video). |
+| `--verify` | off | Read the finished video back and compare every byte with the file, so that you can delete the file safely. A video that fails is removed. |
+| `--pbkdf2-iterations` | none | Protect the password with PBKDF2-HMAC-SHA256 and this many iterations (1–10,000,000) instead of with Argon2id. `--cells` always uses PBKDF2 (600,000 iterations by default), because older versions know nothing else. |
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
-| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode only the backend and all-intra choice apply. |
-| `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
-| `--stealth-block <PIXELS>` | `4` | Stealth mode only: modulation block size (even, 2–16). Smaller blocks carry more data per frame and encode proportionally faster; the default 4 brings a stealth encode close to a normal encode's wall time. Use 6 for maximum robustness against aggressive re-encoding. Block 2 is fragile: the H.264 deblocking filter erases its 2 px pattern, so it only round trips on near-lossless encodes (`--crf 6 --intra --stealth-intensity 50`); a warning says so at encode time. See [Stealth mode](#stealth-mode). |
-| `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). The modulation levels sit at ±this value around the pair's mean. Higher values make the layer a little more visible but survive aggressive re-encoding (YouTube, streaming platforms) much better; for dense mode use 40–50. See [Stealth mode](#stealth-mode). |
-| `--stealth-dense` | off | Stealth mode only: double the data rate — sixteen modulation levels (four bits per block pair) over the same luma span instead of four levels (two bits). The level spacing narrows, so pair it with a higher `--stealth-intensity` (40+) for aggressive distribution channels. See [Stealth mode](#stealth-mode). |
+| `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode with `--h264` it measures the encoders on your own background; the VP9 video of the default is always written in the same way. A regular video needs no encoder, so there it only has an effect with `--cells`. |
+| `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
+| `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
+| `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
+| `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
+| `--stealth-dense` | off | Stealth mode only: store as much data as possible. The video is usually 10 to 20% larger than the file instead of about twice as large, but it does not survive another compression (YouTube, chat apps). See [The dense layer](#the-dense-layer). |
+| `--stealth-gaps` | off | With `--stealth-dense --h264`: leave every eighth frame without data. Usually smaller than without gaps over a calm background, but the noise flickers, and the VP9 video of the default is smaller still. See [The dense layer](#the-dense-layer). |
+| `--h264` | off | With `--stealth` or `--online`: make an H.264 video, which also plays on iPhones and in QuickTime. The VP9 video of the default is about half as large. `--crf`, `--preset` and an explicit GPU `--gpu` imply this. See [VP9 or H.264](#vp9-or-h264). |
 | `--stealth-no-audio` | off | Stealth mode only: leave the looping background's audio out of the output instead of muxing it as AAC 192 kbit/s. Slightly smaller MP4; the data layer is unaffected. See [Stealth mode](#stealth-mode). |
 
-`--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (6 with `--intra`). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
+`--compress` sets preset and parity together: `light` = `slow` / 64, `medium` = `slower` / 32, `high` = `veryslow` / 16; CRF stays capped at 8 (4–5 with `--intra`, and slightly lower for the fastest presets). Explicit `--crf`, `--preset`, `--chroma`, `--intra` and `--ecc-symbols` override the profile. These profiles reduce the error-correction margin.
+
+#### Folders and several files
+
+```sh
+./file2video encode photos photos.mp4                     # a folder with everything in it
+./file2video encode a.pdf b.pdf notes trip.mp4            # comes back as the folder "trip"
+./file2video info photos.mp4                              # lists the files
+./file2video decode photos.mp4 . --only 2024/beach.jpg    # one file
+./file2video decode photos.mp4 . --only 2024 --only a.txt # a folder in it, and a file
+```
+
+- The files are never put in a zip file first: they are read while the video is made, and written while it is read.
+- Names, folders (also empty ones), dates and, on Linux and macOS, whether a file is a program come back. Links and special files are left out, with a warning. Names that cannot exist on the computer where you restore get another name.
+- `--only` saves disk space but not time: the whole video is still read, because only that proves that nothing was changed.
+- All other options work too, such as `--split` and `verify --original <FOLDER>`.
+- Versions of file2video without this feature refuse these videos.
+
+#### Adding files to a video
+
+```sh
+./file2video encode more.pdf 2025 photos.mp4 --add        # puts them in photos.mp4 too
+```
+
+- The bytes in a video depend on each other, so it cannot simply grow. file2video restores the files to a temporary folder next to the video that only you (and on Windows also the system and administrators) can open, makes a new video with everything, and reads that back byte for byte. Only then the new video takes the place of the old one; whatever goes wrong before that, the old video stays as it is. A disk that does not keep other users out, like most USB sticks, does not do that for the temporary folder either; file2video warns about it when the video has a password. If another program puts its own file there while that happens, that file keeps the name; the videos get other names, and file2video says which. The old video also stays, under another name, when a program still has it open for writing, or when Linux or Windows cannot tell that, for example on some network disks. macOS never tells it, and also on Linux and Windows a program can start writing just after file2video looked. So do not let another program write in the video while files are added: what it writes can be lost. The same people can open the new video: it gets the rights and the access control list of the old one, and on Linux and macOS also its owner and group. When that is impossible, for example because the video is of another user, the old video keeps its place, and the new one gets another name and is only for you, on Windows also for the system and administrators (file2video says so when the disk cannot do that).
+- That takes as long as restoring and making the whole video, and free disk space for all files and the new video. When the computer stops halfway, a folder `.file2video-…` can stay behind next to the video; it has restored files in it, so delete it. But first look for a folder `old-…` in it, and move the video in there to a safe place: that can be the only copy of the old video, also when there is a `photos.mp4`.
+- The password and the kind of video stay the same, unless you ask for another kind yourself with `--online` or `--stealth`. A stealth video needs its background again (`--stealth background.mp4`), because that is not in the video. Other options, such as `--width` or `--ecc-symbols`, are not remembered: give them again.
+- Two commands that add something to the same video wait for each other. The same is true for two commands that make the same videos with `--split`. Some network disks cannot arrange that; there the old video stays, and the new one gets another name.
+- A name that is in the video already is refused; nothing is ever replaced. A video with one file becomes a video with a folder. Nothing can be added to a file in several videos.
+
+#### Photos
+
+A JPEG photo is compressed already, so ordinary compression gains nothing. file2video replaces only the last step of that compression by a better one ([Lepton](https://github.com/microsoft/lepton_jpeg_rust)), which makes most photos 18 to 25% smaller. Before that is used, every photo is restored and compared, and a photo that does not come back exactly or does not become smaller is stored as it is.
+
+- It takes time: about 5 MB/s for every processor core while making the video, and 10 MB/s while restoring. With `--photos false` a regular video of many photos is ready much sooner.
+- It is only used when at least a tenth of the bytes are photos, and never with `--cells`, which older versions must be able to read. Versions of file2video without this feature refuse the video.
+
+#### Several videos, and continuing a job
+
+```sh
+./file2video encode disk.img disk.mp4 --online --split youtube --verify
+./file2video decode disk.part1of4.mp4 recovered      # finds the other three next to it
+```
+
+- The videos are called `disk.part1of4.mp4` and so on. Every one is a normal video that can be restored in any order. Files over 64 GB, too large for one video, can be stored this way.
+- **After an interruption** (cancelled, a crash, no power), give the same command again. Videos that are ready stay, and only the one that was being made starts again. A small file, `disk.mp4.file2video-resume`, remembers how far the job is until everything is ready. You may move a video away when it is finished. file2video cannot know whether it was moved or lost, so when the job continues later, it makes the other videos and then stops with a list of those that are not in their place. Give the same command again with `--missing moved` when you still have them, or with `--missing again` to make only those once more; the window asks it before it continues. When a file with the name of a finished video has another size or date than that video had, it is read back first, and the job stops when it is not right. Another file with the same size and date is only noticed with `--verify`. With `--verify`, all videos that are still there are read back once more; one that you moved away (`--missing moved`) counts when it was right before. It contains no password, only a way to recognise it that is as hard to guess as the password of the videos.
+- The file must not change in between, and the size and the password must be the same.
+- **To restore**, give one of the videos when all of them are in one folder with their own names. Otherwise name them all, or their folder: `decode a.mp4 b.mp4 c.mp4 recovered`. When some are missing, the others are restored and wait as hidden files (`.file2video-…`) in the output folder; run `decode` for the missing ones and the file is complete. These hidden files are not encrypted, and they become a part of the file, so use a folder that nobody else can read or change.
+- **One video continues halfway** when it is a stealth video or a video for websites in VP9 (the default), or a grey video for websites. While it is made, the finished pictures are also kept in `disk.mp4.file2video-partial`, so there must be room for about twice the video. That only happens for jobs of more than about half a minute, and the file disappears when the video is ready. Like the video, it is encrypted. Give the same command with the same file, password and options to continue, or delete that file to start again.
+- A regular video starts again, because making it is as fast as copying the file. `--cells` and stealth videos with `--h264` cannot continue halfway, and restoring one video always starts at the beginning; use `--split` when that takes hours.
 
 ### `benchmark [INPUT]`
 
@@ -114,15 +223,124 @@ Every machine encodes differently: on a desktop with a strong GPU, AMF/NVENC/Qui
 | `--optimise balanced` | Pick the best combination of speed and size (both normalised against the other candidates). |
 | `--optimise off` | Default: always use exactly the flags and config values you passed. |
 
-How it works:
+### VP9 or H.264
+
+The robust and the dense layer, and `--online`, make a VP9 video in an MP4 file by default. Two properties of VP9 make that about half as large as H.264:
+
+- **Hidden pictures.** A VP9 video can contain pictures that are never shown. FFmpeg (`libvpx-vp9`) encodes a clean, small version of the background, and file2video turns each of its frames into a hidden one. The data lies on top of that, in a shown frame of its own. So the noise of one frame never disturbs the prediction of the next, and is paid for only once.
+- **Exact results.** VP9 defines every pixel down to the last bit. file2video writes the frames with data itself, calculates what every decoder will make of them, and changes the values of a block until all of them mean the right thing. An ordinary encoder does not know which differences matter, and needs a much higher quality to keep them.
+
+VP9 plays in VLC, mpv, Chrome, Edge, Firefox and on Android. It does **not** play on iPhones or in QuickTime; use `--h264` for those. That also happens when FFmpeg has no `libvpx-vp9`. `decode` reads both. Versions of file2video before VP9 cannot read the new videos.
+
+### The dense layer
+
+`--stealth-dense` is the choice for a small video. Measured with a 720p background on four CPU cores at 2.1 GHz (the first row with 1 GB at the default intensity, the others with 40 MB at 40):
+
+| Layer | Video size | Encoding speed |
+| --- | --- | --- |
+| Dense layer, talking and game recordings | 1.07x the file | 21 MB/s |
+| With `--h264` | 2.0x the file | 5.9 MB/s |
+| With `--h264 --stealth-gaps` | 1.5x the file | 6.8 MB/s |
+
+- VP9 stores a picture as 8×8 blocks of 64 waves. Every wave carries one of three meanings: whether its strength, counted in steps, leaves 0, 1 or 2 after division by three. Moving it to the right one takes a change of at most one step, and saying "one down, nothing or one up" takes just as many bits as the data itself.
+- **This is close to the limit.** Data that cannot be compressed can never take less than 1.0x its size. Of the 7% on top of that, 2% is error correction and block headers, 1% is lost where a value needs more than one step, and the rest is the background.
+- Every frame carries data, so the noise is equally strong all the time.
+- Very dark and very bright parts of the background become a little lighter and darker. Without that room whole blocks have to move, which shows as spots and takes more bytes.
+- 4 parity symbols are enough by default, because the pixels are known exactly.
+- A lower intensity uses smaller steps and, below 15, fewer waves. That hides the layer better and makes the video larger: 1.07x the file at 25, 1.16x at 15 and 1.7x at 5.
+- Backgrounds of hard black and white dots are the worst case: 2 to 3 times the file.
+- Any second compression destroys the data. With `--stealth-block`, `--intra` or an explicit GPU encoder, `--stealth-dense` means [block pairs](#block-pairs) with sixteen levels (four bits) instead. Files that would not fill an eighth of a frame use block pairs too, because those are smaller then.
+
+With `--h264` this layer moves up to 28 coefficients per block to nearby values that spell the data, two coefficients per byte, and x264 stores the result at a fixed quality (`--crf` sets the QP) with 16 parity symbols. With `--stealth-gaps` every eighth frame is the plain background and the others are predicted from those only, which saves space over calm backgrounds, but the noise visibly flickers.
+
+### The robust layer
+
+Without `--stealth-dense` the data can survive another video encoder. Measured with a 720p background at intensity 40 on four CPU cores (12 MB file; 1.2 MB for the block pairs):
+
+| Layer | Video size | Encoding | Decoding |
+| --- | --- | --- | --- |
+| Robust layer | 1.8x the file | 1.3 MB/s | 4.0 MB/s |
+| With `--h264`, preset `faster` | 4.5x the file | 1.3 MB/s | 3.4 MB/s |
+| With `--h264 --preset medium` | 3.6x the file | 0.7 MB/s | 3.1 MB/s |
+| Block pairs of 4 pixels (an earlier default) | 22x the file | 0.2 MB/s | 0.7 MB/s |
+| Block pairs of 6 pixels | 59x the file | 0.1 MB/s | 0.3 MB/s |
+
+- It stores one bit in each of the nine lowest frequencies of every 8×8 block (eight with `--h264`): whether the coefficient lies in an even or an odd interval. The intervals are so wide (4.5 to 5 times the intensity) that a second, coarser encoder rarely moves a value into the next one. The average brightness of a block does not change.
+- 48 parity symbols are the default. They take a quarter of the space, and are what makes this layer sturdy.
+- With `--h264` every frame is a key frame, and the quality is fixed (`--crf` sets the QP).
+- An explicit GPU encoder, `--stealth-block`, or a very small video (under 711 blocks of 8×8 pixels) gives [block pairs](#block-pairs) instead. Older versions of file2video cannot read this layer. This version still reads all older videos.
+
+**What it survives.** At 720p, intensity 40 and 30 fps, the data came back after x264 at CRF 33, slightly more than with `--h264`. It did **not** come back from CRF 35 or from a limit of 8 Mbit/s, and neither did the block pairs. Sites such as YouTube often go lower than that; [`--online`](#videos-for-youtube-and-other-sites) is made for those. With this layer, what helps most is a lower frame rate, because it leaves more bits for every frame:
+
+| Settings at 720p | H.264 at 8 Mbit/s | 5 Mbit/s | 2.5 Mbit/s | 1.5 Mbit/s | VP9 at 5 Mbit/s |
+| --- | --- | --- | --- | --- | --- |
+| `--stealth-intensity 50 --ecc-symbols 96` (30 fps) | lost | lost | lost | lost | lost |
+| `--stealth-intensity 50 --ecc-symbols 127 --fps 10` | restored | restored | lost | lost | restored |
+| `--stealth-intensity 50 --fps 5` | restored | restored | restored | lost | restored |
+| `--stealth-intensity 50 --ecc-symbols 127 --fps 5` | restored | restored | restored | lost | restored |
+
+These are measurements with FFmpeg, not with the sites themselves. A site that also scales the picture destroys the data. Always try a small file first. The background moves less smoothly at a low frame rate, and the video takes longer to play.
+
+### Block pairs
+
+This layer of earlier versions stores data in brightness differences between neighbouring blocks. `--stealth-block <PIXELS>` or an explicit GPU encoder selects it. How it works:
 
 - `benchmark` always writes `file2video-calibration.conf` in the working directory (change the location with `--calibration <PATH>`). It contains one measurement line per backend × mode (frames, payload, encode/decode seconds, MP4 size) plus `failed` lines for the combinations that do not work (for example a GPU driver that is missing).
 - When you run `encode` with `--optimise` and no fresh calibration file exists yet, the tool first calibrates itself: it generates an 8 MiB pseudo-random payload, measures every backend × mode, saves the file, and continues with the winner.
+- With `--stealth --h264`, `--optimise` measures stealth itself instead: it encodes and restores about 100 frames over *your* background with several CPU presets and every working GPU encoder (only block pairs can use a GPU), and picks from the encoders that restored the sample without needing the decoder's last-resort repairs. An explicit `--preset`, `--crf` or `--gpu` limits what is measured. The results are saved per background and layer (`stealth = ...` lines), so the next encode with the same settings starts right away.
 - You do **not** have to benchmark again every time: the calibration file is reused as long as it is fresh. It records a **fingerprint** of your machine — OS and CPU architecture, CPU model, thread count, GPU names and driver versions, and the FFmpeg version. A hardware upgrade, a GPU driver update, or a different FFmpeg build changes the fingerprint, so the next `--optimise` encode automatically recalibrates once and saves the new results.
 - With `--gpu <backend>` set, `--optimise` only chooses the frame mode (`--intra`/`--chroma`) within that backend; with `--gpu auto` (default) it may also choose between GPU backends and the CPU.
 - Supported but overridden by explicit flags: `--chroma`/`--intra`, when passed, restrict the candidates to those that honour them.
 - `estimate` shows which configuration `--optimise` would pick on this machine; it only reads the calibration file and never benchmarks.
 - Encoding failures are retried once: when a configuration that `--optimise` selected turns out to fail (mid-encode FFmpeg errors do exist, see the AMF chroma note at [GPU acceleration](#gpu-acceleration)), the tool prints a warning and finishes the encode with your configured settings.
+
+## Videos for YouTube and other sites
+
+YouTube, social media and chat apps compress every video again, often to one or two megabits per second. That destroys the normal kinds of video. `--online` makes one that survives:
+
+```sh
+./file2video encode notes.zip upload.mp4 --online                             # grey noise, holds the most
+./file2video encode notes.zip upload.mp4 --online --stealth gameplay.mp4      # hidden in a video
+./file2video decode downloaded.webm notes.zip                                 # MP4, WebM or MKV, any size
+```
+
+Download the video at the highest quality you can get. **Always try a small file first:** upload it, download it and restore it before you rely on it.
+
+| At 1080p | Data per second | 1 MB takes | Video size |
+| --- | --- | --- | --- |
+| `--online` | 35 KB | 29 seconds | about 2.4x the file (4.2x with `--h264`) |
+| `--online --stealth` | 21 KB | 48 seconds | about 3.5 to 4.5x the file (18 to 28x with `--h264`) |
+
+Documents and other files that can be compressed take less. The videos are long, so this suits documents and archives, not gigabytes.
+
+A video that would take more than ten minutes gets pictures of up to 1920×1080, and one that would still take more than an hour up to 3840×2160, which hold four times as much. 1 GB over a background is then about 3.7 hours of video instead of 38 hours at 720p. Download such a video in its original size, 1440p or 1080p; the 720p version has lost the data. YouTube accepts 12 hours of video at most, and `encode` warns when it takes longer.
+
+**Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.07x with `--stealth-dense`, and is ready many times sooner.
+
+**What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
+
+| Compressed again as | |
+| --- | --- |
+| H.264 in one size | 1 Mbit/s and 0.7 Mbit/s |
+| VP9 (WebM) and AV1 | lowest useful quality (CRF 58 and 60) |
+| Scaled to 480p, then restored | 0.6 Mbit/s |
+| Scaled to 360p, then restored | 0.4 Mbit/s |
+| Scaled up to 1080p | 2 Mbit/s |
+| Other frame rates (15, 25 and 60 fps), missing frames | yes |
+| Other brightness and contrast | yes |
+
+At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
+
+**How it works.** The pattern consists of the five longest waves in every 8×8 block, which are the last thing a video encoder throws away. It stands still for about a quarter of a second, or half a second over a background, and so does the background: a still picture costs a website almost no bits. The decoder adds up all frames of a picture and weighs every bit by how certain it is. An error-correcting code that doubles the data (LDPC, the kind that satellite TV uses) repairs about one wrong bit in ten, and Reed-Solomon guards the rest. Every picture has a number, so missing or repeated frames do no harm.
+
+- `--stealth-intensity` is 40 by default here. Lower is harder to see and less robust.
+- Very dark and very bright parts of the background become a little lighter and darker. The pattern needs that room, and it makes the video a fifth smaller.
+- The size of the video becomes the nearest one that websites use, such as 1920×1080 or 1280×720, or a larger one for long videos; `--width` and `--height` choose another one. When a website changes such an unusual size, `decode` needs the same `--width` and `--height`. The smallest is 640×360.
+- Without a background, file2video writes the whole video itself: a second of video takes about 15 milliseconds. `--crf`, `--preset` or a `--gpu` select a normal video encoder, which needs several times as many bits and far more time.
+- With a background, the default is VP9 as well (see [VP9 or H.264](#vp9-or-h264)). With `--h264`, x264 encodes every picture once, and file2video adds the frames in which nothing changes; `--optimise fastest` saves some more time there and makes the video about a third larger.
+- A background that is shorter than the video is read and encoded only once. The copies of it can end a fraction of a second early, so that picture and sound stay together. With `--online` the sound gets 64 kbit/s, because it takes as long as the video.
+- A site that does not accept VP9 in an MP4 file may accept the video that `--h264` makes.
+- `--stealth-dense`, `--stealth-block`, `--stealth-gaps`, `--chroma` and `--intra` do not apply.
 
 ## Stealth mode
 
@@ -135,67 +353,80 @@ With `--stealth <VIDEO>`, `encode` does not store cells at all. Instead it hides
 
 How it works:
 
-- The data layer only touches the **brightness (Y) channel**; the colours (U/V) of the background stay untouched. The frame is divided into rows of block pairs (4×4 pixels each by default, `--stealth-block`); each pair stores a **symbol of `--stealth-dense`-dependent depth** — two bits (four levels) by default, four bits (sixteen levels) with `--stealth-dense` — by shifting the pair's mean luma into one of evenly spaced levels spanning ±`--stealth-intensity` around the pair's own mean. Base values are clamped to 30–225, each block's pixel sum is met exactly, and the shift is applied around the pair's mean, so the symbols survive strong background gradients and re-encoding (tested through CRF 18, the default).
+- The data layer only touches the **brightness (Y) channel**; the colours (U/V) of the background stay untouched. The frame is divided into rows of block pairs (4×4 pixels each when `--stealth-block` is not given); each pair stores a **symbol** — two bits (four levels) by default, four bits (sixteen levels) with `--stealth-dense --stealth-block 4` — by shifting the pair's mean luma into one of evenly spaced levels spanning ±`--stealth-intensity` around the pair's own mean. Base values are clamped to 30–225, each block's pixel sum is met exactly, and the shift is applied around the pair's mean, so the symbols survive strong background gradients and re-encoding.
 - The layer's `--stealth-intensity` (default 25 luma levels) is the visibility/robustness dial: the level spacing is `2 × intensity / (levels − 1)` brightness units, so a higher intensity makes encoding more visible but resists aggressive platform re-encoding far better. The decoder **measures** the intensity from the anchor contrast, so encoded and decoded intensity never need to match by hand.
-- A checkerboard anchor pattern along the frame edges lets the decoder align the grid even after scaling or a few dropped frames.
+- Video encoding also shrinks the pattern by a few percent. The decoder estimates that loss per frame, and when Reed-Solomon cannot repair a codeword it reads the same pixels again with other thresholds and with the runner-up values of the least certain bytes. This also recovers many videos from older versions that used to fail.
+- A checkerboard anchor pattern along the frame edges lets the decoder align the grid.
 - The background video is looped (`-stream_loop -1`) for both picture and audio as long as data remains, and its audio is muxed into the output (as AAC 192 kbit/s) so the result looks and sounds like the original footage; `-shortest` ends the video with the last data frame. Pass `--stealth-no-audio` (or `stealth_no_audio = on` in the config file) to drop the audio and shave a few percent off the MP4.
 - Decoding is **blind**: `decode` detects a stealth video automatically (it first tries the normal format, then falls back to the stealth decoder), aligns on the anchors, and reads each pair by quantising the first block's mean luma minus the second's into the nearest of the modulation levels. The stealth block size, the layer depth (default or dense) and the intensity are all detected automatically — no decoder-side flag is needed. You never need the background video again.
 - Videos encoded before the density increase (one bit per pair) still restore: the decoder probes the old binary layer beside the current one.
-- Because re-encoded guerrilla data (streaming platforms use VP9/AV1) demands extra robustness, stealth defaults to 64 Reed-Solomon parity symbols per codeword (25% redundancy) and CRF 18; measured sandbox round trips showed the older 96-symbol default never rescued a re-encoded dense layer but cost ~25% more frames and output size. Raise `--ecc-symbols` yourself (up to 127) if you accept the size for extra margin.
+- Block pairs default to 64 Reed-Solomon parity symbols per codeword (25% redundancy). The default CRF is 18, or lower when the layer needs it: 12 for sixteen levels, 15 with intensity 40 and 16 with intensity 50, minus 3 with `--intra` and minus 5 with `--stealth-block 2`. An explicit `--crf` (or `crf` in the config file) always wins, with a warning when it is above the measured safe value. Measured sandbox round trips showed the older 96-symbol default never rescued a re-encoded dense layer but cost ~25% more frames and output size. Raise `--ecc-symbols` yourself (up to 127) if you accept the size for extra margin.
 - Dimensions default to the background video's resolution rounded down to a multiple of the block size; `--width`, `--height`, `--fps`, `--crf`, `--preset`, `--ecc-symbols`, `--intra` and their config-file equivalents override the defaults as usual.
 
-Speed: every block pair carries two bits (four with `--stealth-dense`), so the block size directly sets the throughput. The default 4 is the speed lever that makes the stealth pipeline roughly as fast as a normal encode on most machines; `--stealth-dense` doubles the payload over the same frames, `--stealth-block 2` carries 4x as much per frame again, while `--stealth-block 6` trades throughput for maximum robustness against aggressive re-encoding (YouTube, streaming platforms). Capacities at 1920×1080 and 30 fps (the video duration a 1 GiB file needs; on the default block 4 the encode wall time is comparable to a normal cell-format encode, decode the same again):
+Speed: every block pair carries two bits, so the block size directly sets the throughput. Capacities of all layers at 1920×1080 and 30 fps:
 
-| Block | Bytes/frame | Playback throughput | Video duration for 1 GiB |
+| Layer | Bytes/frame | Playback throughput | Video duration for 1 GiB |
 | --- | --- | --- | --- |
-| 4 (default) | 15,892 | 0.48 MB/s | ~38 minutes |
-| 4 dense | 31,787 | 0.93 MB/s | ~19 minutes |
-| 6 (robustness) | 6,996 | 0.21 MB/s | ~1.4 hours |
-| 2 (fastest, near lossless only) | 64,186 | 1.93 MB/s | ~9 minutes |
+| Robust layer (default) | 36,450 | 1.09 MB/s | ~16 minutes |
+| Block pairs, 4 | 15,892 | 0.48 MB/s | ~38 minutes |
+| `--stealth-dense` (intensity 19 and up) | 409,050 | 12 MB/s | ~1.5 minutes |
+| Block pairs, 6 | 6,996 | 0.21 MB/s | ~1.4 hours |
+| Block pairs, 2 (does not survive re-encoding) | 64,186 | 1.93 MB/s | ~9 minutes |
 
-Output size: the data layer hides near-random noise, so the stealth MP4 goes several times larger than the payload — that is format-inherent (every restored byte needs hidden noise entropy, and lower intensity or more frames do not shrink the total noise volume). Measured at 720p, block 4, dense, intensity 50, 1 MiB payload, x264 ultrafast:
+Output size of block pairs: the encoder has to approximate a pattern of near-random noise in every frame, so the MP4 is often over 10 times the size of the file. Measured with the older dense block pairs (`--stealth-dense --stealth-block 4`) at 720p, intensity 50, 1 MiB payload, x264 ultrafast:
 
 | Settings | MP4 size relative to payload |
 | --- | --- |
-| CRF 16, 64 parity (the new default balance) | ~6x |
+| CRF 16, 64 parity (the default for this layer) | ~6x |
 | CRF 18, 96 parity (the old default) | ~7x |
 | CRF 22 or higher at dense intensity 25–50 | restore **fails** — do not use |
 
-If you need ~1.1x size instead and do not need camouflage, the regular cell format stores the same file far smaller; if the MP4 must stay small use `--crf 14-16`, avoid raising `--stealth-intensity` (50 ≈ +15% over 25) and keep `--ecc-symbols` at 64.
+If you do not need camouflage, a regular video is only 1.02x the size of the file; if the MP4 must stay small, avoid raising `--stealth-intensity` (50 ≈ +15% over 25) and keep `--ecc-symbols` at 64.
 
 Other levers, measured on a 1278×720 CPU-only encode of 5 MiB (your numbers vary by machine — the GPU encoder is otherwise idle and leaves the CPU to the error correction):
 
 - `--preset veryfast` measured 1.35x the wall clock of the default `faster`, `--preset ultrafast` 2.8x. A faster preset means less compression, so the MP4 grows (about +18% for `veryfast`, +90% for `ultrafast`); the data layer itself survives more easily at higher bitrates.
 - A larger `--width`/`--height` does **not** speed a stealth encode up (the pipeline is pixel-bound; upscaling a 720p background to 1080p measured the same wall time for 2.25x the payload). Use it when you want a shorter video, not when you want speed.
 - `--fps` does not change encode or decode time either; it only shortens the video's playback duration (the same 593 frames at 60 fps last half as long and look even more like regular footage).
-- `--optimise smallest` inherits the all-intra choice from cell-format profiles, which is rarely the speed-optimal frame mode for a CRF 18 stealth layer; when stealth speed matters, prefer `--optimise fastest` or drop `--optimise` entirely, and try the explicit `--gpu` backends.
+- `--optimise fastest` measures which preset or GPU encoder is quickest for your background on this machine; `--optimise smallest` finds the one with the smallest MP4.
 
-Combined, `--stealth-block 2 --preset ultrafast --fps 60` measured ~7.5x the old default block 6 on the reference machine, byte-identical round trip. Measured caveat: block 2 round trips only on gentle channels — a 720p x264 encode fails to restore at CRF 18, at CRF 12 with `--intra`, and at intensity 50 — unless the encode is near lossless (CRF 6, all-intra, intensity 50), because the H.264 deblocking filter smooths the 2 px pattern away. Prefer block 4 and probe with a small file when unsure. Use smaller block sizes and faster presets when your distribution channel is gentle (direct file transfer, mild re-encoding); keep `--stealth-block 6` and CRF 18 when the video will be re-encoded aggressively (YouTube, streaming platforms).
+About the look of block pairs: a frame shows faint vertical striping at the block-pair pitch. That striping **is** the data layer — every block pair forms one slab of the pattern, brighter/darker according to its symbol; the slabs that look untouched sit on the middle modulation levels, which legitimately preserve the background. 
 
-About the look of the layer: a stealth frame shows faint vertical striping at the block-pair pitch. That striping **is** the data layer — every block pair forms one slab of the pattern, brighter/darker according to its symbol; the slabs that look untouched sit on the middle modulation levels, which legitimately preserve the background. There is no unused space to reclaim: the whole block lattice minus the anchor border carries bits, and pushing the pattern finer (block 2) or wider (more levels, higher intensity past 50) tips it past what a real encoder's deblocking keeps readable.
+### Backgrounds that come with the program
 
-Example: encode a 1 GiB archive as a stealth layer at the maximum-robustness setting (the default encoder settings without `--stealth-block` are already 2.25x denser and proportionally faster):
+Nobody needs a video of their own: `--stealth fire`, `rain`, `snow` and `aurora` (northern lights) are 12 seconds of 1080p that repeat without a visible seam. In the window they are buttons below the background.
 
 ```sh
-./file2video encode backup.zip hidden.mp4 --stealth gameplay.mp4 --stealth-block 6 --password s3cret
+./file2video encode photos evening.mp4 --stealth fire
 ```
 
-Visibility and robustness: the `--stealth-intensity` dial (5–50, default 25) sets how far the levels stray from the pair's mean brightness. A low value hides the layer better, but the level spacing shrinks with it — at the maximum depth (dense) the spacing is only `2 × intensity / 15` brightness units, which survives YouTube-grade re-encoding only with intensity 40–50. Rules of thumb:
+file2video draws them itself, so they are not from somebody else, and the program stays small. That happens the first time only and takes 4 to 15 seconds; the result (3 to 8 MB) stays in the cache folder. Fire and rain also have sound. When there is a file called `fire`, that file is used.
 
-- Stealth over aggressive channels (YouTube, upload + platform re-encode): keep `--stealth-dense --stealth-intensity 40` or higher (or trade density back: default depth at intensity 25 has a much wider spacing).
-- Direct file transfer or gentle re-encoding: lower intensities (5–15) make the layer nearly invisible and still restore.
+### Choosing the settings
+
+Example: a video that has the best chance on a site with a low bitrate:
+
+```sh
+./file2video encode backup.zip hidden.mp4 --stealth gameplay.mp4 --stealth-intensity 50 --fps 5 --password s3cret
+```
+
+Rules of thumb:
+
+- The video stays as it is (a disk, a USB stick, a file transfer): use `--stealth-dense`.
+- The video goes to YouTube, a chat app or another site: use [`--online`](#videos-for-youtube-and-other-sites). Try a small file first.
+- The video is compressed again at good quality: leave `--stealth-dense` off and raise the intensity.
 - The layer's visibility is proportional to the intensity; some visible fine noise over the footage is expected and harmless at higher settings.
 
 Limitations:
 
-- A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply to stealth: the calibrated encoder backend and all-intra choice are used, only its chroma part never is. The profiles were measured on the cell format, so the choice is a hardware-level hint for stealth encodes rather than an exact stealth measurement; a warning says as much, and a `chroma = on` / `optimise = ...` config tuned for cell encodes never blocks a stealth encode.
+- A `--chroma` request (explicit flag or config default) is ignored with a warning: the chroma planes carry the background colours. An `--optimise` target (explicit flag or config default) does apply: see [Calibration and automatic optimisation](#calibration-and-automatic-optimisation).
 - `estimate` and `benchmark` have no stealth support; use them in normal mode only.
-- The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. If the opening frames of the video are damaged so badly that anchors or header cannot be parsed, decoding stops; the file payload itself enjoys the full parity budget.
-- Capacity per frame is much lower than the cell format (a default block 4 1920×1080 frame holds ~16 KB instead of ~130 KB), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
+- The 8-byte sync marker and the transport header are outside the Reed-Solomon protection. The decoder tolerates damage there, because the first codeword repeats every length with error correction. Only when the anchors or that codeword are damaged beyond repair, decoding stops.
+- Capacity per frame is much lower than the cell format (a robust 1920×1080 frame holds ~36 KB instead of ~130 KB; the dense layer does not have this limit), so the same file takes far more playback duration in stealth mode — this mode trades capacity for invisibility.
 
-### `decode <INPUT> <OUTPUT>`
+### `decode <INPUT>... <OUTPUT>`
 
-Recovers the original file from the video. The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. The [stealth format](#stealth-mode) is also detected automatically: when the regular decoder rejects the first frame, the blind stealth decoder tries next.
+Recovers the original file from the video. The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
 
 - If `OUTPUT` is an existing directory, the file is restored there under its original name.
 - If `OUTPUT` is a file path, the file is written to that name. With `--restore-name` the original name is used instead, in the directory that contains `OUTPUT`.
@@ -205,25 +436,82 @@ Recovers the original file from the video. The resolution, block size, cell dept
 
 | Option | Description |
 | --- | --- |
+| `--only <PATH>` | Of a video with several files, restore only this file or folder. Can be given more than once. A single file is restored as just that file. See [Folders and several files](#folders-and-several-files). |
 | `--restore-name` | Use the stored filename, in the directory that contains `OUTPUT`. |
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
 
-### `estimate <INPUT>`
+### `open <INPUT>...`
+
+Shows the files of a video, read-only, until you press Enter: `file2video open photos.mp4`. It prints where they are.
+
+| System | What you get | Extra software |
+| --- | --- | --- |
+| Windows | A drive letter, such as `Z:`, in Explorer | None |
+| Linux and macOS | A folder | None; a real disk would need FUSE (on macOS: macFUSE) and could not do more |
+
+The files are unpacked and checked first, in a folder in the cache that only you (and on Windows also the system and administrators) can open. `open` also refuses a disk that does not keep other users out, like most USB sticks. On Linux and macOS, `open` refuses a cache that you do not own or that others can change; the folders above it are up to you. On Windows it does not look at the rights: the cache is normally in your own `AppData\Local`, so if you or your system chose another place, make sure that only you can read and change it. So opening takes as long as restoring, and the files need that space in the meantime. file2video removes them when you close it. That can fail, for example on Windows while another program still has one of the files open: then file2video warns, and the files stay. Close those programs; file2video tries again the next time you use `open` or start the window (on Windows with your own `FILE2VIDEO_CACHE`, only when you open a video), also after a crash or a power cut. Removed files can sometimes be recovered from a disk, so keep this in mind for secret files on a disk without encryption.
+
+### `verify <INPUT>...`
+
+Reads one or more videos completely, checks them like `decode` does, and writes nothing. With `--original <PATH>` it also compares every byte with that file or folder.
+
+### `info <INPUT>`
+
+Shows what kind of video it is, how it is protected, and whether it has a password. The name and the size of the file, and the list of files when there are several, are visible when there is no password or when you give it. Only the start of the video is read, so this says nothing about damage; use `verify` for that.
+
+### `view <INPUT> [PATH]`
+
+Writes one file from a video to the standard output, without restoring it: `file2video view photos.mp4 notes/list.txt`. The path is only needed when the video has several files. Nothing comes out before the whole video was checked, so the file has to fit in memory and can be at most 64 MB.
+
+### `search <INPUT> <TEXT>`
+
+Finds text in the names and in the plain text files of a video, without restoring them, and prints `path:line: text`. Upper and lower case are the same. Binary files such as PDF and Word documents are only found by their name, and at most 1000 places are shown. With `--json` the answer has `matches` with `path`, `line` (0 for a name) and `text`.
+
+### `estimate <INPUT>...`
 
 Prints the exact encrypted size, frame count and playback duration for a file, without writing any video. It accepts the same video options as `encode`, plus `--optimise`: with a fresh calibration it also prints which backend and frame mode an optimised encode would use on this machine. It never benchmarks and cannot predict the MP4 file size or the encoding time.
+
+### `drivers`
+
+Checks whether every GPU can encode and offers to install the driver it needs. See [GPU drivers](#gpu-drivers).
 
 ### Options for all commands
 
 | Option | Description |
 | --- | --- |
-| `--ffmpeg <PATH>` | FFmpeg executable (default: from `PATH`, auto-downloaded when missing). |
-| `--no-download` | Never download FFmpeg; use what is already on the system. |
+| `--ffmpeg <PATH>` | FFmpeg executable (default: the [built-in one](#built-in-ffmpeg), otherwise from `PATH`, auto-downloaded when missing). |
+| `--no-download` | Never download FFmpeg or look for drivers; use what is already on the system. `drivers` then only tells whether the GPU works. |
+| `--log`, `--log=<PATH>` | Also write everything to a text file: all messages, the FFmpeg commands and their errors, and the driver checks. For `--online` videos and stealth videos in VP9 it also has the time that each step took, and restoring an `--online` video adds how many bits a website damaged. Default: `file2video-log.txt` in the working directory. New runs are added at the end. Passwords are never logged, file names are. |
 | `--ffprobe <PATH>` | ffprobe executable (default: next to FFmpeg, else `PATH`). |
 | `--gpu <MODE>` | Hardware encoder for `encode`: `auto` (default), `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox`. See [GPU acceleration](#gpu-acceleration). |
 | `--threads <N>` | Thread limit for the Rust error-correction pool and for FFmpeg (default: `0` = automatic). |
+| `--gentle` | Leave most of the computer to other programs: half of the processor threads (unless `--threads` is given) and the lowest priority, also for FFmpeg. |
+| `--json` | Write the result as one JSON object to the standard output, for scripts. See [Use in scripts](#use-in-scripts). |
 | `--config <PATH>` | Configuration file with extra defaults; default: `file2video.conf` in the working directory when it exists. See [Configuration file](#configuration-file). |
 | `--calibration <PATH>` | Calibration database; default `file2video-calibration.conf` in the working directory. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). |
+
+### Use in scripts
+
+With `--json`, the standard output has exactly one line with one JSON object, also after a failure. Only a command line with a mistake in it gives no JSON: that is explained on the standard error, with exit code 2. Messages and progress still go to the standard error, and the exit code is 0 only when `ok` is true.
+
+```sh
+./file2video encode photos photos.mp4 --no-password --verify --json 2>/dev/null
+```
+
+```json
+{"ok":true,"input":3900231,"kind":"compact, the bytes are the pixels","videos":[{"path":"photos.mp4","size":4053092,"input":3900231,"checked":true,"frames":41,"codec":"h264","seconds":1.3666666666666667}]}
+```
+
+| Command | Fields next to `ok` (or `error`, a text) |
+| --- | --- |
+| `encode` | `input` (bytes), `videos` with `path`, `size`, `input`, `checked`, `frames`, `codec`, `seconds`; only `path` and `moved` for one that was made earlier and that you moved (`--missing moved`) |
+| `decode` | `files` with `path`, `folder` and, for a file, `size` |
+| `verify` | `videos` with `path`, `healthy` and, when it is not, `error` |
+| `info` | `kind`, `password` and, when they are readable, `name`, `size`, `files` with `path`, `size`, `folder`; for one of several videos also `part`, `parts` and `total` |
+| `estimate` | `input`, `frames`, `seconds` and, for a regular video, `video` (bytes) |
+
+Later versions can add fields. Give the password with `--password-file`, because nobody is there to type it.
 
 ## Configuration file
 
@@ -231,7 +519,7 @@ Most settings become defaults in an optional configuration file instead of long 
 
 Values in the file are defaults: every command-line flag you pass overrides it. Unknown values are rejected with the file name and line number, so mistakes are easy to find.
 
-Don't want to edit text files? The [config generator](https://vulcanosoftware.github.io/file2video/) builds this file in your browser — pick your values, copy the result, done. Its **command builder** tab goes one step further: priority sliders (size, speed, re-encode robustness), every CLI flag as a form control with automatic incompatibility handling, and a client-side estimator that computes exact frame counts, playback duration and a measured-size-based MP4 size estimate from a source file and background video you pick locally (no uploads).
+Don't want to edit text files? The [config generator](https://vulcanosoftware.github.io/file2video/) builds this file in your browser — pick your values, copy the result, done. Its **command builder** tab goes one step further: a robustness slider, every CLI flag as a form control with automatic incompatibility handling, and a client-side estimator that computes exact frame counts, playback duration and a measured-size-based MP4 size estimate from a source file and background video you pick locally (no uploads).
 
 Maintainers: the page deploys automatically on every push to `main` that touches `docs/` ([pages.yml](.github/workflows/pages.yml)). GitHub does not let the workflow's own token create a Pages site, so before the first deploy, enable Pages once: **Settings → Pages → Build and deployment → Source: GitHub Actions**, then re-run the workflow from the Actions tab.
 
@@ -245,14 +533,18 @@ Maintainers: the page deploys automatically on every push to `main` that touches
 | `preset` | `ultrafast` … `veryslow` (`faster`) | Speed/size preset. |
 | `chroma` | `on`/`off` (off) | Also store data in the color planes. Accepts `on`/`yes`/`true`/`1` and `off`/`no`/`false`/`0`. |
 | `intra` | `on`/`off` (off) | All-intra frames. |
-| `ecc_symbols` | 1–127 (32, or set by `compress`) | Reed-Solomon parity per codeword. |
-| `pbkdf2_iterations` | 1–10,000,000 (600000) | PBKDF2-HMAC-SHA256 work factor. |
+| `ecc_symbols` | 1–127 (4; see [`--ecc-symbols`](#encode-input-output) for other kinds of video) | Reed-Solomon parity per codeword. |
+| `pbkdf2_iterations` | 1–10,000,000 (none) | Use PBKDF2-HMAC-SHA256 with this work factor instead of Argon2id. |
 | `threads` | 0–256 (0) | Thread limit; 0 = automatic. |
 | `gpu` | `auto`, `off`, `amf`, `nvenc`, `qsv`, `vaapi`, `video-toolbox` (auto) | Hardware encoder choice. |
 | `optimise` | `off`, `smallest`, `fastest`, `balanced` (off) | Use the saved calibration, see above. |
 | `stealth_intensity` | 5–50 (25) | Stealth mode only: the data layer's outer luma level, see [Stealth mode](#stealth-mode). |
 | `stealth_block` | even 2–16 (4) | Stealth mode only: modulation block size in pixels. |
-| `stealth_dense` | `on`/`off` (off) | Stealth mode only: four modulation bits per block pair instead of two. |
+| `stealth_dense` | `on`/`off` (off) | Stealth mode only: the [dense layer](#the-dense-layer). |
+| `cells` | `on`/`off` (off) | Store cells that a video encoder compresses, like `--cells`. |
+| `online` | `on`/`off` (off) | Make videos that survive YouTube and other sites, like `--online`. |
+| `h264` | `on`/`off` (off) | With `online` or stealth mode: make H.264 instead of VP9, like `--h264`. |
+| `stealth_gaps` | `on`/`off` (off) | With `stealth_dense` and `h264`: leave every eighth frame without data, for a smaller video that flickers. |
 | `stealth_no_audio` | `on`/`off` (off) | Stealth mode only: leave the background's audio out of the output instead of muxing it as AAC. |
 
 Example:
@@ -263,17 +555,20 @@ optimise = balanced
 fps = 30
 ecc_symbols = 32
 gpu = auto
-pbkdf2_iterations = 600000
+# pbkdf2_iterations = 600000   # instead of Argon2id
 # chroma = on
 # intra = off
 # stealth_intensity = 40
 # stealth_dense = on
+# stealth_gaps = off
+# h264 = off
+# photos = off
 # stealth_no_audio = off
 ```
 
 The calibration database has its own file, `file2video-calibration.conf`, also in the working directory by default; move it with `--calibration <PATH>`. Neither file contains secrets.
 
-*Note on encryption:* encoding is password-protected by default (AES-256-GCM + PBKDF2) because the videos are designed to travel through YouTube and similar platforms. Pass `--no-password` to store the file unencrypted (SHA-256 integrity check only); there is deliberately no `password =` value in the configuration file, so passwords never end up on disk by accident. `pbkdf2_iterations` remains the tuning knob for the work factor. Everything else in the configuration file is optional.
+*Note on encryption:* encoding is password-protected by default (AES-256-GCM + Argon2id) because the videos may end up on platforms such as YouTube (made with [`--online`](#videos-for-youtube-and-other-sites)). Pass `--no-password` to store the file unencrypted (SHA-256 integrity check only); there is deliberately no `password =` value in the configuration file, so passwords never end up on disk by accident. `pbkdf2_iterations` replaces Argon2id by PBKDF2 with that many iterations. Everything else in the configuration file is optional.
 
 ## Diagnostics
 
@@ -287,11 +582,45 @@ FFmpeg: ffmpeg version N-118233-g... | hardware encoders: ["h264_amf", "h264_nve
 
 Virtual adapters are filtered from this list: mirrored USB displays, remote-desktop mirrors, and hypervisor graphics never appear as "GPU" (and never influence calibration or encoding).
 
-During long runs, progress lines show frames, percentage, throughput in MB/s, elapsed time and ETA:
+During long runs, progress lines show frames, percentage, speed in frames, megabytes and megabits per second, elapsed time and ETA:
 
 ```text
-Encode: 90000/353959 frames (25.4%) | 21.3 MB/s | elapsed 1m07s | eta 3m18s
+Encode: 90000/353959 frames (25.4%) | 1343 fps | 21.3 MB/s (178.7 Mbit/s) | elapsed 1m07s | eta 3m18s
 ```
+
+The speed is that of your file, without error correction. Encoding also shows how large the video is so far.
+
+`encode` and `decode` also show everything they know about the job, in groups: your file, the new video, the background video, the encryption and error correction, the computer and the result. This is a part of it:
+
+```text
+Your file:
+  Name: notes.zip
+  Size: 293.0 KB (300,000 bytes)
+  Stored as: the file itself, without compression
+New video:
+  Kind: stealth for websites, intensity 40, a new pattern every 14 frames
+  Picture: 1280x720, 30 fps
+  Frames: 1,120
+  Length: 37.3s
+Computer:
+  Runs on: CPU, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 threads (needs no GPU driver)
+  Encoder: libvpx-vp9 for the background, built in for the data
+Result:
+  Time: 6.1 s
+  Average speed: 48.0 KB/s (0.4 Mbit/s), 191 fps, 6.4x real time
+```
+
+Restoring shows how damaged the video was and how much of that can be repaired, also when it is too much:
+
+```text
+Damage and repairs:
+  Damage: 0.07% of the bits were wrong, 0.55% in the worst part; up to about 8% can be repaired
+  Repairs: no errors in 1,257 blocks
+```
+
+The window shows the same groups. While it works, it also has the current speed, the playing time so far and the expected size of the video. *Copy all details* copies everything as text when the job is done.
+
+With a GPU encoder there is also a `Driver:` line with the name and version of the driver. Restoring always uses FFmpeg's software decoder on the CPU, so it needs no GPU driver.
 
 If FFmpeg dies in the middle of an encode instead of cleanly failing (for example a broken-pipe message), the error now carries the last lines of FFmpeg's own stderr (`FFmpeg reported: …`), so the real cause is visible without rerunning with `FILE2VIDEO_DEBUG=1`.
 
@@ -307,20 +636,32 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 
 ## Size, duration and disk space
 
-- **Capacity:** each pixel of the video stores one cell with 4 bits (one of 16 brightness levels), so one frame carries 32,768 bytes at the standard 256×256 cell grid, of which about 28,600 are file data after error correction. That is roughly 860 KB per second of video. 1 MiB takes 37 frames (1.2 s); 1 GiB takes about 37,500 frames (21 minutes). With `--chroma` the U and V planes carry data too: +50% per frame (1.29 MB per second), so about a third fewer frames and a third faster in both directions at roughly the same MP4 size.
-- **MP4 size:** the video is stored at cell resolution (256×256 or larger, one cell per pixel) and only upscaled during playback for viewing, so the MP4 tracks the payload size. Compact mode encodes at capped quality (`--crf` is capped at 8, or 6 with `--intra`) because every cell must survive H.264 quantization intact; for random or compressed data — which H.264 cannot compress — expect roughly 1.7× the input (about 1.6× with `--intra`). Use `estimate` for the duration, not the file size; use `benchmark` to measure speed and size on your machine.
-- **File size limit:** a single file must be just under 64 GiB (the AES-GCM limit).
-- **Disk space:** `encode` stages the ciphertext in a temporary file in the output directory, because the format stores the authentication tag before the ciphertext. Budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it.
-- **Speed:** encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
+- **How the bytes are stored:** H.264 has a kind of block that contains its pixels as they are (I_PCM). A regular video consists of only those, so every byte of the file is one byte of the picture. Nothing has to be compressed or guessed, and any program that plays H.264 can read it. file2video writes and reads that MP4 file itself, without FFmpeg.
+- **Size and speed**, measured with 300 MB on four CPU cores without a password (40 MB for the cells):
+
+  | | Video size | Encoding | Decoding |
+  | --- | --- | --- | --- |
+  | Regular video | 1.02x the file | 400 MB/s | 460 MB/s |
+  | `--cells` (earlier versions) | 1.65x the file | 10 MB/s | 14 MB/s |
+
+- **Compression:** when a sample shows that the file can become at least 3% smaller, it is compressed first: with Zstandard, or for files up to 32 MB in stealth and online videos with the best of LZMA (XZ) and PPMd, which is 6 to 20% smaller. That takes a temporary file in the output directory. Archives, photos and videos are stored as they are. `--cells` never compresses, because older versions could not read that.
+- **Duration:** a frame is 256×256 pixels and carries about 96.7 KB of your file: 2.9 MB per second at 30 fps, so 1 GB takes 6 minutes. `estimate` tells the duration and the size.
+- **Cells:** with `--cells` each pixel stores 4 bits (one of 16 brightness levels), so a frame carries about 28,600 bytes of your file. With `--chroma` the color planes carry data too: +50% per frame.
+- **Older versions** of file2video cannot read a regular video of this version; use `--cells` for those. This version still reads all older videos.
+- **File size limit:** one video holds just under 64 GiB (the AES-GCM limit). [`--split`](#several-videos-and-continuing-a-job) stores larger files in several videos.
+- **Disk space:** a regular video is written directly. The other kinds stage the ciphertext in a temporary file in the output directory first; budget about the input size for that, plus the MP4 itself. `decode` stages the restored file in the output directory before publishing it. When there is clearly too little free space, the job stops before it starts.
+- **Speed:** a regular video is mostly limited by the disk. With `--cells`, encoding uses a hardware GPU encoder when one is available (see [GPU acceleration](#gpu-acceleration)); otherwise x264 at the default `faster` preset dominates encoding time. `--preset veryfast` is even faster at the cost of a different size/quality trade-off; verify the result with a round trip. Error correction runs in parallel and uses AVX2 on x86-64 when available, with a portable fallback.
 
 ## GPU acceleration
 
-`encode` uses the hardware H.264 encoder on your GPU by default. A small trial encode checks each candidate in order and the first working one is used; if none works, a notice is printed and the video is encoded on the CPU with `libx264` as before.
+The GPU is only used by the kinds of video that need an H.264 encoder. The pattern of a stealth video in VP9 is made by the processor. Measured with 4 threads, even a GPU that takes no time at all could make the default layer at most about twice as fast, `--stealth-dense` at most a fifth, and `--online` not at all, because FFmpeg makes the background in the meantime and the values still have to be written one after the other. With `--log`, the log says how much of the drawing is work that a GPU could do on your computer.
+
+Regular videos, `--online`, and the dense and robust stealth layers need no GPU. For `--cells` and block pairs, `encode` uses the hardware H.264 encoder on your GPU by default. A small trial encode checks each candidate in order and the first working one is used; if none works, a notice is printed and the video is encoded on the CPU with `libx264` as before.
 
 | System | Backends tried in order | Values for `--gpu` |
 | --- | --- | --- |
 | Windows | AMF (AMD), NVENC (NVIDIA), Quick Sync (Intel) | `amf`, `nvenc`, `qsv` |
-| Linux | VA-API (`/dev/dri/renderD128`), NVENC, Quick Sync | `vaapi`, `nvenc`, `qsv` |
+| Linux | VA-API (the best GPU that works), NVENC, Quick Sync | `vaapi`, `nvenc`, `qsv` |
 | macOS | VideoToolbox | `video-toolbox` |
 
 - Hybrid laptops: the detected GPUs are ranked per backend (discrete before integrated — any NVIDIA card, Intel Arc, or an AMD Radeon RX model beats an iGPU), and the best one is tried first regardless of the platform default order.
@@ -331,26 +672,54 @@ Passwords can only contain Latin-1 characters (for example ASCII and `é`). Othe
 - The GPU encoder is used for encoding only; decoding always runs on the CPU.
 - Only real hardware encodes: when several GPUs are visible, the tool always picks the fastest one (discrete over integrated) rather than the first.
 - `--crf` and `--preset` are translated per backend: constant QP on AMF and VA-API, `-cq` on NVENC, ICQ quality on Quick Sync, and a quality setting on VideoToolbox. The presets map to each encoder's speed levels.
-- Verify the result with a round trip (`encode`, then `decode`, then compare hashes), especially when you use non-default `--crf`, `--preset`, `--chroma`, `--intra` or `--compress` settings. Use `benchmark` to check which backend and modes actually work and how fast they are on your machine.
-- Troubleshooting: when every backend fails, each one prints its FFmpeg trial error (for example `AMF_NO_DLL` means the AMD Adrenalin driver is missing or too old). Update the GPU driver and run again; use `--gpu off` to encode on the CPU without diagnostics.
+- Verify the result (`encode --verify`), especially when you use non-default `--crf`, `--preset`, `--chroma`, `--intra` or `--compress` settings. Use `benchmark` to check which backend and modes actually work and how fast they are on your machine.
+- Troubleshooting: when every backend fails, each one prints its FFmpeg trial error (for example `AMF_NO_DLL` means the AMD Adrenalin driver is missing or too old). Run `file2video drivers`, or use `--gpu off` to encode on the CPU without diagnostics.
+- When a GPU fails in the middle of a video with `--gpu auto`, file2video starts again on the CPU.
+
+### GPU drivers
+
+Before every `encode`, file2video checks whether the GPUs can encode. When a better driver exists, it shows what it wants to install and asks for permission, in the terminal or in the window. Nothing is installed without a yes, and after a no it does not ask again; `file2video drivers` always checks again. Without anyone to ask, for example in a script, it prints the advice and encodes on the CPU.
+
+| System | What happens |
+| --- | --- |
+| Windows | Looks for a newer driver on Windows Update, at most once a week (immediately when a GPU has no driver), and installs it from there. NVIDIA, AMD and Intel sometimes have an even newer driver on their own site. |
+| Ubuntu | NVIDIA: `ubuntu-drivers install`. AMD and Intel: the VA-API packages. |
+| Debian, Fedora, Arch, Alpine, Void | AMD and Intel: the VA-API packages (on Fedora from [RPM Fusion](https://rpmfusion.org)). openSUSE: Intel only. |
+| Other Linux systems | Explains what is missing. NixOS and other systems with a fixed base manage drivers in their own configuration. |
+| macOS | Nothing: the driver is part of macOS. |
+
+On Linux it also notices when your account may not use the GPU, and offers to add you to the right group. For NVIDIA outside Ubuntu, follow your distribution's instructions: they depend on the kernel and on Secure Boot.
 
 ## Reliability and security
 
-- **Error correction:** Reed-Solomon (255 bytes per codeword) repairs up to half the parity count in corrupted bytes per codeword, which is 32 bytes at the default of 64. It repairs damaged pixels, not missing frames.
-- **The video is not a backup:** cropping, scaling, trimming, dropped frames or heavy re-encoding (for example by a video platform) can make recovery impossible. Keep the original file.
-- **Encryption (default, optional with `--no-password`):** AES-256-GCM with a key from PBKDF2-HMAC-SHA256 (600,000 iterations by default) and a random salt and nonce per file. The original filename is encrypted along with the data. A wrong password or a damaged video fails authentication, and no output is written.
-- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy.
-- **What is not hidden:** the video visibly shows cells with 16 grey brightness levels, and its length reveals the approximate file size.
+- **Error correction:** Reed-Solomon (255 bytes per codeword) repairs up to half the parity count in corrupted bytes per codeword, which is 2 bytes for a regular video, 16 with `--cells` and 24 for the robust stealth layer. It repairs damaged pixels, not missing frames.
+- **The video is not a backup:** cropping, scaling, trimming, dropped frames or another compression (for example by a video platform) make recovery impossible, except with [`--online`](#videos-for-youtube-and-other-sites). Keep the original file.
+- **Encryption (default, optional with `--no-password`):** AES-256-GCM with a random salt and nonce per video. The key comes from Argon2id (256 MB of memory, 3 passes, 4 lanes), which makes guessing passwords with graphics cards expensive. `--cells` and `--pbkdf2-iterations` use PBKDF2-HMAC-SHA256 instead, as older versions did; videos from those stay readable. The original filename is encrypted along with the data. A wrong password or a damaged video fails authentication, and no output is written.
+- **Without a password (`--no-password`):** anyone who downloads the video can read the file byte for byte; the stored SHA-256 checks integrity only, so decoding still refuses damaged videos but offers no secrecy. The data is scrambled with a public key, because x264 damages runs of equal bytes (programs, disk images) in cells beyond repair otherwise. Older versions cannot read these videos; videos from older versions still decode.
+- **What is not hidden:** a regular video visibly shows coloured noise, and its length reveals the approximate file size.
 
 ## Build from source
 
-You need a recent stable Rust toolchain (the version used by CI is pinned in [`ci.yml`](.github/workflows/ci.yml)) and FFmpeg with `libx264` for the tests.
+You need a recent stable Rust toolchain (the version used by CI is pinned in [`ci.yml`](.github/workflows/ci.yml)) and FFmpeg with `libx264` and `libvpx-vp9` for the tests.
 
 ```sh
 cargo build --release --locked      # binary: target/release/file2video
 cargo test --release --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+A program that you build like this has no FFmpeg inside. To put it in, on Linux or macOS (this needs `git`, `cmake`, `nasm`, `pkg-config` and, from `pip`, `meson`, `ninja` and `ziglang`):
+
+```sh
+scripts/build_ffmpeg.sh linux-x86_64 ffmpeg-build
+mkdir -p bundle
+python3 scripts/pack_ffmpeg.py linux-x86_64 ffmpeg-build bundle/ffmpeg.bundle
+FILE2VIDEO_FFMPEG=bundle/ffmpeg.bundle cargo build --release --locked
+```
+
+On ARM64, [`.cargo/config.toml`](.cargo/config.toml) turns on the hardware AES and GHASH code paths. Setting `RUSTFLAGS` yourself overrides that file, so repeat its `--cfg` flags if you do. ARM64 builds also need a C compiler (for the SHA-256 dependency).
+
+[`tests/damage.rs`](tests/damage.rs) compresses every kind of video more and more until it breaks, and fails when one survives less than before. On GitHub, the page of every run shows the result as a table.
 
 Optional error-correction throughput measurement:
 
@@ -362,7 +731,7 @@ CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 
 ## Releases
 
-- Every push to `main` that passes all platform builds publishes a release tagged `build-<commit>` with all five archives and their SHA-256 files. A rerun never creates a duplicate.
+- Every push to `main` that passes all platform builds publishes a release tagged `build-<commit>` with all six archives and their SHA-256 files. A rerun never creates a duplicate.
 - The [performance workflow](.github/workflows/performance.yml) measures encode/decode speed and MP4 size for several x264 presets and block sizes on Linux x64/ARM64, Windows x64 and macOS ARM64, and publishes the combined results as a workflow artifact plus a commit to the repository as `benchmark-workflow-results-<UTC timestamp>.csv` and `.md`. Run it from the Actions tab (with a custom payload size or preset list) or wait for the weekly scheduled run.
 - Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` publishes a numbered release.
-- Pull request builds are only available as temporary [Actions artifacts](https://github.com/VulcanoSoftware/file2video/actions/workflows/ci.yml).
+- Every pull request gets one comment with download links for all five platforms, built from its latest commit and updated after each push. Downloading requires a GitHub account; the builds expire after 30 days.

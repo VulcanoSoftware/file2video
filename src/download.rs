@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 type Source = (&'static str, &'static str);
 
@@ -26,29 +28,112 @@ pub fn cached() -> Option<PathBuf> {
     (fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg)).then_some(ffmpeg)
 }
 
-pub fn ffmpeg_works(path: &Path) -> bool {
-    Command::new(path)
-        .args(["-hide_banner", "-version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+type Answers = HashMap<(PathBuf, &'static str), Arc<str>>;
+
+fn answers() -> MutexGuard<'static, Answers> {
+    static ANSWERS: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+    ANSWERS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub fn has_hardware_encoders(path: &Path) -> bool {
-    Command::new(path)
-        .args(["-hide_banner", "-encoders"])
+/// Asks again from now on: a package manager may have replaced FFmpeg.
+#[cfg(target_os = "linux")]
+pub fn forget() {
+    answers().clear();
+}
+
+/// The output of an informational FFmpeg option such as `-version`. Every
+/// call used to start FFmpeg again (~40 ms each, several times per run), so
+/// successful answers are remembered; failures are retried because the binary
+/// may be installed in the meantime.
+pub fn query(ffmpeg: &Path, option: &'static str) -> Result<Arc<str>> {
+    let key = (ffmpeg.to_owned(), option);
+    if let Some(known) = answers().get(&key) {
+        return Ok(Arc::clone(known));
+    }
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", option])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map(|out| {
-            let list = String::from_utf8_lossy(&out.stdout);
-            HARDWARE_ENCODERS
-                .iter()
-                .any(|name| list.split_whitespace().any(|word| word == *name))
-        })
-        .unwrap_or(false)
+        .with_context(|| format!("could not run {}", ffmpeg.display()))?;
+    ensure!(
+        out.status.success(),
+        "FFmpeg {option} failed ({})",
+        out.status
+    );
+    let text: Arc<str> = String::from_utf8_lossy(&out.stdout).into();
+    answers().insert(key, Arc::clone(&text));
+    Ok(text)
+}
+
+pub fn ffmpeg_works(path: &Path) -> bool {
+    query(path, "-version").is_ok()
+}
+
+pub fn has_hardware_encoders(path: &Path) -> bool {
+    query(path, "-encoders").is_ok_and(|list| {
+        HARDWARE_ENCODERS
+            .iter()
+            .any(|name| list.split_whitespace().any(|word| word == *name))
+    })
+}
+
+/// Whether this FFmpeg can do everything. Some distributions leave out
+/// libx264 or ship FFmpeg without ffprobe. That one is next to it, unless
+/// somebody chose another.
+pub fn is_complete(ffmpeg: &Path, ffprobe: Option<&Path>, needs_gpu: bool) -> bool {
+    let ffprobe = ffprobe.map_or_else(
+        || ffmpeg.with_file_name(executable("ffprobe")),
+        Path::to_owned,
+    );
+    // Each of these takes a while to start, and all answers are remembered.
+    std::thread::scope(|scope| {
+        scope.spawn(|| query(ffmpeg, "-version"));
+        scope.spawn(|| query(&ffprobe, "-version"));
+        let _ = query(ffmpeg, "-encoders");
+    });
+    let has_x264 = query(ffmpeg, "-encoders")
+        .is_ok_and(|list| list.split_whitespace().any(|word| word == "libx264"));
+    has_x264 && ffmpeg_works(&ffprobe) && (!needs_gpu || knows_the_gpus(ffmpeg))
+}
+
+/// Whether the FFmpeg inside this program can use the GPUs in this computer.
+/// On Linux it knows only those of NVIDIA: the others need libraries that it
+/// cannot bring along.
+pub fn bundle_knows_the_gpus(ffmpeg: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let needed = crate::driver::encoders();
+        needed.is_empty()
+            || query(ffmpeg, "-encoders").is_ok_and(|list| {
+                needed
+                    .iter()
+                    .all(|name| list.split_whitespace().any(|word| word == *name))
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ffmpeg;
+        true
+    }
+}
+
+/// Has an encoder for every GPU in this computer.
+fn knows_the_gpus(ffmpeg: &Path) -> bool {
+    // Asking Windows for the GPUs is slow and changes nothing: only the
+    // builds of Linux distributions have some of the encoders.
+    #[cfg(target_os = "linux")]
+    {
+        let needed = crate::driver::encoders();
+        if !needed.is_empty() {
+            return query(ffmpeg, "-encoders").is_ok_and(|list| {
+                needed
+                    .iter()
+                    .all(|name| list.split_whitespace().any(|word| word == *name))
+            });
+        }
+    }
+    has_hardware_encoders(ffmpeg)
 }
 
 // Download a full FFmpeg build (ffmpeg + ffprobe, with every hardware H.264
@@ -57,14 +142,30 @@ pub fn has_hardware_encoders(path: &Path) -> bool {
 pub fn install() -> Result<PathBuf> {
     let cache = cache_dir();
     let ffmpeg = cache.join(executable("ffmpeg"));
-    if fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg) {
+    let ffprobe = cache.join(executable("ffprobe"));
+    if is_installed(&ffmpeg, &ffprobe) {
         return Ok(ffmpeg);
     }
     eprintln!(
         "FFmpeg was not found or lacks GPU encoders; downloading a full build to {}.",
         cache.display()
     );
-    fs::create_dir_all(&cache).with_context(|| {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::{Need, has_program, offer, runs_downloads};
+        ensure!(
+            runs_downloads(),
+            "the FFmpeg download does not run on this system"
+        );
+        let can_fetch = has_program("curl") || has_program("wget");
+        if !(can_fetch && has_program("tar") && has_program("xz")) {
+            offer(
+                &Need::Download,
+                "Downloading FFmpeg needs curl, tar and xz.",
+            );
+        }
+    }
+    make_folder(&cache).with_context(|| {
         format!(
             "could not create the FFmpeg cache directory {}",
             cache.display()
@@ -80,28 +181,66 @@ pub fn install() -> Result<PathBuf> {
         unpack(&archive, &extract)?;
         let _ = fs::remove_file(&archive);
     }
-    publish(&find_binary(&extract, &executable("ffmpeg"))?, &ffmpeg)?;
-    publish(
-        &find_binary(&extract, &executable("ffprobe"))?,
-        &cache.join(executable("ffprobe")),
-    )?;
+    let found = ["ffmpeg", "ffprobe"].map(|name| find_binary(&extract, &executable(name)));
+    let [new_ffmpeg, new_ffprobe] = found;
+    let (new_ffmpeg, new_ffprobe) = (new_ffmpeg?, new_ffprobe?);
+    // Other commands look for ffmpeg, so that one comes last.
+    publish(&new_ffprobe, &ffprobe)?;
+    publish(&new_ffmpeg, &ffmpeg)?;
     ensure!(
-        ffmpeg_works(&ffmpeg),
+        is_installed(&ffmpeg, &ffprobe),
         "the downloaded FFmpeg binary does not run"
     );
     eprintln!("Installed FFmpeg in {}.", cache.display());
     Ok(ffmpeg)
 }
 
+/// An installation that was stopped halfway does not count.
+fn is_installed(ffmpeg: &Path, ffprobe: &Path) -> bool {
+    [ffmpeg, ffprobe]
+        .iter()
+        .all(|path| fs::metadata(path).is_ok() && ffmpeg_works(path))
+}
+
 fn fetch(url: &str, destination: &Path) -> Result<()> {
-    let status = Command::new("curl")
-        .args(["-fL", "--connect-timeout", "15", "--retry", "3", "-o"])
+    let quiet = crate::worker::active();
+    let mut curl = Command::new("curl");
+    if quiet {
+        curl.arg("-sS");
+    }
+    curl.args(["-fL", "--connect-timeout", "15", "--retry", "3", "-o"])
         .arg(destination)
         .arg(url)
-        .status()
-        .context(
-            "downloading FFmpeg needs curl; install curl or install FFmpeg manually (see README)",
-        )?;
+        .stdin(Stdio::null());
+    crate::log::command(&curl);
+    // Many small Linux systems have only wget.
+    let mut child = curl
+        .spawn()
+        .or_else(|_| {
+            let mut wget = Command::new("wget");
+            if quiet {
+                wget.arg("-q");
+            }
+            wget.arg("-O")
+                .arg(destination)
+                .arg(url)
+                .stdin(Stdio::null())
+                .spawn()
+        })
+        .context("downloading FFmpeg needs curl or wget")?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Err(error) = crate::worker::check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        let bytes = fs::metadata(destination).map_or(0, |file| file.len());
+        crate::worker::send("download", &[&bytes]);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     ensure!(status.success(), "could not download {url}");
     Ok(())
 }
@@ -154,7 +293,7 @@ fn find_binary(root: &Path, name: &str) -> Result<PathBuf> {
     found.with_context(|| format!("no {name} binary found in the downloaded archives"))
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FILE2VIDEO_CACHE") {
         return PathBuf::from(dir);
     }
@@ -173,7 +312,17 @@ fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("file2video")
 }
 
-fn executable(name: &str) -> String {
+/// Makes a folder of the cache. Also where new folders are open to a group,
+/// nobody else may replace what is in it.
+pub fn make_folder(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+    builder.create(path)
+}
+
+pub fn executable(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -208,6 +357,33 @@ mod tests {
             assert!(!name.is_empty() && !name.starts_with('.'), "{name}");
             assert!(!list.iter().any(|(u, n)| n == name && *u != *url));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn half_an_installation_does_not_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ["ffmpeg", "ffprobe"].map(|name| temp.path().join(name));
+        for (path, complete) in paths.iter().zip([false, true]) {
+            std::fs::write(path, "#!/bin/sh\necho version\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(super::is_installed(&paths[0], &paths[1]), complete);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_ffprobe_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let [ffmpeg, other] = ["ffmpeg", "other"].map(|name| temp.path().join(name));
+        for path in [&ffmpeg, &other] {
+            std::fs::write(path, "#!/bin/sh\necho libx264\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(super::is_complete(&ffmpeg, Some(&other), false));
+        assert!(!super::is_complete(&ffmpeg, None, false));
     }
 
     #[test]

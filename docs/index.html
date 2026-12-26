@@ -185,13 +185,13 @@ fps = 30
       </div>
       <div>
         <label for="ecc_symbols"><b>ecc_symbols</b> — Reed-Solomon parity per codeword (1–127)</label>
-        <input type="number" id="ecc_symbols" placeholder="32" min="1" max="127" step="1">
+        <input type="number" id="ecc_symbols" placeholder="automatic" min="1" max="127" step="1">
       </div>
     </div>
     <div class="row">
       <div>
-        <label for="pbkdf2_iterations"><b>pbkdf2_iterations</b> — PBKDF2-HMAC-SHA256 rounds (min 600000 recommended)</label>
-        <input type="number" id="pbkdf2_iterations" placeholder="600000" min="1" step="1">
+        <label for="pbkdf2_iterations"><b>pbkdf2_iterations</b> — use PBKDF2 with this many rounds instead of Argon2id (600000 or more recommended)</label>
+        <input type="number" id="pbkdf2_iterations" placeholder="Argon2id" min="1" step="1">
       </div>
       <div>
         <label for="threads"><b>threads</b> — thread limit, 0 = automatic</label>
@@ -213,9 +213,36 @@ fps = 30
         <input type="number" id="stealth_block" placeholder="4" min="2" max="16" step="2">
       </div>
     </div>
+    <div>
+      <label for="photos"><b>photos</b> — make JPEG photos about 20% smaller, which takes time (never with cells)</label>
+      <select id="photos">
+        <option value="">yes (default)</option>
+        <option value="off">off</option>
+      </select>
+    </div>
+    <div>
+      <label for="cells"><b>cells</b> — store cells that a video encoder compresses, which older versions can read; about 1.65 times the size of the file instead of 1.02, and slower. Setting crf, preset, compress, chroma, intra or a GPU implies this, unless it is off</label>
+      <select id="cells">
+        <option value="">automatic</option>
+        <option value="on">on</option>
+        <option value="off">off</option>
+      </select>
+    </div>
+    <div class="check">
+      <input type="checkbox" id="online">
+      <span><b>online</b> — videos that survive YouTube and other sites that compress them again; holds much less per second, with or without a background</span>
+    </div>
+    <div class="check">
+      <input type="checkbox" id="h264">
+      <span><b>h264</b> — make H.264 instead of VP9 with online or stealth: also plays on iPhones and in QuickTime, but about twice as large. Setting crf, preset or a GPU implies this</span>
+    </div>
     <div class="check">
       <input type="checkbox" id="stealth_dense">
-      <span><b>stealth_dense</b> — double the stealth data rate: sixteen modulation levels (four bits per block pair) instead of four; pair with intensity 40+ for aggressive platforms such as YouTube</span>
+      <span><b>stealth_dense</b> — a smaller and faster stealth video, 10 to 20% larger than the file, for videos that are not compressed again (so not for YouTube or chat apps)</span>
+    </div>
+    <div class="check">
+      <input type="checkbox" id="stealth_gaps">
+      <span><b>stealth_gaps</b> — with stealth_dense and h264: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
     </div>
     <div class="check">
       <input type="checkbox" id="stealth_no_audio">
@@ -248,11 +275,11 @@ fps = 30
     </div>
     <div class="note">
       <b>Encryption.</b> Video files are encrypted with a password (AES-GCM +
-      PBKDF2) unless you encode with <b>--no-password</b>; the videos travel
+      Argon2id) unless you encode with <b>--no-password</b>; the videos travel
       through YouTube and other platforms and should stay private. There is deliberately
       no <b>password =</b> value in this file, so passwords never end up on disk by
-      accident. Tuning the work factor with <b>pbkdf2_iterations</b> is the supported
-      way to make encoding cheaper or stronger.
+      accident. <b>pbkdf2_iterations</b> replaces
+      Argon2id by PBKDF2 with that many rounds.
     </div>
   </section>
 
@@ -282,23 +309,13 @@ fps = 30
         in the advice panel and you can still tune every argument yourself below. None of the files you
         pick here leave your browser &#8212; all estimation is client-side JavaScript.</p>
       <div class="slider-row">
-        <label for="b-priority-size"><b>Small file size</b></label>
-        <input type="range" id="b-priority-size" min="0" max="10" step="1" value="5">
-        <output id="b-priority-size-out">5</output>
-      </div>
-      <div class="slider-row">
-        <label for="b-priority-speed"><b>Fast encode + decode</b></label>
-        <input type="range" id="b-priority-speed" min="0" max="10" step="1" value="5">
-        <output id="b-priority-speed-out">5</output>
-      </div>
-      <div class="slider-row">
         <label for="b-priority-robust"><b>Re-encode / error robustness</b></label>
         <input type="range" id="b-priority-robust" min="0" max="10" step="1" value="5">
         <output id="b-priority-robust-out">5</output>
       </div>
       <label for="b-stealth-toggle"><b>Stealth mode &#8212; hide the file in a background video?</b></label>
       <select id="b-stealth-toggle">
-        <option value="off">no &#8212; regular cell format (smallest, most robust)</option>
+        <option value="off">no &#8212; regular video (smallest and fastest)</option>
         <option value="on">yes &#8212; stealth layer over a background video</option>
       </select>
       <p class="hint">Stealth camouflages the data as faint luma noise over footage you provide, but the
@@ -314,7 +331,7 @@ fps = 30
           <input type="number" id="b-source-size" placeholder="1073741824" min="1" step="1">
         </div>
         <div>
-          <label for="b-source-name"><b>or source file name</b></label>
+          <label for="b-source-name"><b>or the name of a file or folder</b></label>
           <input type="text" id="b-source-name" placeholder="movie.mkv" maxlength="4096">
         </div>
       </div>
@@ -336,7 +353,9 @@ fps = 30
       <h2 style="margin-top:1.6rem">Estimated result</h2>
       <dl class="estimate" id="b-estimate"></dl>
       <p class="hint">Lengths, frames, durations and the Reed-Solomon bookkeeping are computed exactly
-        like the Rust encoder does it. The MP4 file size is a measurement-based estimate, not a
+        like the Rust encoder does it, for a file that is not compressed. Text and other files that
+        become at least 3% smaller are compressed first, so they give a shorter video, except in
+        cells: with <code>--cells</code> or an option that implies it, such as <code>--crf</code>. The MP4 file size is a measurement-based estimate, not a
         promise: hardware encoders differ; budget &#177;25&#37;.</p>
       <div class="note" id="b-warnings"></div>
     </section>
@@ -365,6 +384,10 @@ fps = 30
             <input type="number" id="b-fps" placeholder="30" min="1" max="60" step="1">
           </div>
           <div class="check">
+            <input type="checkbox" id="b-cells">
+            <span><b>--cells</b> &#8212; compress cells with a video encoder, for older versions: 1.65&#215; the file instead of 1.02&#215; and slower. --crf, --preset, --compress, --chroma, --intra and a GPU imply this</span>
+          </div>
+          <div class="check">
             <input type="checkbox" id="b-chroma">
             <span><b>--chroma</b> &#8212; also use the U/V planes: +50&#37; capacity per frame, ~33&#37; fewer frames, same MP4 size</span>
           </div>
@@ -387,7 +410,7 @@ fps = 30
             </select>
           </div>
           <div>
-            <label for="b-crf"><b>--crf</b> &#8212; x264 quality; cell format caps at 8, stealth defaults 18</label>
+            <label for="b-crf"><b>--crf</b> &#8212; x264 quality; cell format caps at 8, stealth defaults to at most 18 (lower for dense or faint layers)</label>
             <input type="number" id="b-crf" placeholder="8" min="0" max="51" step="1">
           </div>
           <div>
@@ -401,7 +424,39 @@ fps = 30
           </div>
           <div>
             <label for="b-ecc"><b>--ecc-symbols</b> &#8212; Reed-Solomon parity per 255-byte codeword (1&#8211127)</label>
-            <input type="number" id="b-ecc" placeholder="32" min="1" max="127" step="1">
+            <input type="number" id="b-ecc" placeholder="4" min="1" max="127" step="1">
+          </div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Large files</legend>
+        <div class="flags">
+          <div>
+            <label for="b-split"><b>--split</b> &#8212; spread the file over several videos; the same command continues after an interruption</label>
+            <select id="b-split">
+              <option value="">one video</option>
+              <option value="youtube">as much as YouTube accepts (with --online)</option>
+              <option value="500MB">500 MB per video</option>
+              <option value="1GB">1 GB per video</option>
+              <option value="4GB">4 GB per video</option>
+              <option value="10GB">10 GB per video</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-missing"><b>--missing</b> &#8212; only to continue a job with --split when videos that it made earlier are gone</label>
+            <select id="b-missing">
+              <option value="">nothing is gone</option>
+              <option value="moved">I moved them</option>
+              <option value="again">they are lost, make them again</option>
+            </select>
+          </div>
+          <div class="check">
+            <input type="checkbox" id="b-verify">
+            <span><b>--verify</b> &#8212; read the video back and compare it with the file, so that the file can be deleted safely</span>
+          </div>
+          <div class="check">
+            <input type="checkbox" id="b-photos">
+            <span><b>--photos false</b> &#8212; do not make JPEG photos about 20% smaller, which takes time (never with --cells)</span>
           </div>
         </div>
       </fieldset>
@@ -421,9 +476,20 @@ fps = 30
             <input type="text" id="b-password-file" placeholder="C:\secrets\pass.txt">
           </div>
           <div>
-            <label for="b-pbkdf2"><b>--pbkdf2-iterations</b> &#8212; KDF rounds (default 600000)</label>
-            <input type="number" id="b-pbkdf2" placeholder="600000" min="1" step="1">
+            <label for="b-pbkdf2"><b>--pbkdf2-iterations</b> &#8212; PBKDF2 with this many rounds instead of Argon2id</label>
+            <input type="number" id="b-pbkdf2" placeholder="Argon2id" min="1" step="1">
           </div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Websites</legend>
+        <div class="check">
+          <input type="checkbox" id="b-online">
+          <span><b>--online</b> &#8212; survives YouTube and other sites that compress videos again; holds much less per second</span>
+        </div>
+        <div class="check">
+          <input type="checkbox" id="b-h264">
+          <span><b>--h264</b> &#8212; with --online or --stealth: also plays on iPhones and in QuickTime, but about twice as large as the VP9 of the default. --crf, --preset and a GPU imply this</span>
         </div>
       </fieldset>
       <fieldset>
@@ -431,12 +497,12 @@ fps = 30
         <div class="flags">
           <div>
             <label for="b-stealth"><b>--stealth</b> &#8212; background video path</label>
-            <input type="text" id="b-stealth" placeholder="background.mp4" disabled>
+            <input type="text" id="b-stealth" placeholder="background.mp4, or fire, rain, snow, aurora" disabled>
           </div>
           <div>
-            <label for="b-stealth-block"><b>--stealth-block</b> &#8212; modulation block in px (even, 2&#821116)</label>
+            <label for="b-stealth-block"><b>--stealth-block</b> &#8212; use the older layer of block pairs, block in px (even, 2&#821116)</label>
             <select id="b-stealth-block" disabled>
-              <option value="">(default: 4)</option>
+              <option value="">(default: none)</option>
               <option>2</option><option>4</option><option>6</option><option>8</option>
               <option>10</option><option>12</option><option>14</option><option>16</option>
             </select>
@@ -447,7 +513,11 @@ fps = 30
           </div>
           <div class="check">
             <input type="checkbox" id="b-stealth-dense" disabled>
-            <span><b>--stealth-dense</b> &#8212; 16 levels (4 bits per pair) instead of 4: double the data rate, pair with intensity 40+</span>
+            <span><b>--stealth-dense</b> &#8212; smaller and faster, 10 to 20% larger than the file, but does not survive another compression; leave --stealth-block empty</span>
+          </div>
+          <div class="check">
+            <input type="checkbox" id="b-stealth-gaps" disabled>
+            <span><b>--stealth-gaps</b> &#8212; with --stealth-dense and --h264: leave every eighth frame without data; usually smaller over a calm background, but the noise flickers</span>
           </div>
           <div class="check">
             <input type="checkbox" id="b-stealth-no-audio" disabled>
@@ -475,13 +545,19 @@ fps = 30
             <input type="number" id="b-threads" placeholder="0" min="0" max="256" step="1">
           </div>
           <div>
-            <label for="b-optimise"><b>--optimise</b> &#8212; pick the best measured encoding (cell format only)</label>
+            <label for="b-optimise"><b>--optimise</b> &#8212; pick the best measured encoding</label>
             <select id="b-optimise">
               <option value="">(default: off)</option>
               <option value="smallest">smallest &#8214; minimum video file size</option>
               <option value="fastest">fastest &#8214; minimum encode+decode time</option>
               <option value="balanced">balanced &#8214; best combination of both</option>
             </select>
+          </div>
+          <div>
+            <label><input type="checkbox" id="b-log"> <b>--log</b> &#8212; also write everything to file2video-log.txt</label>
+          </div>
+          <div>
+            <label><input type="checkbox" id="b-gentle"> <b>--gentle</b> &#8212; leave most of the computer to other programs (slower)</label>
           </div>
         </div>
       </fieldset>
@@ -504,7 +580,7 @@ fps = 30
 <script>
   const FIELDS = ["width", "height", "block_size", "fps", "compress", "crf", "preset",
     "ecc_symbols", "pbkdf2_iterations", "threads", "chroma", "intra", "gpu", "optimise",
-    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_no_audio"];
+    "stealth_intensity", "stealth_block", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264", "cells", "photos"];
 
   const el = (id) => document.getElementById(id);
 
@@ -569,8 +645,10 @@ fps = 30
   // ---- Import ----------------------------------------------------------------
   // Checkboxes are emitted as bare `on` values when checked and omitted when
   // not, and selects encode the defaults as `auto`/`off` vs an empty value.
-  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_no_audio"];
+  const CHECKBOX_FIELDS = ["chroma", "intra", "stealth_dense", "stealth_gaps", "stealth_no_audio", "online", "h264"];
   const SELECT_ALIASES = {
+    cells: { on: "on", yes: "on", true: "on", 1: "on", off: "off", no: "off", false: "off", 0: "off" },
+    photos: { on: "", yes: "", true: "", 1: "", off: "off", no: "off", false: "off", 0: "off" },
     gpu: { auto: "", off: "off", amf: "amf", nvenc: "nvenc", qsv: "qsv", vaapi: "vaapi", "video-toolbox": "video-toolbox" },
     optimise: { off: "", smallest: "smallest", fastest: "fastest", balanced: "balanced" },
     compress: { light: "light", medium: "medium", high: "high" },
@@ -597,8 +675,10 @@ fps = 30
       const key = line.slice(0, eq).trim().toLowerCase();
       const value = line.slice(eq + 1).trim();
       if (!value) return;
-      if (SELECT_ALIASES[key]) {
-        const mapped = SELECT_ALIASES[key][value.toLowerCase()];
+      if (Object.hasOwn(SELECT_ALIASES, key)) {
+        const table = SELECT_ALIASES[key];
+        const alias = value.toLowerCase();
+        const mapped = Object.hasOwn(table, alias) ? table[alias] : undefined;
         if (mapped === undefined) {
           problems.push(key + " = " + value);
         } else {
