@@ -1,0 +1,217 @@
+//! The channel between the window and the process that does the work.
+//!
+//! The window runs every job as `file2video encode/decode ...` with
+//! `FILE2VIDEO_WORKER` set. The first line on the worker's stdin is the
+//! password (so it never shows up in a process list); closing stdin cancels
+//! the job, also when the window crashes. Later lines answer questions
+//! (`yes` or `no`), or are `pause` and `continue`. The worker reports on stderr with
+//! tab-separated lines that start with `@`. Without the variable all of this
+//! is inactive.
+
+use anyhow::{Context, Result};
+use std::io::{self, BufRead};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const VARIABLE: &str = "FILE2VIDEO_WORKER";
+const CANCELLED: &str = "cancelled";
+
+static PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
+static STOP: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static MEASURING: AtomicBool = AtomicBool::new(false);
+static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
+
+fn answer() -> MutexGuard<'static, Option<bool>> {
+    ANSWER.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Shows a question in the window and waits for the answer.
+pub fn ask(title: &str, detail: &str) -> bool {
+    *answer() = None;
+    send("ask", &[&title, &detail]);
+    loop {
+        if cancelled() {
+            return false;
+        }
+        if let Some(answer) = answer().take() {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Starts listening to the window when this process is its worker.
+pub fn attach() -> Result<()> {
+    if std::env::var_os(VARIABLE).is_none() {
+        return Ok(());
+    }
+    let mut line = Zeroizing::new(String::new());
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("could not read from the window")?;
+    let length = line.trim_end_matches(['\r', '\n']).len();
+    line.truncate(length);
+    let _ = PASSWORD.set(line);
+    std::thread::spawn(|| {
+        let mut paused = None;
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            match line.as_str() {
+                "pause" => {
+                    paused.get_or_insert_with(Instant::now);
+                    PAUSED.store(true, Ordering::Relaxed);
+                }
+                "continue" => {
+                    if let Some(since) = paused.take() {
+                        crate::details::pause(since);
+                    }
+                    PAUSED.store(false, Ordering::Relaxed);
+                }
+                line => *answer() = Some(line == "yes"),
+            }
+        }
+        STOP.store(true, Ordering::Relaxed);
+        PAUSED.store(false, Ordering::Relaxed);
+    });
+    Ok(())
+}
+
+pub fn active() -> bool {
+    PASSWORD.get().is_some()
+}
+
+/// The password typed in the window; empty when none was given.
+pub fn password() -> Option<&'static str> {
+    PASSWORD.get().map(|password| password.as_str())
+}
+
+pub fn cancelled() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+/// Fails once the job is cancelled. Long loops call this, so that the normal
+/// error path stops FFmpeg and removes temporary files. During a pause they
+/// wait here, and FFmpeg waits for them.
+pub fn check() -> io::Result<()> {
+    while PAUSED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if cancelled() {
+        // Not `Interrupted`: `read_exact` would silently try again.
+        return Err(io::Error::other(CANCELLED));
+    }
+    Ok(())
+}
+
+/// Keeps a field on one line and free of tabs, which separate the fields.
+fn escape(field: &str) -> String {
+    field
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Undoes `escape`.
+pub fn unescape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut letters = field.chars();
+    while let Some(letter) = letters.next() {
+        out.push(match letter {
+            '\\' => match letters.next() {
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some(other) => other,
+                None => letter,
+            },
+            _ => letter,
+        });
+    }
+    out
+}
+
+pub fn send(kind: &str, fields: &[&dyn std::fmt::Display]) {
+    if active() {
+        let mut line = format!("@{kind}");
+        for field in fields {
+            line.push('\t');
+            line.push_str(&escape(&field.to_string()));
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// Whether trial encodes are running.
+pub fn measuring() -> bool {
+    MEASURING.load(Ordering::Relaxed)
+}
+
+/// Frame progress of the job itself, not of trial encodes.
+pub fn progress(frame: u64, frames: u64) {
+    if !measuring() {
+        send("progress", &[&frame, &frames]);
+    }
+}
+
+/// How many bytes of the job are ready.
+pub fn ready(bytes: u64) {
+    if !measuring() {
+        send("bytes", &[&bytes]);
+    }
+}
+
+/// The numbers of the running job; they replace the earlier ones.
+pub fn live(rows: &[(&'static str, String)]) {
+    if !measuring() {
+        let fields: Vec<&dyn std::fmt::Display> = rows
+            .iter()
+            .flat_map(|(name, value)| [name as &dyn std::fmt::Display, value])
+            .collect();
+        send("live", &fields);
+    }
+}
+
+/// Marks everything until it is dropped as trial encodes.
+pub struct Measuring;
+
+impl Measuring {
+    pub fn start() -> Measuring {
+        MEASURING.store(true, Ordering::Relaxed);
+        Measuring
+    }
+
+    pub fn step(&self, step: usize, steps: usize) {
+        send("measure", &[&step, &steps]);
+    }
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        MEASURING.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_survive_any_text() {
+        for text in [
+            "/tmp/a\tb/video.mp4",
+            "one\ntwo\r\n",
+            "C:\\temp\\new\\",
+            "\\\\t",
+            "",
+        ] {
+            let escaped = escape(text);
+            assert!(!escaped.contains(['\t', '\n', '\r']));
+            assert_eq!(unescape(&escaped), text);
+        }
+    }
+}

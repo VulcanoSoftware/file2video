@@ -20,17 +20,20 @@ def main(platform):
     dist = Path("dist")
     dist.mkdir(exist_ok=True)
     root = f"file2video-{version}-{platform}"
-    files = (binary, Path("README.md"))
+    files = {file: file.name for file in (binary, Path("README.md"))}
+    if bundle := os.environ.get("FILE2VIDEO_FFMPEG"):
+        # Whoever gets FFmpeg must also get its license.
+        files[Path(bundle).with_name("LICENSE")] = "FFMPEG-LICENSE.txt"
     if windows:
         archive = dist / f"{root}.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
-            for file in files:
-                package.write(file, f"{root}/{file.name}")
+            for file, name in files.items():
+                package.write(file, f"{root}/{name}")
     else:
         archive = dist / f"{root}.tar.gz"
         with tarfile.open(archive, "w:gz") as package:
-            for file in files:
-                package.add(file, arcname=f"{root}/{file.name}")
+            for file, name in files.items():
+                package.add(file, arcname=f"{root}/{name}")
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_name(archive.name + ".sha256").write_text(
         f"{checksum}  {archive.name}\n", encoding="ascii", newline="\n"

@@ -27,31 +27,40 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
-          if (( RUN_ATTEMPT >= 3 )); then
-            echo "Run is already on attempt $RUN_ATTEMPT of 3; not retrying again"
+          if (( RUN_ATTEMPT >= 6 )); then
+            echo "Run is already on attempt $RUN_ATTEMPT of 6; not retrying again"
             echo "retry=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # A rerun covers all failed jobs, so one real failure is a reason to
+          # leave the whole run alone.
           retry=false
           while read -r job_id; do
             [[ -z "$job_id" ]] && continue
             if gh api "repos/{owner}/{repo}/check-runs/$job_id/annotations" \
                  --jq '.[].message' | grep -qi 'was not acquired by'; then
               retry=true
+            else
+              echo "Job $job_id failed for another reason"
+              retry=false
               break
             fi
-          done < <(gh run view "$RUN_ID" --json jobs \
+          done < <(gh run view "$RUN_ID" --attempt "$RUN_ATTEMPT" --json jobs \
             --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .databaseId')
           if [[ "$retry" == "true" ]]; then
-            echo "Found jobs that failed to acquire a hosted runner"
+            echo "All failed jobs are jobs that failed to acquire a hosted runner"
           else
-            echo "No runner acquisition failures found; real failures are not retried"
+            echo "Not only runner acquisition failures; real failures are not retried"
           fi
           echo "retry=$retry" >> "$GITHUB_OUTPUT"
 
       - name: Wait for runner capacity
         if: steps.detect.outputs.retry == 'true'
-        run: sleep 300
+        env:
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        # A shortage can last for hours, so wait longer after every attempt.
+        run: |
+          sleep "$(( RUN_ATTEMPT < 3 ? RUN_ATTEMPT * 300 : 900 ))"
 
       - name: Re-run failed jobs
         if: steps.detect.outputs.retry == 'true'
@@ -59,4 +68,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: gh run rerun "$RUN_ID" --failed
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        # Somebody can have started a new attempt during the wait.
+        run: |
+          for pause in 0 10 30 60 120; do
+            sleep "$pause"
+            current=$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID" --jq .run_attempt) && break
+            current=unknown
+          done
+          if [[ "$current" == unknown ]]; then
+            echo "::error::GitHub does not tell the current attempt; re-run the failed jobs by hand"
+            exit 1
+          fi
+          if [[ "$current" != "$RUN_ATTEMPT" ]]; then
+            echo "The run is on attempt $current already; this was about attempt $RUN_ATTEMPT"
+            exit 0
+          fi
+          gh run rerun "$RUN_ID" --failed

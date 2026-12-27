@@ -1,3 +1,5 @@
 /target/
 /dist/
+/bundle/
 __pycache__/
+/ffmpeg-build/
