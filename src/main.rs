@@ -43,6 +43,7 @@ mod preview;
 mod report;
 mod rights;
 mod scenery;
+mod sections;
 mod space;
 mod stealth;
 mod turn;
@@ -2436,24 +2437,46 @@ fn decode_online(
         ),
         usize::from(header.parity),
     );
+    // Only the start is needed to say what is in it.
+    let whole = !matches!(job.goal, Goal::Describe | Goal::Look { .. });
+    let plan = whole.then(|| online::Plan::new(tools, input, &header));
+    if let Some(plan) = plan.flatten() {
+        let mut reader = online::Reader::sections(plan, header);
+        let restored = restore_online(&mut reader, &header, job);
+        // The times in a strange video may be wrong. Reading it from start to
+        // end does not need them.
+        if restored.is_ok() || reader.broken() == 0 || worker::cancelled() {
+            let restored = restored?;
+            drop(reader);
+            return job.keep(restored);
+        }
+        eprintln!("Trying again, from start to end...");
+    }
     let size = (header.width, header.height);
-    let every = if tools.repeats(input, header.hold) {
-        header.hold
-    } else {
-        1
-    };
-    let mut process = tools.decode_scaled(input, size, None, every)?;
+    let every = online::every(tools, input, &header);
+    let mut process = tools.decode_scaled(input, size, video::Take::Every(every))?;
     let pipe = process
         .child
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
     let mut reader = online::Reader::new(video::Prefetch::new(pipe), header, every);
+    let restored = restore_online(&mut reader, &header, job)?;
+    drop(reader);
+    drop(process);
+    job.keep(restored)
+}
+
+fn restore_online(
+    reader: &mut online::Reader,
+    header: &online::Header,
+    job: &Restoring,
+) -> Result<(Option<NamedTempFile>, Restored)> {
     let parity = usize::from(header.parity);
     let codec = ecc::Codec::new(parity);
     let restored = (|| {
         let plain = u64::from(header.words) * (255 - parity) as u64;
-        let mut stream = codec.reader(&mut reader, plain);
+        let mut stream = codec.reader(&mut *reader, plain);
         let mut ecc_header = [0; ECC_SIZE];
         stream.read_exact(&mut ecc_header)?;
         let layout = Layout::parse(&ecc_header, parity, header.protected(), true)?;
@@ -2466,10 +2489,7 @@ fn decode_online(
             reader.broken()
         );
     }
-    let restored = restored?;
-    drop(reader);
-    drop(process);
-    job.keep(restored)
+    restored
 }
 
 fn cells_text(bits: u8, chroma: bool) -> String {

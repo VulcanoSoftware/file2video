@@ -2,6 +2,7 @@ use crate::format::{
     BLOCK_SIZES, Grid, TRANSPORT_SIZE, filler, parse_transport, resembles_transport,
     validate_resolution,
 };
+use crate::sections::Section;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use std::ffi::OsStr;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // A higher CRF erases whole single-pixel luma levels per frame; crf 8 keeps
 // the residual cell noise far below the Reed-Solomon correction budget of
@@ -307,6 +308,17 @@ pub struct Tools {
     pub gpu: Gpu,
 }
 
+/// Which frames of a video FFmpeg should give.
+#[derive(Clone, Copy)]
+pub enum Take {
+    /// So many from the start.
+    First(usize),
+    /// One of this many.
+    Every(u8),
+    /// One of this many in a section.
+    Section(Section, u8),
+}
+
 impl Tools {
     fn probe_path(&self) -> PathBuf {
         self.ffprobe.clone().unwrap_or_else(|| {
@@ -347,6 +359,64 @@ impl Tools {
             && (0..)
                 .zip(sizes)
                 .all(|(at, size)| (size == "1") == (at % usize::from(hold) != 0))
+    }
+
+    /// Divides a video of `seconds` in sections that can be read apart from
+    /// each other. `None` when that is not possible, or takes too long.
+    pub fn sections(&self, input: &Path, seconds: f64) -> Option<Vec<Section>> {
+        // Windows allows about 32,000 characters.
+        const TOGETHER: usize = 1000;
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let started = Instant::now();
+        let count = (seconds / Section::SECONDS).ceil() as usize;
+        let mut keyframes = Vec::new();
+        for first in (0..count).step_by(TOGETHER) {
+            // One packet at every place: FFmpeg goes to the keyframe before it.
+            let places: Vec<String> = (first..count.min(first + TOGETHER))
+                .map(|at| format!("{}%+#1", at as f64 * Section::SECONDS))
+                .collect();
+            let mut command = Command::new(self.probe_path());
+            command
+                .args(["-v", "error", "-protocol_whitelist", "file"])
+                .args(["-format_whitelist", FORMATS, "-select_streams", "v:0"])
+                .args(["-show_entries", "packet=pts_time,flags"])
+                .args(["-read_intervals", &places.join(",")])
+                .args(["-of", "csv=print_section=0"])
+                .arg(local_path(input))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            crate::log::command(&command);
+            let mut child = command.spawn().ok()?;
+            let mut pipe = child.stdout.take()?;
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                pipe.read_to_string(&mut text).map(|_| text)
+            });
+            // Without an index in the video this reads all of it every time.
+            while !reader.is_finished()
+                && started.elapsed() < PATIENCE
+                && !crate::worker::cancelled()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !reader.is_finished() {
+                let _ = child.kill();
+            }
+            let status = child.wait().ok()?;
+            let text = reader.join().ok()?.ok()?;
+            if !status.success() {
+                return None;
+            }
+            for line in text.lines() {
+                let (time, flags) = line.split_once(',')?;
+                if !flags.starts_with('K') {
+                    return None;
+                }
+                keyframes.push(time.parse().ok()?);
+            }
+        }
+        Section::divide(keyframes, seconds)
     }
 
     /// Whether a video has sound.
@@ -694,18 +764,20 @@ impl Tools {
     }
 
     pub fn decode(&self, input: &Path) -> Result<Process> {
-        self.decode_with(input, None, None)
+        self.decode_with(input, None, Take::Every(1))
     }
 
-    /// Gives the brightness of a video, or only of its first `frames` frames,
-    /// at another size. Only gives one of `every` frames.
+    /// Gives the brightness of the frames of a video at another size.
     pub fn decode_scaled(
         &self,
         input: &Path,
         (width, height): (usize, usize),
-        frames: Option<usize>,
-        every: u8,
+        take: Take,
     ) -> Result<Process> {
+        let every = match take {
+            Take::First(_) => 1,
+            Take::Every(every) | Take::Section(_, every) => every,
+        };
         let skip = match every {
             0 | 1 => String::new(),
             _ => format!("select=not(mod(n\\,{every})),"),
@@ -718,17 +790,25 @@ impl Tools {
         if every > 1 && tools.threads == 0 {
             tools.threads = 32;
         }
-        tools.decode_with(input, Some(&filter), frames)
+        tools.decode_with(input, Some(&filter), take)
     }
 
-    fn decode_with(
-        &self,
-        input: &Path,
-        filter: Option<&str>,
-        frames: Option<usize>,
-    ) -> Result<Process> {
+    fn decode_with(&self, input: &Path, filter: Option<&str>, take: Take) -> Result<Process> {
+        // Times are written with less precision than they have. This is less
+        // than half a frame, also at 60 frames per second.
+        const MARGIN: f64 = 0.004;
         let frame_sync = self.frame_sync_args()?;
         let mut cmd = self.command();
+        if let Take::Section(section, _) = take {
+            if let Some(start) = section.start {
+                // Starts with the last keyframe that is not later.
+                cmd.args(["-seek_timestamp", "1", "-noaccurate_seek", "-ss"]);
+                cmd.arg(format!("{:.6}", start + MARGIN));
+            }
+            if let Some(length) = section.length {
+                cmd.args(["-t", &format!("{:.6}", length - 2.0 * MARGIN)]);
+            }
+        }
         cmd.args([
             "-protocol_whitelist",
             "file",
@@ -759,7 +839,7 @@ impl Tools {
             Some(filter) => cmd.args(["-vf", filter]),
             None => cmd.args(["-pix_fmt", "yuv420p"]),
         };
-        if let Some(frames) = frames {
+        if let Take::First(frames) = take {
             cmd.args(["-frames:v", &frames.to_string()]);
         }
         cmd.arg("pipe:1")

@@ -1,0 +1,243 @@
+//! Reads a long video in sections, several at the same time.
+//!
+//! One FFmpeg cannot keep a modern processor busy with a video in which most
+//! frames only repeat the previous one, as in videos for websites. A video can
+//! be read from every keyframe, so several of them each take a section. The
+//! results come out in the order of the video.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+/// A part of a video that starts with a keyframe, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Section {
+    /// `None` for the start of the video, whatever time that has.
+    pub start: Option<f64>,
+    /// `None` until the end of the video.
+    pub length: Option<f64>,
+}
+
+impl Section {
+    /// How long a section should be. Starting FFmpeg takes time, and longer
+    /// sections take more memory.
+    pub const SECONDS: f64 = 15.0;
+    /// With fewer keyframes than one per this many seconds, reading the video
+    /// from start to end is better.
+    const LONGEST: f64 = 45.0;
+
+    /// Sections from the times of the keyframes, in order. `None` when these
+    /// do not divide the video well.
+    pub fn divide(mut keyframes: Vec<f64>, end: f64) -> Option<Vec<Self>> {
+        keyframes.dedup();
+        let ends = keyframes.iter().skip(1).copied().chain([end]);
+        let lengths: Vec<f64> = keyframes.iter().zip(ends).map(|(a, b)| b - a).collect();
+        // The last one may be anything: the end is not exact.
+        let (_, whole) = lengths.split_last()?;
+        if whole.is_empty()
+            || !whole.iter().all(|&length| length > 0.0)
+            // Also false for times that are not numbers.
+            || !lengths.iter().all(|&length| length <= Self::LONGEST)
+        {
+            return None;
+        }
+        let last = keyframes.len() - 1;
+        let sections = keyframes.iter().zip(&lengths).enumerate();
+        Some(
+            sections
+                .map(|(at, (&start, &length))| Self {
+                    start: (at > 0).then_some(start),
+                    length: (at < last).then_some(length),
+                })
+                .collect(),
+        )
+    }
+}
+
+struct State<T> {
+    /// The next section to start with, and the next one to hand out.
+    next: usize,
+    wanted: usize,
+    done: BTreeMap<usize, io::Result<T>>,
+}
+
+struct Shared<T> {
+    state: Mutex<State<T>>,
+    changed: Condvar,
+    stop: AtomicBool,
+}
+
+impl<T> Shared<T> {
+    fn state(&self) -> MutexGuard<'_, State<T>> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, State<T>>) -> MutexGuard<'a, State<T>> {
+        self.changed
+            .wait(state)
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Does `count` pieces of work with several threads and gives the results in
+/// order. Dropping it stops the work.
+pub struct Ordered<T> {
+    shared: Arc<Shared<T>>,
+    threads: Vec<JoinHandle<()>>,
+    count: usize,
+}
+
+impl<T: Send + 'static> Ordered<T> {
+    /// `work` gets the number of the piece, and something that says when to
+    /// stop early.
+    pub fn new(
+        count: usize,
+        jobs: usize,
+        work: impl Fn(usize, &AtomicBool) -> io::Result<T> + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                next: 0,
+                wanted: 0,
+                done: BTreeMap::new(),
+            }),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let work = Arc::new(work);
+        let threads = (0..jobs)
+            .map(|_| {
+                let (shared, work) = (Arc::clone(&shared), Arc::clone(&work));
+                std::thread::spawn(move || {
+                    loop {
+                        let mut state = shared.state();
+                        // Finished pieces that wait take memory too.
+                        while !shared.stop.load(Ordering::Relaxed)
+                            && state.next < count
+                            && state.next > state.wanted + jobs
+                        {
+                            state = shared.wait(state);
+                        }
+                        if shared.stop.load(Ordering::Relaxed) || state.next >= count {
+                            return;
+                        }
+                        let piece = state.next;
+                        state.next += 1;
+                        drop(state);
+                        // The other side would wait forever for a piece that
+                        // is missing.
+                        let work = std::panic::AssertUnwindSafe(|| work(piece, &shared.stop));
+                        let result = std::panic::catch_unwind(work)
+                            .unwrap_or_else(|_| Err(io::Error::other("reading a section failed")));
+                        shared.state().done.insert(piece, result);
+                        shared.changed.notify_all();
+                    }
+                })
+            })
+            .collect();
+        Self {
+            shared,
+            threads,
+            count,
+        }
+    }
+}
+
+impl<T> Iterator for Ordered<T> {
+    type Item = io::Result<T>;
+
+    fn next(&mut self) -> Option<io::Result<T>> {
+        let mut state = self.shared.state();
+        if state.wanted == self.count {
+            return None;
+        }
+        loop {
+            let wanted = state.wanted;
+            if let Some(result) = state.done.remove(&wanted) {
+                state.wanted += 1;
+                self.shared.changed.notify_all();
+                return Some(result);
+            }
+            state = self.shared.wait(state);
+        }
+    }
+}
+
+impl<T> Drop for Ordered<T> {
+    fn drop(&mut self) {
+        {
+            // With the lock, so that nobody starts to wait right after this.
+            let _state = self.shared.state();
+            self.shared.stop.store(true, Ordering::Relaxed);
+        }
+        self.shared.changed.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[test]
+    fn a_video_is_divided_at_its_keyframes() {
+        let section = |start, length| Section { start, length };
+        let divide = |times: &[f64], end| Section::divide(times.to_vec(), end);
+        assert_eq!(
+            divide(&[0.5, 0.5, 14.0, 29.0], 40.0),
+            Some(vec![
+                section(None, Some(13.5)),
+                section(Some(14.0), Some(15.0)),
+                section(Some(29.0), None),
+            ])
+        );
+        // One keyframe, far too few of them, or times that make no sense.
+        assert_eq!(divide(&[], 40.0), None);
+        assert_eq!(divide(&[0.0, 0.0], 40.0), None);
+        assert_eq!(divide(&[0.0, 15.0], 90.0), None);
+        assert_eq!(divide(&[0.0, 60.0, 75.0], 90.0), None);
+        assert_eq!(divide(&[0.0, 30.0, 15.0], 45.0), None);
+        assert_eq!(divide(&[0.0, f64::NAN, 15.0], 45.0), None);
+    }
+
+    #[test]
+    fn pieces_come_in_order_and_do_not_pile_up() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&running);
+        let mut pieces = Ordered::new(40, 3, move |piece, _| {
+            started.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(piece as u64 * 7 % 5));
+            Ok(piece)
+        });
+        assert_eq!(pieces.next().unwrap().unwrap(), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(running.load(Ordering::SeqCst) <= 5);
+        let rest: Vec<usize> = pieces.by_ref().map(Result::unwrap).collect();
+        assert_eq!(rest, (1..40).collect::<Vec<_>>());
+        assert!(pieces.next().is_none());
+    }
+
+    #[test]
+    fn errors_are_passed_on_and_the_work_can_stop() {
+        let mut pieces = Ordered::new(100, 2, |piece, stop| match piece {
+            0 => Err(io::Error::other("no")),
+            1 => panic!("this is part of the test"),
+            _ => {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            }
+        });
+        assert!(pieces.next().unwrap().is_err());
+        assert!(pieces.next().unwrap().is_err());
+        // This waits for the threads, so it would never end without `stop`.
+        drop(pieces);
+    }
+}

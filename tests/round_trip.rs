@@ -1332,6 +1332,66 @@ fn online_videos_survive_websites() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("too small for --online"));
 }
 
+/// Long videos for websites are read in sections, several at the same time, and
+/// first with only some of the frames.
+#[test]
+fn long_online_videos_are_read_in_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(110_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    background(dir, "bg.mp4", "testsrc2");
+    let encode = ["encode", "payload.bin", "video.mp4", "--no-password"];
+    let options = ["--online", "--stealth", "bg.mp4", "--verify"];
+    success(cli(dir, &[&encode[..], &options].concat()));
+    let sections = "sections of the video at the same time";
+    let mostly_black = "drawbox=c=black:t=fill:enable='between(t,20,24)*lt(mod(n,14),12)'";
+    let copies: [(&str, &[&str], bool, bool); 4] = [
+        ("good.mp4", &["-crf", "26", "-g", "150"], true, false),
+        (
+            "good.mkv",
+            &["-crf", "26", "-g", "150", "-bf", "0"],
+            true,
+            false,
+        ),
+        // For four seconds, only the last two frames of a picture show it.
+        (
+            "hurt.mp4",
+            &["-crf", "18", "-g", "150", "-vf", mostly_black],
+            true,
+            true,
+        ),
+        // This one can only be read from the start.
+        (
+            "single.mp4",
+            &["-crf", "26", "-g", "99999", "-sc_threshold", "0"],
+            false,
+            false,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, options, parts, damaged) in copies {
+            let data = &data;
+            scope.spawn(move || {
+                let mut command = Command::new("ffmpeg");
+                command.current_dir(dir).args(["-loglevel", "error"]);
+                command.args(["-i", "video.mp4", "-c:v", "libx264"]);
+                command.args(["-preset", "veryfast", "-threads", "1"]);
+                success(command.args(options).arg(name).output().unwrap());
+                let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
+                let option = format!("--log={log}");
+                success(cli(dir, &["decode", name, &restored, &option]));
+                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
+                let log = fs::read_to_string(dir.join(&log)).unwrap();
+                assert_eq!(log.contains(sections), parts, "{log}");
+                let all = log.contains("from here on all frames are read");
+                assert_eq!(all, damaged, "{log}");
+                assert!(!log.contains("Trying again"), "{log}");
+            });
+        }
+    });
+}
+
 fn noise(length: usize) -> Vec<u8> {
     let mut seed = 0x1357_9bdfu32;
     (0..length)

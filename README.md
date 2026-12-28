@@ -304,7 +304,7 @@ YouTube, social media and chat apps compress every video again, often to one or 
 ./file2video decode downloaded.webm notes.zip                                 # MP4, WebM or MKV, any size
 ```
 
-Download the video at the highest quality you can get. **Always try a small file first:** upload it, download it and restore it before you rely on it.
+Download the video at the highest quality you can get. It can be much larger than the video that you uploaded: YouTube made 22 GB of one of 3.3 GB. **Always try a small file first:** upload it, download it and restore it before you rely on it.
 
 | At 1080p | Data per second | 1 MB takes | Video size |
 | --- | --- | --- | --- |
@@ -329,7 +329,9 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 | Other frame rates (15, 25 and 60 fps), missing frames | yes |
 | Other brightness and contrast | yes |
 
-At 0.5 Mbit/s for 720p the data is lost. The websites themselves were not tested. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
+At 0.5 Mbit/s for 720p the data is lost. A user also tried it with YouTube itself, in December 2026: 1 GB over a background, 3.7 hours at 3840×2160, came back from YouTube's 4K version (VP9, 14 Mbit/s) without a single wrong bit. Other websites were not tested, and YouTube may change what it does. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
+
+**Restoring** a video of more than half a minute happens in sections of about 15 seconds, several at the same time, when the computer has the threads and the memory for it. A pattern stands still for several frames, so two of them are read first; where these are too damaged, file2video reads all frames. A video with very few keyframes is read from start to end. Measured with 4 threads on 4K videos that were compressed again: 1.4 to 2.1 times as fast as reading every frame in order. Reading fewer frames and working on several sections should help more with more threads, but that was not measured.
 
 **How it works.** The pattern consists of the five longest waves in every 8×8 block, which are the last thing a video encoder throws away. It stands still for about a quarter of a second, or half a second over a background, and so does the background: a still picture costs a website almost no bits. The decoder adds up all frames of a picture and weighs every bit by how certain it is. An error-correcting code that doubles the data (LDPC, the kind that satellite TV uses) repairs about one wrong bit in ten, and Reed-Solomon guards the rest. Every picture has a number, so missing or repeated frames do no harm.
 
