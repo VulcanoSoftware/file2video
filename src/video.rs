@@ -382,35 +382,11 @@ impl Tools {
                 .args(["-show_entries", "packet=pts_time,flags"])
                 .args(["-read_intervals", &places.join(",")])
                 .args(["-of", "csv=print_section=0"])
-                .arg(local_path(input))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .arg(local_path(input));
             crate::log::command(&command);
-            let mut child = command.spawn().ok()?;
-            let pipe = child.stdout.take();
-            // Stops it whatever happens next.
-            let process = Process {
-                child,
-                waited: false,
-                tail: None,
-            };
-            let mut pipe = pipe?;
-            let reader = std::thread::Builder::new()
-                .spawn(move || {
-                    let mut text = String::new();
-                    pipe.read_to_string(&mut text).map(|_| text)
-                })
-                .ok()?;
             // Without an index in the video this reads all of it every time.
-            while !reader.is_finished() {
-                if started.elapsed() >= PATIENCE || crate::worker::cancelled() {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let text = reader.join().ok()?.ok()?;
-            process.done().ok()?;
+            let left = PATIENCE.saturating_sub(started.elapsed());
+            let text = answer(&mut command, left)?;
             for line in text.lines() {
                 let (time, flags) = line.split_once(',')?;
                 if !flags.starts_with('K') {
@@ -438,17 +414,15 @@ impl Tools {
 
     /// How long a video takes in seconds, when that is known.
     pub fn duration(&self, input: &Path) -> Option<f64> {
-        let out = Command::new(self.probe_path())
+        let mut command = Command::new(self.probe_path());
+        command
             .args(["-v", "error", "-protocol_whitelist", "file"])
             .args(["-format_whitelist", FORMATS])
             .args(["-show_entries", "format=duration"])
             .args(["-of", "default=noprint_wrappers=1:nokey=1"])
-            .arg(local_path(input))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let seconds: f64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+            .arg(local_path(input));
+        let text = answer(&mut command, Duration::from_secs(30))?;
+        let seconds: f64 = text.trim().parse().ok()?;
         (seconds.is_finite() && seconds > 0.0).then_some(seconds)
     }
 
@@ -934,10 +908,58 @@ pub(crate) enum Encoder {
     Gpu(Gpu),
 }
 
+/// What a program writes, when it is ready in time and all went well.
+fn answer(command: &mut Command, patience: Duration) -> Option<String> {
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take();
+    // Stops it whatever happens next.
+    let process = Process {
+        child,
+        waited: false,
+        tail: None,
+    };
+    let mut pipe = pipe?;
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut text = String::new();
+            pipe.read_to_string(&mut text).map(|_| text)
+        })
+        .ok()?;
+    while !reader.is_finished() {
+        if started.elapsed() >= patience || crate::worker::cancelled() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let text = reader.join().ok()?.ok()?;
+    process.done().ok()?;
+    Some(text)
+}
+
+/// Waits until everything that a program reported was read. Something that it
+/// started may still be running and could report more, but nobody waits long
+/// for that.
+fn join_tail(reader: JoinHandle<()>) {
+    let started = Instant::now();
+    while !reader.is_finished() {
+        if started.elapsed() >= Duration::from_secs(2) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = reader.join();
+}
+
 impl Process {
     fn stderr_tail(&mut self) -> String {
         if let Some((shared, reader)) = self.tail.take() {
-            let _ = reader.join();
+            join_tail(reader);
             let tail = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1128,7 +1150,7 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
         if let Some((_, reader)) = self.tail.take() {
-            let _ = reader.join();
+            join_tail(reader);
         }
     }
 }

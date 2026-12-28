@@ -1418,6 +1418,14 @@ fn long_online_videos_are_read_in_sections() {
             ),
             // Gives all frames, but never ends.
             ("stays", ffmpeg, r#"ffmpeg "$@"; exec >&-; exec sleep 600"#),
+            // The same, and something else may still report an error.
+            (
+                "leaves",
+                ffmpeg,
+                r#"sleep 200 >/dev/null & ffmpeg "$@"; exec >&-; exec sleep 600"#,
+            ),
+            // Gives nothing at all, also for the sections that are needed.
+            ("sleeps", ffmpeg, "exec sleep 600"),
             ("silent", ffprobe, "exec >&-; exec sleep 600"),
         ];
         for (name, (real, option, sectioned), script) in scripts {

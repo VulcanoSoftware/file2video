@@ -25,7 +25,7 @@ use crate::journal::Journal;
 use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
-use crate::sections::{Ordered, Section};
+use crate::sections::{Ordered, Section, Signals};
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Process, Progress, Take, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
@@ -810,8 +810,11 @@ impl Plan {
         let threads_each = if threads < 4 { 1 } else { 2 };
         // One more than fits, because they also wait for this program.
         let spare = usize::from(tools.threads == 0);
+        if threads < 2 {
+            return None;
+        }
         let seconds = tools.duration(input)?;
-        if threads < 2 || seconds < 2.0 * Section::SECONDS {
+        if seconds < 2.0 * Section::SECONDS {
             return None;
         }
         let sections = tools.sections(input, seconds)?;
@@ -848,6 +851,15 @@ impl Plan {
         })
     }
 
+    /// Stops every FFmpeg. Their readers would wait for the next frame first.
+    /// Those also clean up: waiting for that here, with the lock, could take
+    /// forever.
+    fn kill(&self) {
+        for process in self.running().values_mut() {
+            let _ = process.child.kill();
+        }
+    }
+
     fn running(&self) -> MutexGuard<'_, HashMap<u32, Process>> {
         self.running
             .lock()
@@ -860,7 +872,7 @@ impl Plan {
     }
 
     /// Reads one section and adds up the frames of every picture in it.
-    fn read(&self, at: usize, every: u8, stop: &AtomicBool) -> io::Result<Vec<Shown>> {
+    fn read(&self, at: usize, every: u8, signals: &Signals) -> io::Result<Vec<Shown>> {
         let section = self.sections[at];
         let size = (self.header.width, self.header.height);
         let mut process = self
@@ -872,12 +884,12 @@ impl Plan {
         let id = process.child.id();
         self.running().insert(id, process);
         // After the insert: whoever stops the work looks there after that.
-        let result = if stop.load(Ordering::SeqCst) {
+        let result = if signals.stopped() {
             // Nothing that still writes to it may keep FFmpeg waiting.
             drop(pipe);
             Ok((false, Vec::new()))
         } else {
-            self.measure(at, every, pipe, stop)
+            self.measure(at, every, pipe, signals)
         };
         // Dropping it stops FFmpeg.
         let process = self.running().remove(&id);
@@ -896,7 +908,7 @@ impl Plan {
         at: usize,
         every: u8,
         pipe: impl Read,
-        stop: &AtomicBool,
+        signals: &Signals,
     ) -> io::Result<(bool, Vec<Shown>)> {
         let section = self.sections[at];
         // What `new` counted on, and a little more for times that are not
@@ -914,12 +926,13 @@ impl Plan {
         let mut last = (None, Vec::new());
         let ended = measurer.run(pipe, &spare, |frame| {
             crate::worker::check()?;
+            signals.step();
             if let Frame::New(picture, values) = frame {
                 let (_, old) = std::mem::replace(&mut last, (picture, values));
                 let _ = give.send(old);
             }
             let (Some(picture), values) = &last else {
-                return Ok(!stop.load(Ordering::Relaxed));
+                return Ok(!signals.stopped());
             };
             let known = shown
                 .iter_mut()
@@ -938,7 +951,7 @@ impl Plan {
                     frames: u64::from(every),
                 });
             }
-            Ok(!stop.load(Ordering::Relaxed))
+            Ok(!signals.stopped())
         })?;
         Ok((ended, shown))
     }
@@ -978,11 +991,7 @@ struct Sections {
 impl Drop for Sections {
     fn drop(&mut self) {
         self.ordered.stop();
-        // Their readers would wait for the next frame first. Those also clean
-        // up: waiting for that here, with the lock, could take forever.
-        for process in self.plan.running().values_mut() {
-            let _ = process.child.kill();
-        }
+        self.plan.kill();
     }
 }
 
@@ -1016,13 +1025,23 @@ impl Sections {
             ));
         }
         self.again.retain(|(at, _)| needed.contains(at));
-        for &at in &needed {
-            if !self.again.iter().any(|(known, _)| *known == at) {
-                let shown = plan.read(at, 1, &AtomicBool::new(false));
-                self.failed |= shown.is_err();
-                let shown = shown?;
-                self.again.push((at, shown));
+        let missing: Vec<usize> = needed
+            .into_iter()
+            .filter(|at| !self.again.iter().any(|(known, _)| known == at))
+            .collect();
+        let reader = Arc::clone(&plan);
+        let count = missing.len();
+        let mut reading = Ordered::new(count, 1, move |piece, signals: &Signals| {
+            let at = missing[piece];
+            Ok((at, reader.read(at, 1, signals)?))
+        });
+        while let Some(shown) = reading.next() {
+            if shown.is_err() {
+                self.failed = true;
+                reading.stop();
+                plan.kill();
             }
+            self.again.push(shown?);
         }
         group
             .par_chunks_mut(1 << 16)
@@ -1199,13 +1218,13 @@ impl Reader {
         let full = Arc::new(AtomicBool::new(every == 1));
         let work = {
             let (plan, full) = (Arc::clone(&plan), Arc::clone(&full));
-            move |at: usize, stop: &AtomicBool| {
+            move |at: usize, signals: &Signals| {
                 let every = if full.load(Ordering::Relaxed) {
                     1
                 } else {
                     plan.every
                 };
-                Ok((every == 1, plan.read(at, every, stop)?))
+                Ok((every == 1, plan.read(at, every, signals)?))
             }
         };
         let sections = Sections {

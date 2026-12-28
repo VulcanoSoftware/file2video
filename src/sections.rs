@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -67,7 +67,26 @@ struct State<T> {
 struct Shared<T> {
     state: Mutex<State<T>>,
     changed: Condvar,
+    signals: Signals,
+}
+
+/// How the work and the one who waits for it tell each other something.
+#[derive(Default)]
+pub struct Signals {
     stop: AtomicBool,
+    steps: AtomicU64,
+}
+
+impl Signals {
+    /// Whether nobody needs the work any more.
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Says that the work goes on.
+    pub fn step(&self) {
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl<T> Shared<T> {
@@ -82,12 +101,17 @@ impl<T> Shared<T> {
     }
 }
 
+/// How often somebody who waits looks whether the work goes on.
+const TICK: Duration = Duration::from_millis(100);
+
 /// Does `count` pieces of work with several threads and gives the results in
 /// order. Dropping it stops the work, and waits a moment for the threads.
 pub struct Ordered<T> {
     shared: Arc<Shared<T>>,
     threads: Vec<JoinHandle<()>>,
     count: usize,
+    /// How many times in a row nothing may happen before this gives up.
+    patience: u32,
 }
 
 impl<T: Send + 'static> Ordered<T> {
@@ -96,7 +120,7 @@ impl<T: Send + 'static> Ordered<T> {
     pub fn new(
         count: usize,
         jobs: usize,
-        work: impl Fn(usize, &AtomicBool) -> io::Result<T> + Send + Sync + 'static,
+        work: impl Fn(usize, &Signals) -> io::Result<T> + Send + Sync + 'static,
     ) -> Self {
         Self::with(count, jobs, work, |run| {
             std::thread::Builder::new().spawn(run)
@@ -107,7 +131,7 @@ impl<T: Send + 'static> Ordered<T> {
     fn with(
         count: usize,
         jobs: usize,
-        work: impl Fn(usize, &AtomicBool) -> io::Result<T> + Send + Sync + 'static,
+        work: impl Fn(usize, &Signals) -> io::Result<T> + Send + Sync + 'static,
         mut start: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
     ) -> Self {
         let shared = Arc::new(Shared {
@@ -117,7 +141,7 @@ impl<T: Send + 'static> Ordered<T> {
                 done: BTreeMap::new(),
             }),
             changed: Condvar::new(),
-            stop: AtomicBool::new(false),
+            signals: Signals::default(),
         });
         let work = Arc::new(work);
         // When the system refuses a thread, those that did start do the work.
@@ -128,13 +152,13 @@ impl<T: Send + 'static> Ordered<T> {
                     loop {
                         let mut state = shared.state();
                         // Finished pieces that wait take memory too.
-                        while !shared.stop.load(Ordering::Relaxed)
+                        while !shared.signals.stopped()
                             && state.next < count
                             && state.next > state.wanted + jobs
                         {
                             state = shared.wait(state);
                         }
-                        if shared.stop.load(Ordering::Relaxed) || state.next >= count {
+                        if shared.signals.stopped() || state.next >= count {
                             return;
                         }
                         let piece = state.next;
@@ -142,7 +166,7 @@ impl<T: Send + 'static> Ordered<T> {
                         drop(state);
                         // The other side would wait forever for a piece that
                         // is missing.
-                        let work = std::panic::AssertUnwindSafe(|| work(piece, &shared.stop));
+                        let work = std::panic::AssertUnwindSafe(|| work(piece, &shared.signals));
                         let result = std::panic::catch_unwind(work)
                             .unwrap_or_else(|_| Err(io::Error::other("reading a section failed")));
                         shared.state().done.insert(piece, result);
@@ -156,6 +180,7 @@ impl<T: Send + 'static> Ordered<T> {
             shared,
             threads,
             count,
+            patience: (Duration::from_secs(30).as_millis() / TICK.as_millis()) as u32,
         }
     }
 }
@@ -166,7 +191,7 @@ impl<T> Ordered<T> {
         {
             // With the lock, so that nobody starts to wait right after this.
             let _state = self.shared.state();
-            self.shared.stop.store(true, Ordering::SeqCst);
+            self.shared.signals.stop.store(true, Ordering::SeqCst);
         }
         self.shared.changed.notify_all();
     }
@@ -180,6 +205,8 @@ impl<T> Iterator for Ordered<T> {
         if state.wanted == self.count {
             return None;
         }
+        // Counting instead of a clock, because a computer may have slept.
+        let (mut steps, mut quiet) = (0, 0);
         loop {
             let wanted = state.wanted;
             let result = if self.threads.is_empty() {
@@ -192,7 +219,24 @@ impl<T> Iterator for Ordered<T> {
                 self.shared.changed.notify_all();
                 return Some(result);
             }
-            state = self.shared.wait(state);
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, TICK)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+            drop(state);
+            // Also waits here during a pause.
+            if let Err(error) = crate::worker::check() {
+                return Some(Err(error));
+            }
+            let now = self.shared.signals.steps.load(Ordering::Relaxed);
+            quiet = if now == steps { quiet + 1 } else { 0 };
+            steps = now;
+            if quiet > self.patience {
+                return Some(Err(io::Error::other("reading a section takes too long")));
+            }
+            state = self.shared.state();
         }
     }
 }
@@ -279,12 +323,31 @@ mod tests {
     }
 
     #[test]
+    fn nobody_waits_for_work_that_hangs() {
+        // The second piece takes long, but says that it goes on.
+        let mut pieces = Ordered::new(3, 1, |piece, signals| {
+            for _ in 0..if piece == 1 { 15 } else { 0 } {
+                std::thread::sleep(TICK / 2);
+                signals.step();
+            }
+            while piece == 2 && !signals.stopped() {
+                std::thread::sleep(TICK / 10);
+            }
+            Ok(piece)
+        });
+        pieces.patience = 5;
+        assert_eq!(pieces.next().unwrap().unwrap(), 0);
+        assert_eq!(pieces.next().unwrap().unwrap(), 1);
+        assert!(pieces.next().unwrap().is_err());
+    }
+
+    #[test]
     fn errors_are_passed_on_and_the_work_can_stop() {
-        let mut pieces = Ordered::new(100, 2, |piece, stop| match piece {
+        let mut pieces = Ordered::new(100, 2, |piece, signals| match piece {
             0 => Err(io::Error::other("no")),
             1 => panic!("this is part of the test"),
             _ => {
-                while !stop.load(Ordering::Relaxed) {
+                while !signals.stopped() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Ok(())

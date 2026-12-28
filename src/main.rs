@@ -2448,6 +2448,8 @@ fn decode_online(
         if restored.is_ok() || !reader.may_differ() || worker::cancelled() {
             let restored = restored?;
             drop(reader);
+            // That may have taken a moment.
+            worker::check()?;
             return job.keep(restored);
         }
         // Ends the other programs first.
