@@ -388,26 +388,29 @@ impl Tools {
                 .stderr(Stdio::null());
             crate::log::command(&command);
             let mut child = command.spawn().ok()?;
-            let mut pipe = child.stdout.take()?;
-            let reader = std::thread::spawn(move || {
-                let mut text = String::new();
-                pipe.read_to_string(&mut text).map(|_| text)
-            });
+            let pipe = child.stdout.take();
+            // Stops it whatever happens next.
+            let process = Process {
+                child,
+                waited: false,
+                tail: None,
+            };
+            let mut pipe = pipe?;
+            let reader = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut text = String::new();
+                    pipe.read_to_string(&mut text).map(|_| text)
+                })
+                .ok()?;
             // Without an index in the video this reads all of it every time.
-            while !reader.is_finished()
-                && started.elapsed() < PATIENCE
-                && !crate::worker::cancelled()
-            {
+            while !reader.is_finished() {
+                if started.elapsed() >= PATIENCE || crate::worker::cancelled() {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !reader.is_finished() {
-                let _ = child.kill();
-            }
-            let status = child.wait().ok()?;
             let text = reader.join().ok()?.ok()?;
-            if !status.success() {
-                return None;
-            }
+            process.done().ok()?;
             for line in text.lines() {
                 let (time, flags) = line.split_once(',')?;
                 if !flags.starts_with('K') {
@@ -1096,9 +1099,19 @@ pub struct Process {
 
 impl Process {
     /// Waits for the end of a program that has nothing more to say, and tells
-    /// whether all went well.
+    /// whether all went well. It is stopped when it does not end by itself.
     pub fn done(mut self) -> io::Result<()> {
-        let status = self.child.wait()?;
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= PATIENCE {
+                return Err(io::Error::other("FFmpeg does not stop"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         self.waited = true;
         if status.success() {
             Ok(())

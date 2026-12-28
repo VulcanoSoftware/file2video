@@ -1395,38 +1395,66 @@ fn long_online_videos_are_read_in_sections() {
     #[cfg(unix)]
     std::thread::scope(|scope| {
         use std::os::unix::fs::PermissionsExt;
+        // For which arguments a program does something else, what that is, and
+        // whether it was tried to read sections.
+        let ffmpeg = ("ffmpeg", "-seek_timestamp", true);
+        let ffprobe = ("ffprobe", ",15%+", false);
         let scripts = [
             // Not enough processes, for example.
-            ("fails", "exit 1"),
+            ("fails", ffmpeg, "exit 1"),
             // Stops halfway.
-            ("stops", r#"ffmpeg "$@" | head -c 9000000; exit 1"#),
+            ("stops", ffmpeg, r#"ffmpeg "$@" | head -c 9000000; exit 1"#),
             // Nobody may wait for the sections after the one that fails.
             (
                 "hangs",
+                ffmpeg,
                 r#"case "$*" in *"-ss 1"*) sleep 1; exit 1;; esac; exec sleep 600"#,
             ),
+            // Stopping the script does not stop what it started.
+            (
+                "wrapped",
+                ffmpeg,
+                r#"case "$*" in *"-ss 1"*) sleep 1; exit 1;; esac; sleep 200 2>/dev/null; exit 1"#,
+            ),
+            // Gives all frames, but never ends.
+            ("stays", ffmpeg, r#"ffmpeg "$@"; exec >&-; exec sleep 600"#),
+            ("silent", ffprobe, "exec >&-; exec sleep 600"),
         ];
-        for (name, script) in scripts {
+        for (name, (real, option, sectioned), script) in scripts {
             let data = &data;
             scope.spawn(move || {
-                let program = dir.join(name);
+                let path = dir.join(name);
                 let script = format!(
-                    "#!/bin/sh\ncase \"$*\" in *-seek_timestamp*) ;; *) exec ffmpeg \"$@\";; esac\n{script}\n"
+                    "#!/bin/sh\ncase \"$*\" in *{option}*) ;; *) exec {real} \"$@\";; esac\n{script}\n"
                 );
-                fs::write(&program, script).unwrap();
-                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-                let program = format!("--ffmpeg={}", program.display());
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                let program = |program: &str| {
+                    let chosen = if program == real {
+                        path.to_str().unwrap()
+                    } else {
+                        program
+                    };
+                    format!("--{program}={chosen}")
+                };
                 let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
-                let option = format!("--log={log}");
                 let started = std::time::Instant::now();
-                let arguments = [&program, "--ffprobe=ffprobe", "decode", "good.mp4"];
-                let more = [restored.as_str(), &option];
-                success(cli(dir, &[&arguments[..], &more].concat()));
-                assert!(started.elapsed().as_secs() < 300, "{name}");
+                success(cli(
+                    dir,
+                    &[
+                        &program("ffmpeg"),
+                        &program("ffprobe"),
+                        "decode",
+                        "good.mp4",
+                        &restored,
+                        &format!("--log={log}"),
+                    ],
+                ));
+                assert!(started.elapsed().as_secs() < 150, "{name}");
                 assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
                 let log = fs::read_to_string(dir.join(&log)).unwrap();
-                assert!(log.contains(sections), "{log}");
-                assert!(log.contains("Trying again"), "{log}");
+                assert_eq!(log.contains(sections), sectioned, "{log}");
+                assert_eq!(log.contains("Trying again"), sectioned, "{log}");
             });
         }
     });

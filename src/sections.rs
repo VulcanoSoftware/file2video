@@ -10,6 +10,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// A part of a video that starts with a keyframe, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,7 +83,7 @@ impl<T> Shared<T> {
 }
 
 /// Does `count` pieces of work with several threads and gives the results in
-/// order. Dropping it stops the work.
+/// order. Dropping it stops the work, and waits a moment for the threads.
 pub struct Ordered<T> {
     shared: Arc<Shared<T>>,
     threads: Vec<JoinHandle<()>>,
@@ -198,9 +199,13 @@ impl<T> Iterator for Ordered<T> {
 
 impl<T> Drop for Ordered<T> {
     fn drop(&mut self) {
+        /// Longer than the work needs to notice that it has to stop. What
+        /// hangs may not keep a file waiting that is ready.
+        const PATIENCE: Duration = Duration::from_secs(10);
         self.stop();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        let started = Instant::now();
+        while !self.threads.iter().all(JoinHandle::is_finished) && started.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -209,7 +214,6 @@ impl<T> Drop for Ordered<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
 
     #[test]
     fn a_video_is_divided_at_its_keyframes() {
@@ -288,7 +292,9 @@ mod tests {
         });
         assert!(pieces.next().unwrap().is_err());
         assert!(pieces.next().unwrap().is_err());
-        // This waits for the threads, so it would never end without `stop`.
+        // This waits for the threads, so without `stop` it takes longer.
+        let started = Instant::now();
         drop(pieces);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
