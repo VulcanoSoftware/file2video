@@ -939,7 +939,7 @@ fn answer(command: &mut Command, patience: Duration) -> Option<String> {
     }
     let text = reader.join().ok()?.ok()?;
     let left = patience.saturating_sub(started.elapsed());
-    process.done_within(left).ok()?;
+    process.done_within(left.min(Process::END)).ok()?;
     Some(text)
 }
 
@@ -1121,10 +1121,13 @@ pub struct Process {
 }
 
 impl Process {
+    /// More than a program needs to end when it has nothing more to say.
+    const END: Duration = Duration::from_secs(5);
+
     /// Waits for the end of a program that has nothing more to say, and tells
     /// whether all went well. It is stopped when it does not end by itself.
     pub fn done(self) -> io::Result<()> {
-        self.done_within(Duration::from_secs(5))
+        self.done_within(Self::END)
     }
 
     fn done_within(mut self, patience: Duration) -> io::Result<()> {
@@ -1761,6 +1764,28 @@ mod tests {
     };
     use crate::format::{self, Grid};
     use std::io::{Cursor, Read};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_does_not_wait_for_a_program_that_stays() {
+        use super::{Command, Duration, Instant, answer};
+        let ask = |script: &str, seconds| {
+            let started = Instant::now();
+            let mut command = Command::new("sh");
+            let text = answer(command.args(["-c", script]), Duration::from_secs(seconds));
+            (text, started.elapsed().as_secs())
+        };
+        assert_eq!(ask("echo yes", 60).0.as_deref(), Some("yes\n"));
+        assert_eq!(ask("echo no; exit 1", 60).0, None);
+        // It said everything, but does not end.
+        let (text, took) = ask("echo no; exec >&-; exec sleep 100", 60);
+        assert_eq!(text, None);
+        assert!(took < 40, "{took} s");
+        // It says nothing.
+        let (text, took) = ask("exec sleep 100", 1);
+        assert_eq!(text, None);
+        assert!(took < 40, "{took} s");
+    }
 
     #[test]
     fn fast_nibble_conversion_matches_the_reference_for_every_pixel() {

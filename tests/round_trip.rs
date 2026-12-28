@@ -1395,6 +1395,7 @@ fn long_online_videos_are_read_in_sections() {
     #[cfg(unix)]
     std::thread::scope(|scope| {
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
         // For which arguments a program does something else, what that is, and
         // whether it was tried to read sections.
         let ffmpeg = ("ffmpeg", "-seek_timestamp", true);
@@ -1447,20 +1448,24 @@ fn long_online_videos_are_read_in_sections() {
                 };
                 let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
                 let started = std::time::Instant::now();
-                success(cli(
-                    dir,
-                    &[
-                        &program("ffmpeg"),
-                        &program("ffprobe"),
-                        "decode",
-                        "good.mp4",
-                        &restored,
-                        &format!("--log={log}"),
-                    ],
-                ));
-                assert!(started.elapsed().as_secs() < 150, "{name}");
-                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
+                // Without pipes: on macOS a program that starts at the same
+                // moment can inherit one, and then this would wait until the
+                // `sleep` of another script ends.
+                let status = Command::new(env!("CARGO_BIN_EXE_file2video"))
+                    .current_dir(dir)
+                    .args(["--threads", "2", &program("ffmpeg"), &program("ffprobe")])
+                    .args(["decode", "good.mp4", &restored])
+                    .arg(format!("--log={log}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                let took = started.elapsed();
                 let log = fs::read_to_string(dir.join(&log)).unwrap();
+                assert!(status.success(), "{name}: {log}");
+                assert!(took.as_secs() < 150, "{name} took {took:?}: {log}");
+                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
                 assert_eq!(log.contains(sections), sectioned, "{log}");
                 assert_eq!(log.contains("Trying again"), sectioned, "{log}");
             });
