@@ -1390,6 +1390,46 @@ fn long_online_videos_are_read_in_sections() {
             });
         }
     });
+
+    // When the sections cannot be read, reading from start to end still works.
+    #[cfg(unix)]
+    std::thread::scope(|scope| {
+        use std::os::unix::fs::PermissionsExt;
+        let scripts = [
+            // Not enough processes, for example.
+            ("fails", "exit 1"),
+            // Stops halfway.
+            ("stops", r#"ffmpeg "$@" | head -c 9000000; exit 1"#),
+            // Nobody may wait for the sections after the one that fails.
+            (
+                "hangs",
+                r#"case "$*" in *"-ss 1"*) sleep 1; exit 1;; esac; exec sleep 600"#,
+            ),
+        ];
+        for (name, script) in scripts {
+            let data = &data;
+            scope.spawn(move || {
+                let program = dir.join(name);
+                let script = format!(
+                    "#!/bin/sh\ncase \"$*\" in *-seek_timestamp*) ;; *) exec ffmpeg \"$@\";; esac\n{script}\n"
+                );
+                fs::write(&program, script).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+                let program = format!("--ffmpeg={}", program.display());
+                let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
+                let option = format!("--log={log}");
+                let started = std::time::Instant::now();
+                let arguments = [&program, "--ffprobe=ffprobe", "decode", "good.mp4"];
+                let more = [restored.as_str(), &option];
+                success(cli(dir, &[&arguments[..], &more].concat()));
+                assert!(started.elapsed().as_secs() < 300, "{name}");
+                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
+                let log = fs::read_to_string(dir.join(&log)).unwrap();
+                assert!(log.contains(sections), "{log}");
+                assert!(log.contains("Trying again"), "{log}");
+            });
+        }
+    });
 }
 
 fn noise(length: usize) -> Vec<u8> {

@@ -1094,6 +1094,20 @@ pub struct Process {
     tail: Option<Tail>,
 }
 
+impl Process {
+    /// Waits for the end of a program that has nothing more to say, and tells
+    /// whether all went well.
+    pub fn done(mut self) -> io::Result<()> {
+        let status = self.child.wait()?;
+        self.waited = true;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("FFmpeg failed ({status})")))
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if !self.waited {

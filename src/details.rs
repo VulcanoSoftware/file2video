@@ -66,6 +66,12 @@ struct Run {
 }
 
 impl Run {
+    /// Forgets the frames, but not when the job began.
+    fn restart(&mut self) {
+        self.frames = 0;
+        self.recent.clear();
+    }
+
     /// Seconds and frames of the last few seconds.
     fn recent(&self) -> Option<(f64, u64)> {
         let ((from, first), (to, last)) = (self.recent.front()?, self.recent.back()?);
@@ -200,6 +206,14 @@ pub fn begin(bytes: Option<u64>) {
         output: None,
         recent: VecDeque::new(),
     });
+    *repairs() = NO_REPAIRS;
+}
+
+/// The same job starts again from the first frame. The time goes on.
+pub fn again() {
+    if let Some(run) = &mut *run() {
+        run.restart();
+    }
     *repairs() = NO_REPAIRS;
 }
 
@@ -565,6 +579,23 @@ mod tests {
         );
         // A job that takes no time at all must not show "inf".
         assert!(!rate(5, 0.0).contains("inf"));
+    }
+
+    #[test]
+    fn a_second_attempt_does_not_show_the_first() {
+        let start = Instant::now();
+        let mut run = Run {
+            started: start,
+            bytes: None,
+            frames: 900,
+            output: None,
+            recent: VecDeque::from([(start, 900)]),
+        };
+        run.restart();
+        run.recent.push_back((start, 8));
+        run.recent.push_back((start + Duration::from_secs(1), 38));
+        assert_eq!(run.recent(), Some((1.0, 30)));
+        assert_eq!(run.started, start);
     }
 
     #[test]

@@ -27,18 +27,18 @@ use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
 use crate::sections::{Ordered, Section};
 use crate::stealth::Background;
-use crate::video::{Encoder, Prefetch, Progress, Take, Tools, local_path};
+use crate::video::{Encoder, Prefetch, Process, Progress, Take, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
 use crate::{ecc, format, mp4};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::NamedTempFile;
 
 /// Pictures that share their code blocks.
@@ -654,13 +654,14 @@ struct Measurer {
 
 impl Measurer {
     /// Gives every frame to `take`, until that says false. It may fill `spare`
-    /// with values that it does not need any more.
+    /// with values that it does not need any more. True at the end of the
+    /// video, and false when `take` stopped it.
     fn run(
         mut self,
         mut pipe: impl Read,
         spare: &Receiver<Vec<f32>>,
         mut take: impl FnMut(Frame) -> io::Result<bool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let Header { width, height, .. } = self.header;
         let waves = self.header.waves();
         let mut image = vec![0; width * height];
@@ -668,7 +669,7 @@ impl Measurer {
         loop {
             match pipe.read_exact(&mut image) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
                 Err(error) => return Err(error),
             }
             // In a video that was not compressed again, most frames are
@@ -687,7 +688,7 @@ impl Measurer {
                 Frame::New(picture, values)
             };
             if !take(frame)? {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -750,7 +751,10 @@ impl Incoming {
                         sections.complete.push(complete);
                         sections.waiting.extend(shown);
                     }
-                    Err(error) => return Some(Err(error)),
+                    Err(error) => {
+                        sections.failed = true;
+                        return Some(Err(error));
+                    }
                 }
             },
         }
@@ -769,6 +773,9 @@ pub struct Plan {
     jobs: usize,
     /// One of this many frames is enough when the video is not damaged.
     every: u8,
+    /// The FFmpegs that are busy, by their number in the system, so that they
+    /// can be stopped while something waits for their frames.
+    running: Mutex<HashMap<u32, Process>>,
 }
 
 /// Which frames are needed when nothing is damaged: in a video that no
@@ -814,7 +821,10 @@ impl Plan {
         };
         // The values of a section, and what FFmpeg needs for its frames.
         let picture = header.blocks() * header.waves() * size_of::<f32>();
-        let shown = Section::SECONDS / seconds * header.pictures() as f64;
+        let longest = (0..sections.len())
+            .map(|at| length(&sections, at, seconds))
+            .fold(0.0, f64::max);
+        let shown = longest / seconds * header.pictures() as f64;
         let frames = header.width * header.height * 3 / 2 * 24;
         let each = 2.0 * picture as f64 * shown + frames as f64;
         let memory = crate::space::memory().unwrap_or(2 << 30) as f64;
@@ -833,7 +843,14 @@ impl Plan {
             sections,
             jobs,
             every,
+            running: Mutex::default(),
         })
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<u32, Process>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     /// The picture that should be visible at a time.
@@ -851,6 +868,40 @@ impl Plan {
             .map_err(io::Error::other)?;
         let pipe = process.child.stdout.take();
         let pipe = pipe.ok_or_else(|| io::Error::other("missing FFmpeg stdout"))?;
+        let id = process.child.id();
+        self.running().insert(id, process);
+        // After the insert: whoever stops the work looks there after that.
+        let result = if stop.load(Ordering::SeqCst) {
+            // Nothing that still writes to it may keep FFmpeg waiting.
+            drop(pipe);
+            Ok((false, Vec::new()))
+        } else {
+            self.measure(at, every, pipe, stop)
+        };
+        // Dropping it stops FFmpeg.
+        let process = self.running().remove(&id);
+        let (ended, shown) = result?;
+        if ended && let Some(process) = process {
+            // An FFmpeg that failed may have left out frames.
+            process.done()?;
+        }
+        Ok(shown)
+    }
+
+    /// Adds up the frames of every picture that FFmpeg gives, and tells whether
+    /// that was until the end.
+    fn measure(
+        &self,
+        at: usize,
+        every: u8,
+        pipe: impl Read,
+        stop: &AtomicBool,
+    ) -> io::Result<(bool, Vec<Shown>)> {
+        let section = self.sections[at];
+        // What `new` counted on, and a little more for times that are not
+        // exact.
+        let pictures = self.picture_at(length(&self.sections, at, self.seconds));
+        let most = 2 * pictures as usize + GROUP;
         let expected = self.picture_at(section.start.unwrap_or(0.0)) as u32;
         let measurer = Measurer {
             header: self.header,
@@ -860,7 +911,7 @@ impl Plan {
         let (give, spare) = mpsc::channel();
         let mut shown: Vec<Shown> = Vec::new();
         let mut last = (None, Vec::new());
-        measurer.run(pipe, &spare, |frame| {
+        let ended = measurer.run(pipe, &spare, |frame| {
             crate::worker::check()?;
             if let Frame::New(picture, values) = frame {
                 let (_, old) = std::mem::replace(&mut last, (picture, values));
@@ -877,6 +928,9 @@ impl Plan {
                 add(&mut shown.values, values);
                 shown.frames += u64::from(every);
             } else {
+                if shown.len() == most {
+                    return Err(io::Error::other("a section has too many pictures"));
+                }
                 shown.push(Shown {
                     picture: *picture,
                     values: values.clone(),
@@ -885,8 +939,14 @@ impl Plan {
             }
             Ok(!stop.load(Ordering::Relaxed))
         })?;
-        Ok(shown)
+        Ok((ended, shown))
     }
+}
+
+/// How long a section is, in a video of this many seconds.
+fn length(sections: &[Section], at: usize, seconds: f64) -> f64 {
+    let Section { start, length } = sections[at];
+    length.unwrap_or(seconds - start.unwrap_or(0.0)).max(0.0)
 }
 
 /// A video that is read in sections.
@@ -900,6 +960,19 @@ struct Sections {
     waiting: VecDeque<Shown>,
     /// The last sections that were read again with all frames.
     again: Vec<(usize, Vec<Shown>)>,
+    /// Whether a section could not be read.
+    failed: bool,
+}
+
+impl Drop for Sections {
+    fn drop(&mut self) {
+        self.ordered.stop();
+        // Their readers would wait for the next frame first. Those also clean
+        // up: waiting for that here, with the lock, could take forever.
+        for process in self.plan.running().values_mut() {
+            let _ = process.child.kill();
+        }
+    }
 }
 
 impl Sections {
@@ -934,7 +1007,9 @@ impl Sections {
         self.again.retain(|(at, _)| needed.contains(at));
         for &at in &needed {
             if !self.again.iter().any(|(known, _)| *known == at) {
-                let shown = plan.read(at, 1, &AtomicBool::new(false))?;
+                let shown = plan.read(at, 1, &AtomicBool::new(false));
+                self.failed |= shown.is_err();
+                let shown = shown?;
                 self.again.push((at, shown));
             }
         }
@@ -1129,6 +1204,7 @@ impl Reader {
             complete: Vec::new(),
             waiting: VecDeque::new(),
             again: Vec::new(),
+            failed: false,
         };
         Self::with(header, map, every, Incoming::Sections(Box::new(sections)))
     }
@@ -1163,6 +1239,13 @@ impl Reader {
 
     pub fn broken(&self) -> u64 {
         self.broken
+    }
+
+    /// Whether something was wrong that reading the video from start to end may
+    /// not have.
+    pub fn may_differ(&self) -> bool {
+        let failed = matches!(&self.incoming, Incoming::Sections(sections) if sections.failed);
+        failed || self.broken > 0
     }
 
     fn next_group(&mut self) -> io::Result<()> {

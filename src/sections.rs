@@ -145,6 +145,18 @@ impl<T: Send + 'static> Ordered<T> {
     }
 }
 
+impl<T> Ordered<T> {
+    /// Tells the work to stop, without waiting for it.
+    pub fn stop(&self) {
+        {
+            // With the lock, so that nobody starts to wait right after this.
+            let _state = self.shared.state();
+            self.shared.stop.store(true, Ordering::SeqCst);
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
 impl<T> Iterator for Ordered<T> {
     type Item = io::Result<T>;
 
@@ -167,12 +179,7 @@ impl<T> Iterator for Ordered<T> {
 
 impl<T> Drop for Ordered<T> {
     fn drop(&mut self) {
-        {
-            // With the lock, so that nobody starts to wait right after this.
-            let _state = self.shared.state();
-            self.shared.stop.store(true, Ordering::Relaxed);
-        }
-        self.shared.changed.notify_all();
+        self.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

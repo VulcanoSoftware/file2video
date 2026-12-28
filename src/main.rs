@@ -2443,13 +2443,16 @@ fn decode_online(
     if let Some(plan) = plan.flatten() {
         let mut reader = online::Reader::sections(plan, header);
         let restored = restore_online(&mut reader, &header, job);
-        // The times in a strange video may be wrong. Reading it from start to
-        // end does not need them.
-        if restored.is_ok() || reader.broken() == 0 || worker::cancelled() {
+        // The times in a strange video may be wrong, or the computer cannot
+        // run so many programs. Reading from start to end needs neither.
+        if restored.is_ok() || !reader.may_differ() || worker::cancelled() {
             let restored = restored?;
             drop(reader);
             return job.keep(restored);
         }
+        // Ends the other programs first.
+        drop(reader);
+        details::again();
         eprintln!("Trying again, from start to end...");
     }
     let size = (header.width, header.height);
