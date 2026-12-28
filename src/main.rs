@@ -2469,6 +2469,8 @@ fn decode_online(
     let restored = restore_online(&mut reader, &header, job)?;
     drop(reader);
     drop(process);
+    // That may have taken a moment too.
+    worker::check()?;
     job.keep(restored)
 }
 

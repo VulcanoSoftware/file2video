@@ -639,8 +639,8 @@ enum Frame {
     New(Option<u32>, Vec<f32>),
     /// Exactly the same as the previous frame.
     Same,
-    /// All frames of a picture together, and how many that are.
-    Several(u32, Vec<f32>, u64),
+    /// All frames of a picture together.
+    Several(Shown),
 }
 
 /// Measures frames while the reader is busy with the previous ones.
@@ -738,14 +738,8 @@ impl Incoming {
             // The other side hangs up at the end.
             Self::Frames(frames, _) => frames.recv().ok(),
             Self::Sections(sections) => loop {
-                if let Some(Shown {
-                    picture,
-                    values,
-                    frames,
-                    _space,
-                }) = sections.waiting.pop_front()
-                {
-                    return Some(Ok(Frame::Several(picture, values, frames)));
+                if let Some(shown) = sections.waiting.pop_front() {
+                    return Some(Ok(Frame::Several(shown)));
                 }
                 match sections.ordered.next()? {
                     Ok((complete, shown)) => {
@@ -796,7 +790,7 @@ struct Shown {
     picture: u32,
     values: Vec<f32>,
     frames: u64,
-    _space: Taken,
+    space: Taken,
 }
 
 /// How many pictures may still be added to the memory.
@@ -973,7 +967,7 @@ impl Plan {
                 shown.frames += u64::from(every);
             } else {
                 shown.push(Shown {
-                    _space: self.space.take()?,
+                    space: self.space.take()?,
                     picture: *picture,
                     values: values.clone(),
                     frames: u64::from(every),
@@ -1107,6 +1101,8 @@ pub struct Reader {
     /// The weighted certainties of the last frame, the picture that it shows,
     /// and whether that belongs to the next group.
     values: Vec<f32>,
+    /// The room in memory for `values`, when those are from a section.
+    space: Option<Taken>,
     picture: Option<u32>,
     ahead: bool,
     first: u32,
@@ -1277,6 +1273,7 @@ impl Reader {
             group: vec![0.0; places * GROUP],
             flips,
             values: Vec::new(),
+            space: None,
             picture: None,
             ahead: false,
             first: 0,
@@ -1341,10 +1338,12 @@ impl Reader {
                     }
                 }
                 Frame::Same => {}
-                Frame::Several(picture, values, count) => {
-                    self.picture = Some(picture);
-                    self.values = values;
-                    frames = count;
+                Frame::Several(shown) => {
+                    self.picture = Some(shown.picture);
+                    self.values = shown.values;
+                    // After the old values are gone.
+                    self.space = Some(shown.space);
+                    frames = shown.frames;
                 }
             }
             self.frames += frames;
@@ -1983,6 +1982,62 @@ mod tests {
         drop(first);
         let _third = space.take().unwrap();
         assert!(space.take().is_err());
+    }
+
+    #[test]
+    fn the_picture_in_use_counts_too() {
+        let header = header(false);
+        let map = Map::new(&header);
+        let section = Section {
+            start: None,
+            length: None,
+        };
+        let plan = Arc::new(Plan {
+            tools: Tools {
+                ffmpeg: PathBuf::new(),
+                ffprobe: None,
+                threads: 1,
+                gpu: crate::video::Gpu::Off,
+            },
+            input: PathBuf::new(),
+            header,
+            places: Vec::new(),
+            seconds: 1.0,
+            sections: vec![section],
+            jobs: 1,
+            every: 1,
+            space: Space::new(1),
+            running: Mutex::default(),
+        });
+        let work = {
+            let (plan, size) = (Arc::clone(&plan), map.size);
+            move |_, _: &Signals| {
+                let shown = Shown {
+                    picture: 0,
+                    values: vec![0.0; size],
+                    frames: 1,
+                    space: plan.space.take()?,
+                };
+                Ok((true, vec![shown]))
+            }
+        };
+        let sections = Sections {
+            plan: Arc::clone(&plan),
+            full: Arc::default(),
+            ordered: Ordered::new(1, 1, work),
+            complete: Vec::new(),
+            waiting: VecDeque::new(),
+            again: Vec::new(),
+            failed: false,
+        };
+        let incoming = Incoming::Sections(Box::new(sections));
+        let mut reader = Reader::with(header, map, 1, incoming);
+        reader.next_group().unwrap();
+        // The reader still has the values of the picture.
+        assert!(!reader.values.is_empty());
+        assert!(plan.space.take().is_err());
+        drop(reader);
+        assert!(plan.space.take().is_ok());
     }
 
     #[test]
