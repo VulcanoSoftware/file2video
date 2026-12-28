@@ -938,7 +938,8 @@ fn answer(command: &mut Command, patience: Duration) -> Option<String> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let text = reader.join().ok()?.ok()?;
-    process.done().ok()?;
+    let left = patience.saturating_sub(started.elapsed());
+    process.done_within(left).ok()?;
     Some(text)
 }
 
@@ -1122,14 +1123,17 @@ pub struct Process {
 impl Process {
     /// Waits for the end of a program that has nothing more to say, and tells
     /// whether all went well. It is stopped when it does not end by itself.
-    pub fn done(mut self) -> io::Result<()> {
-        const PATIENCE: Duration = Duration::from_secs(5);
+    pub fn done(self) -> io::Result<()> {
+        self.done_within(Duration::from_secs(5))
+    }
+
+    fn done_within(mut self, patience: Duration) -> io::Result<()> {
         let started = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait()? {
                 break status;
             }
-            if started.elapsed() >= PATIENCE {
+            if started.elapsed() >= patience || crate::worker::cancelled() {
                 return Err(io::Error::other("FFmpeg does not stop"));
             }
             std::thread::sleep(Duration::from_millis(1));

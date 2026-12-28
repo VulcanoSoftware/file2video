@@ -36,7 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::NamedTempFile;
@@ -742,6 +742,7 @@ impl Incoming {
                     picture,
                     values,
                     frames,
+                    _space,
                 }) = sections.waiting.pop_front()
                 {
                     return Some(Ok(Frame::Several(picture, values, frames)));
@@ -773,6 +774,8 @@ pub struct Plan {
     jobs: usize,
     /// One of this many frames is enough when the video is not damaged.
     every: u8,
+    /// For the pictures of all sections in memory.
+    space: Space,
     /// The FFmpegs that are busy, by their number in the system, so that they
     /// can be stopped while something waits for their frames.
     running: Mutex<HashMap<u32, Process>>,
@@ -793,6 +796,35 @@ struct Shown {
     picture: u32,
     values: Vec<f32>,
     frames: u64,
+    _space: Taken,
+}
+
+/// How many pictures may still be added to the memory.
+#[derive(Clone)]
+struct Space(Arc<AtomicUsize>);
+
+/// Room for one picture, until it is dropped.
+struct Taken(Space);
+
+impl Space {
+    fn new(pictures: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(pictures)))
+    }
+
+    fn take(&self) -> io::Result<Taken> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .map(|_| Taken(self.clone()))
+            .map_err(|_| io::Error::other("the sections need too much memory"))
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Plan {
@@ -829,9 +861,9 @@ impl Plan {
             .fold(0.0, f64::max);
         let shown = longest / seconds * header.pictures() as f64;
         let frames = header.width * header.height * 3 / 2 * 24;
-        let memory = crate::space::memory().unwrap_or(2 << 30) as f64;
         // Half of it, because other programs need some too.
-        let fitting = fitting(memory / 2.0, picture as f64 * shown, frames as f64);
+        let memory = crate::space::memory().unwrap_or(2 << 30) as f64 / 2.0;
+        let fitting = fitting(memory, picture as f64 * shown, frames as f64);
         let jobs = (threads / threads_each + spare)
             .min(fitting)
             .min(sections.len());
@@ -847,6 +879,8 @@ impl Plan {
             sections,
             jobs,
             every,
+            // The pictures may be divided differently than expected.
+            space: Space::new(((memory - (jobs * frames) as f64) / picture as f64) as usize),
             running: Mutex::default(),
         })
     }
@@ -911,10 +945,6 @@ impl Plan {
         signals: &Signals,
     ) -> io::Result<(bool, Vec<Shown>)> {
         let section = self.sections[at];
-        // What `new` counted on, and a little more for times that are not
-        // exact.
-        let pictures = self.picture_at(length(&self.sections, at, self.seconds));
-        let most = 2 * pictures as usize + GROUP;
         let expected = self.picture_at(section.start.unwrap_or(0.0)) as u32;
         let measurer = Measurer {
             header: self.header,
@@ -942,10 +972,8 @@ impl Plan {
                 add(&mut shown.values, values);
                 shown.frames += u64::from(every);
             } else {
-                if shown.len() == most {
-                    return Err(io::Error::other("a section has too many pictures"));
-                }
                 shown.push(Shown {
+                    _space: self.space.take()?,
                     picture: *picture,
                     values: values.clone(),
                     frames: u64::from(every),
@@ -1945,6 +1973,17 @@ pub fn encode<R: Read + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_in_memory_have_a_limit() {
+        let space = Space::new(2);
+        let first = space.take().unwrap();
+        let _second = space.take().unwrap();
+        assert!(space.take().is_err());
+        drop(first);
+        let _third = space.take().unwrap();
+        assert!(space.take().is_err());
+    }
 
     #[test]
     fn all_sections_in_memory_count() {
