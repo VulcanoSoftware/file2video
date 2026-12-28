@@ -826,10 +826,11 @@ impl Plan {
             .fold(0.0, f64::max);
         let shown = longest / seconds * header.pictures() as f64;
         let frames = header.width * header.height * 3 / 2 * 24;
-        let each = 2.0 * picture as f64 * shown + frames as f64;
         let memory = crate::space::memory().unwrap_or(2 << 30) as f64;
+        // Half of it, because other programs need some too.
+        let fitting = fitting(memory / 2.0, picture as f64 * shown, frames as f64);
         let jobs = (threads / threads_each + spare)
-            .min((memory / 2.0 / each) as usize)
+            .min(fitting)
             .min(sections.len());
         (jobs > 1).then(|| Self {
             tools: Tools {
@@ -941,6 +942,16 @@ impl Plan {
         })?;
         Ok((ended, shown))
     }
+}
+
+/// How many sections fit in the memory at the same time, when each has this
+/// many bytes of values and its FFmpeg needs this many for frames.
+fn fitting(memory: f64, values: f64, frames: f64) -> usize {
+    /// Besides those that are being read: one that is ready, the one that is
+    /// used, and up to three that are read again.
+    const OTHERS: f64 = 5.0;
+    // Below zero becomes zero.
+    ((memory - OTHERS * values) / (values + frames)) as usize
 }
 
 /// How long a section is, in a video of this many seconds.
@@ -1915,6 +1926,14 @@ pub fn encode<R: Read + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_sections_in_memory_count() {
+        // Three with their frames, and five without.
+        assert_eq!(fitting(3.0 * 30.0 + 5.0 * 10.0, 10.0, 20.0), 3);
+        assert_eq!(fitting(139.0, 10.0, 20.0), 2);
+        assert_eq!(fitting(20.0, 10.0, 20.0), 0);
+    }
 
     fn header(plain: bool) -> Header {
         Header {
