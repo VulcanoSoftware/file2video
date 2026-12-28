@@ -97,6 +97,18 @@ impl<T: Send + 'static> Ordered<T> {
         jobs: usize,
         work: impl Fn(usize, &AtomicBool) -> io::Result<T> + Send + Sync + 'static,
     ) -> Self {
+        Self::with(count, jobs, work, |run| {
+            std::thread::Builder::new().spawn(run)
+        })
+    }
+
+    /// `start` starts a thread.
+    fn with(
+        count: usize,
+        jobs: usize,
+        work: impl Fn(usize, &AtomicBool) -> io::Result<T> + Send + Sync + 'static,
+        mut start: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 next: 0,
@@ -107,10 +119,11 @@ impl<T: Send + 'static> Ordered<T> {
             stop: AtomicBool::new(false),
         });
         let work = Arc::new(work);
+        // When the system refuses a thread, those that did start do the work.
         let threads = (0..jobs)
-            .map(|_| {
+            .map_while(|_| {
                 let (shared, work) = (Arc::clone(&shared), Arc::clone(&work));
-                std::thread::spawn(move || {
+                let run = move || {
                     loop {
                         let mut state = shared.state();
                         // Finished pieces that wait take memory too.
@@ -134,7 +147,8 @@ impl<T: Send + 'static> Ordered<T> {
                         shared.state().done.insert(piece, result);
                         shared.changed.notify_all();
                     }
-                })
+                };
+                start(Box::new(run)).ok()
             })
             .collect();
         Self {
@@ -167,7 +181,12 @@ impl<T> Iterator for Ordered<T> {
         }
         loop {
             let wanted = state.wanted;
-            if let Some(result) = state.done.remove(&wanted) {
+            let result = if self.threads.is_empty() {
+                Some(Err(io::Error::other("no thread could start")))
+            } else {
+                state.done.remove(&wanted)
+            };
+            if let Some(result) = result {
                 state.wanted += 1;
                 self.shared.changed.notify_all();
                 return Some(result);
@@ -228,6 +247,31 @@ mod tests {
         let rest: Vec<usize> = pieces.by_ref().map(Result::unwrap).collect();
         assert_eq!(rest, (1..40).collect::<Vec<_>>());
         assert!(pieces.next().is_none());
+    }
+
+    #[test]
+    fn refused_threads_are_not_needed() {
+        for most in [0, 1, 2] {
+            let mut started = 0;
+            let mut pieces = Ordered::with(
+                5,
+                4,
+                |piece, _| Ok(piece),
+                |run| {
+                    if started == most {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    started += 1;
+                    std::thread::Builder::new().spawn(run)
+                },
+            );
+            if most == 0 {
+                assert!(pieces.next().unwrap().is_err());
+            } else {
+                let pieces: Vec<_> = pieces.map(Result::unwrap).collect();
+                assert_eq!(pieces, [0, 1, 2, 3, 4]);
+            }
+        }
     }
 
     #[test]
