@@ -6,7 +6,7 @@
 //! ready (and was read back, with `--verify`): a job that fails leaves nothing
 //! on YouTube. A connection that breaks continues where it was.
 
-use super::account::Account;
+use super::account::{self, Account};
 use super::{Privacy, link, setup, web};
 use crate::mp4::read_at;
 use crate::video::size_text;
@@ -941,6 +941,17 @@ fn refusal(answer: &web::Answer) -> String {
     format!("{advice} ({})", answer.problem())
 }
 
+/// Forgets which videos are on YouTube.
+pub fn forget_all() -> Result<()> {
+    let file = Uploaded::file();
+    match fs::remove_file(&file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not remove {}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Remembers which videos are on YouTube, so that a job in several parts that
 /// continues does not upload them twice.
 struct Uploaded;
@@ -984,6 +995,10 @@ impl Uploaded {
 
     /// Only costs another upload when this fails.
     fn remember(path: &Path, link: &str, privacy: Privacy, connection: Option<&str>) {
+        // Disconnecting forgets everything, also what was still on its way.
+        if !account::is_current(connection) {
+            return;
+        }
         let Some(about) = Self::about(path) else {
             return;
         };

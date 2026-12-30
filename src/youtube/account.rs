@@ -98,6 +98,11 @@ pub fn is_connected() -> bool {
     Account::load().is_some()
 }
 
+/// Whether this connection is still the one that is remembered.
+pub fn is_current(connection: Option<&str>) -> bool {
+    Account::load().is_some_and(|account| account.connection.as_deref() == connection)
+}
+
 /// Writes down who the program is, and the permission if there is one.
 fn save(client: &Client, account: Option<&Account>) -> Result<()> {
     let folder = super::folder();
@@ -424,6 +429,7 @@ pub fn disconnect() -> Result<()> {
     };
     let answer = web::post(&web::revoke(), &[("token", &account.refresh)]);
     save(&account.client, None)?;
+    super::upload::forget_all()?;
     worker::send("done", &[&file().display()]);
     match answer {
         Ok(answer) if answer.status == 200 || answer.reason() == "invalid_token" => {

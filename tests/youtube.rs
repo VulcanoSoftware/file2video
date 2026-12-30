@@ -56,6 +56,8 @@ struct Tube {
     hold: Option<Receiver<()>>,
     /// What YouTube makes of the choice who can see a video.
     privacy: Option<&'static str>,
+    /// The file with the account, to disconnect when a video is whole.
+    disconnects: Option<PathBuf>,
     forms: Vec<String>,
 }
 
@@ -292,7 +294,7 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
             _ => {}
         }
     }
-    let privacy = tube.privacy;
+    let (privacy, disconnects) = (tube.privacy, tube.disconnects.clone());
     let video = &mut tube.videos[number];
     assert!(!video.whole || range == "*", "there is nothing to add");
     video.early += usize::from(range != "*" && total == "*");
@@ -302,6 +304,9 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
         return false;
     }
     if video.whole {
+        if let Some(account) = disconnects {
+            fs::write(account, r#"{"client_id":"me","client_secret":"s"}"#).unwrap();
+        }
         let chosen = ["unlisted", "private", "public"]
             .into_iter()
             .find(|name| video.about.contains(&format!("\"{name}\"")));
@@ -760,13 +765,30 @@ fn an_account_is_connected_and_forgotten() {
     server.tube().refuses = Some(("403 No", "accessNotConfigured"));
     let said = server.fail(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"]);
     assert!(said.contains("googleapis.com?project=mine"), "{said}");
+    fs::write(server.path("uploads.json"), "[]").unwrap();
     server.succeed(&["youtube", "disconnect"]);
+    // Which files are on YouTube is nobody's business any more.
+    assert!(!server.path("uploads.json").exists());
     // The registration at Google stays, but the permission does not.
     let left = fs::read_to_string(server.path("youtube.json")).unwrap();
     assert!(left.contains("me.apps") && !left.contains("stays"));
     let said = server.fail(&["youtube", "status"]);
     assert!(said.contains("not connected"), "{said}");
     assert!(server.tube().forms.last().unwrap().contains("token=stays"));
+}
+
+#[test]
+fn nothing_is_remembered_after_disconnecting() {
+    let server = Server::connected();
+    server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
+    server.succeed(&["upload", "a.mp4"]);
+    assert!(server.path("uploads.json").exists());
+    fs::remove_file(server.path("uploads.json")).unwrap();
+    // This upload was not ready yet when somebody disconnected.
+    server.tube().disconnects = Some(server.path("youtube.json"));
+    server.succeed(&["upload", "a.mp4"]);
+    assert!(!server.path("uploads.json").exists());
 }
 
 /// Makes something that behaves like yt-dlp and gives this video.
