@@ -4161,7 +4161,10 @@ impl Making<'_> {
                 .as_ref()
                 .map(|uploads| uploads.follow(&path))
                 .transpose()?;
-            let Made { frames, seen } = self.report(source, &path)?;
+            let made = self.report(source, &path);
+            // The problem at YouTube, and not what stopping led to.
+            let refused = || uploads.as_ref().and_then(youtube::Uploads::refused);
+            let Made { frames, seen } = made.map_err(|error| refused().unwrap_or(error))?;
             let state = if verify {
                 self.read_back(source, &path, seen)?
             } else {

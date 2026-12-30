@@ -2962,6 +2962,15 @@ impl eframe::App for App {
                             }
                             if done && (sent || matches!(self.task, Task::Create | Task::Restore)) {
                                 match self.tab {
+                                    // The rest of the queue still has to be made.
+                                    Tab::Create
+                                        if sent
+                                            && !self.create.together
+                                            && !self.create.waiting.is_empty() =>
+                                    {
+                                        let next = self.create.waiting.remove(0);
+                                        self.choose(Field::Input, next);
+                                    }
                                     Tab::Create => {
                                         self.create.unfinished = None;
                                         self.create.partial = false;
@@ -3284,12 +3293,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        let video = dir.join("0.mp4").display().to_string();
         let problem = format!(
             "Error: 0.mp4 {}: {}; make one. Upload it later",
             youtube::NOT_THERE,
             youtube::NO_CHANNEL
         );
-        let script = format!("printf '@done\\t0.mp4\\n' >&2; echo '{problem}' >&2; exit 1");
+        let script = format!("printf '@done\\t{video}\\n' >&2; echo '{problem}' >&2; exit 1");
         let mut app = with_worker(dir, &script, &[10, 20]);
         app.tube.connected = true;
         let ctx = egui::Context::default();
@@ -3301,16 +3311,21 @@ mod tests {
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Your video is ready, but not on YouTube yet");
         find(&shapes, "Make a channel");
-        let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\t0.mp4\\thttps://youtu.be/a\\n@done\\t0.mp4\\n' >&2";
+        let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\tVIDEO\\thttps://youtu.be/a\\n@done\\tVIDEO\\n' >&2";
+        let script = script.replace("VIDEO", &video);
         let script = script.replace("asked", &dir.join("asked").display().to_string());
         fs::write(&app.program, script).unwrap();
         fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
         click(&mut app, &ctx, "Upload to YouTube");
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         let asked = fs::read_to_string(dir.join("asked")).unwrap();
-        assert_eq!(asked.trim(), "upload --privacy=unlisted 0.mp4");
+        assert_eq!(asked.trim(), format!("upload --privacy=unlisted {video}"));
         assert!(matches!(app.outcome, Some(Outcome::Done { .. })));
         assert!(app.tube.left().is_empty());
+        // The second file still has to be made.
+        click(&mut app, &ctx, "Back");
+        assert_eq!(app.create.input, Some(dir.join("1.txt")));
+        assert!(app.create.waiting.is_empty() && app.outcome.is_none());
     }
 
     #[test]

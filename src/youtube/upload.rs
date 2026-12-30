@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -36,6 +36,11 @@ const TRIES: u32 = 3;
 const BUSY: Duration = Duration::from_secs(120);
 /// How long the making of a video waits for the first answer of YouTube.
 const FIRST: Duration = Duration::from_secs(20);
+
+/// How long somebody may take to make a channel, and how often this looks
+/// whether it is there. Every look can count for the limit of the day.
+const CHANNEL_TIME: Duration = Duration::from_secs(600);
+const CHANNEL_PAUSE: Duration = Duration::from_secs(20);
 
 /// The window looks for these. The first two are for the user to solve.
 pub const NO_CHANNEL: &str = "this Google account has no YouTube channel yet";
@@ -84,8 +89,6 @@ struct State {
     /// Goes up when the video starts from the beginning again.
     turn: u32,
     phase: Phase,
-    /// YouTube gave its first answer; what the user has to do, if anything.
-    answer: Option<Option<String>>,
 }
 
 /// Tells the thread that uploads about a video that is being made.
@@ -139,25 +142,6 @@ impl Feed {
         }
     }
 
-    /// Waits for the first answer of YouTube, but not for long. Fails when
-    /// making a video to upload is useless.
-    fn wait_for_answer(&self) -> Result<()> {
-        let since = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        while since.elapsed() < FIRST {
-            worker::check()?;
-            match &state.answer {
-                Some(Some(problem)) => bail!("{problem}"),
-                Some(None) => break,
-                None => {}
-            }
-            let wait = Duration::from_millis(250);
-            let waited = self.changed.wait_timeout(state, wait);
-            state = waited.unwrap_or_else(|error| error.into_inner()).0;
-        }
-        Ok(())
-    }
-
     /// The file, and which one it is.
     fn file(&self) -> Option<(Arc<File>, u32)> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -196,6 +180,19 @@ impl Drop for Following {
     }
 }
 
+/// Whether YouTube takes videos from this user.
+#[derive(Clone, Default)]
+enum Answer {
+    #[default]
+    Unknown,
+    /// The user is making a channel, which takes longer than an answer.
+    Helping,
+    /// Also when the limit of today is reached: that goes away by itself.
+    Good,
+    /// Not before the user does this.
+    Refused(String),
+}
+
 /// What the thread tells.
 #[derive(Default)]
 struct Counts {
@@ -203,6 +200,56 @@ struct Counts {
     ready: AtomicU64,
     sent: AtomicU64,
     stop: AtomicBool,
+    answer: Mutex<Answer>,
+    answered: Condvar,
+}
+
+impl Counts {
+    fn answer(&self) -> MutexGuard<'_, Answer> {
+        self.answer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn tell(&self, answer: Answer) {
+        if let Answer::Refused(problem) = &answer {
+            // Before `current`, because `follow` looks in the other order.
+            *self.answer() = answer.clone();
+            if current().is_some() {
+                worker::give_up(problem);
+            }
+        }
+        *self.answer() = answer;
+        self.answered.notify_all();
+    }
+
+    /// Fails when making a video to upload is useless.
+    fn allowed(&self) -> Result<()> {
+        match &*self.answer() {
+            Answer::Refused(problem) => bail!("{problem}"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Waits for the first answer of YouTube, but not for long: without a
+    /// connection the video can be made already.
+    fn wait_for_answer(&self) -> Result<()> {
+        let since = Instant::now();
+        let patience = if web::is_test() { FIRST / 10 } else { FIRST };
+        let mut answer = self.answer();
+        while match &*answer {
+            Answer::Unknown => since.elapsed() < patience,
+            Answer::Helping => true,
+            _ => false,
+        } {
+            worker::check()?;
+            let wait = Duration::from_millis(250);
+            let waited = self.answered.wait_timeout(answer, wait);
+            answer = waited.unwrap_or_else(|error| error.into_inner()).0;
+        }
+        drop(answer);
+        self.allowed()
+    }
 }
 
 /// Uploads videos one after the other, on its own thread.
@@ -211,8 +258,6 @@ pub struct Uploads {
     videos: Option<Sender<Arc<Feed>>>,
     thread: Option<JoinHandle<Vec<(PathBuf, anyhow::Error)>>>,
     counts: Arc<Counts>,
-    /// Whether YouTube was asked for permission for a video.
-    asked: AtomicBool,
 }
 
 impl Uploads {
@@ -234,7 +279,6 @@ impl Uploads {
             videos: Some(videos),
             thread: Some(thread),
             counts,
-            asked: AtomicBool::new(false),
         })
     }
 
@@ -245,7 +289,6 @@ impl Uploads {
                 file: None,
                 turn: 0,
                 phase: Phase::Making,
-                answer: None,
             }),
             changed: Condvar::new(),
         });
@@ -260,13 +303,17 @@ impl Uploads {
     /// YouTube will not accept it before the user does something.
     pub fn follow(&self, path: &Path) -> Result<Following> {
         let following = Following(self.add(path));
-        // Later ones can have to wait for the ones before them.
-        if !self.asked.swap(true, Ordering::Relaxed) {
-            details::step("Asking YouTube");
-            following.0.wait_for_answer()?;
-        }
+        details::step("Asking YouTube");
+        self.counts.wait_for_answer()?;
         *current() = Some(following.0.clone());
+        // It can come late. From here on, that stops the work.
+        self.counts.allowed()?;
         Ok(following)
+    }
+
+    /// Why a video that was being made is not needed any more.
+    pub fn refused(&self) -> Option<anyhow::Error> {
+        self.counts.allowed().err()
     }
 
     /// Uploads a video that is ready, unless an earlier job did that.
@@ -280,7 +327,6 @@ impl Uploads {
 
     /// Uploads a video that is ready.
     pub fn upload(&self, path: &Path) -> Result<()> {
-        self.asked.store(true, Ordering::Relaxed);
         Following(self.add(path)).ready()?;
         Ok(())
     }
@@ -428,9 +474,11 @@ impl Uploader {
     fn video(&mut self, feed: &Feed) -> Result<Option<(String, Privacy)>> {
         let before = self.counts.sent.load(Ordering::Relaxed);
         // First, because the user may have to do something before this works.
-        let first = self.begin(&feed.path);
+        let first = self.begin_with_channel(&feed.path);
         let problem = first.as_ref().err().map(|error| format!("{error:#}"));
-        feed.change(|state| state.answer = Some(problem.filter(|text| needs_user(text))));
+        let refused = problem.filter(|text| needs_user(text));
+        self.counts
+            .tell(refused.map_or(Answer::Good, Answer::Refused));
         let mut session = Some(first?);
         let mut lost = 0;
         loop {
@@ -543,6 +591,46 @@ impl Uploader {
                 return Ok(None);
             }
         }
+    }
+
+    /// Like `begin`, but helps somebody without a channel. No program can make
+    /// one for them, so this opens the page, and goes on when it is there.
+    fn begin_with_channel(&mut self, path: &Path) -> Result<String> {
+        let missing = |begun: &Result<String>| {
+            let error = begun.as_ref().err();
+            error.is_some_and(|error| format!("{error:#}").contains(NO_CHANNEL))
+        };
+        let mut begun = self.begin(path);
+        // A script has nobody who can do it.
+        if !missing(&begun) || !(worker::active() || io::stderr().is_terminal()) {
+            return begun;
+        }
+        self.counts.tell(Answer::Helping);
+        details::step(
+            "Press \"Create channel\" in the browser that opens; file2video then goes on by itself",
+        );
+        worker::send("page", &[&setup::CHANNEL]);
+        super::show_page(setup::CHANNEL);
+        eprintln!(
+            "Your Google account has no YouTube channel yet. Make one at {}, with the same Google account; any name is good. file2video goes on when it is there.",
+            setup::CHANNEL
+        );
+        let pause = if web::is_test() {
+            Duration::from_millis(100)
+        } else {
+            CHANNEL_PAUSE
+        };
+        let started = Instant::now();
+        while missing(&begun) && started.elapsed() < CHANNEL_TIME {
+            self.rest(pause)?;
+            begun = self.begin(path);
+        }
+        worker::send("page", &[&""]);
+        if begun.is_ok() {
+            eprintln!("The channel is there.");
+            details::step("The channel is there");
+        }
+        begun
     }
 
     /// Tells YouTube about the video; gives the address for the pieces.
@@ -742,7 +830,7 @@ pub fn check(account: Account) -> Result<()> {
         privacy: Privacy::Private,
         counts: Arc::default(),
     };
-    match sender.begin(Path::new("file2video.mp4")) {
+    match sender.begin_with_channel(Path::new("file2video.mp4")) {
         Ok(session) => forget(&session),
         Err(error) if needs_user(&format!("{error:#}")) => return Err(error),
         // The limit of today, for example, says nothing about tomorrow.

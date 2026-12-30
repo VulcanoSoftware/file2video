@@ -93,10 +93,21 @@ pub fn cancelled() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
+/// Why the rest of the work is not needed any more.
+static USELESS: OnceLock<String> = OnceLock::new();
+
+/// Stops the job like a cancellation, but with a problem to show.
+pub fn give_up(problem: &str) {
+    let _ = USELESS.set(problem.to_owned());
+}
+
 /// Fails once the job is cancelled. Long loops call this, so that the normal
 /// error path stops FFmpeg and removes temporary files. During a pause they
 /// wait here, and FFmpeg waits for them.
 pub fn check() -> io::Result<()> {
+    if let Some(problem) = USELESS.get() {
+        return Err(io::Error::other(problem.as_str()));
+    }
     while PAUSED.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }

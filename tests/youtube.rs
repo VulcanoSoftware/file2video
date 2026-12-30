@@ -46,6 +46,8 @@ struct Tube {
     allowed: Option<usize>,
     /// Why YouTube refuses every video: the status and the reason.
     refuses: Option<(&'static str, &'static str)>,
+    /// How long it thinks about that.
+    slow: Duration,
     /// What YouTube makes of the choice who can see a video.
     privacy: Option<&'static str>,
     forms: Vec<String>,
@@ -221,6 +223,7 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     assert!(allowed, "{}", request.line);
     if method == "POST" && path.starts_with("/upload?uploadType=resumable") {
         if let Some((status, reason)) = tube.refuses {
+            std::thread::sleep(tube.slow);
             answer(to, status, "", &problem(reason));
             return true;
         }
@@ -500,6 +503,94 @@ fn no_video_is_made_when_the_user_has_to_do_something_first() {
     assert!(server.path("a.mp4").exists());
     server.tube().refuses = None;
     server.succeed(&["upload", "a.mp4"]);
+}
+
+#[test]
+fn a_late_refusal_stops_the_work() {
+    let server = Server::connected();
+    server.file("data.bin", 40_000_000);
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    // The job starts with the video before that.
+    server.tube().slow = Duration::from_secs(4);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password", "--youtube"];
+    let said = server.fail(&arguments);
+    assert!(said.contains("no YouTube channel yet"), "{said}");
+    assert!(!said.contains("is ready"), "{said}");
+    assert!(!server.path("a.mp4").exists());
+}
+
+#[test]
+fn an_upload_of_an_earlier_part_also_gives_the_answer() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 300_000);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password"];
+    let arguments = [&arguments[..], &["--split", "200000", "--youtube"]].concat();
+    // Both videos are made, but neither is uploaded.
+    server.tube().allowed = Some(0);
+    server.fail(&arguments);
+    server.tube().allowed = None;
+    let parts = || {
+        let files = fs::read_dir(server.folder.path()).unwrap().flatten();
+        let names = files.map(|file| file.file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|name| name.ends_with(".mp4")).collect();
+        names.sort();
+        names
+    };
+    let all = parts();
+    assert_eq!(all.len(), 2, "{all:?}");
+    fs::remove_file(server.path(&all[1])).unwrap();
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    let again = [&arguments[..], &["--missing", "again"]].concat();
+    let said = server.fail(&again);
+    assert!(said.contains("no YouTube channel yet"), "{said}");
+    assert_eq!(parts(), all[..1], "{said}");
+    server.tube().refuses = None;
+    server.succeed(&again);
+    let sent = server.tube().videos.len();
+    for number in 0..sent {
+        let name = format!("got{number}.mp4");
+        fs::write(server.path(&name), &server.tube().videos[number].data).unwrap();
+    }
+    assert_eq!(sent, 2);
+    server.succeed(&["decode", "got0.mp4", "got1.mp4", "restored.bin"]);
+    assert!(fs::read(server.path("restored.bin")).unwrap() == data);
+}
+
+#[test]
+fn a_job_goes_on_when_the_user_made_a_channel() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 1000);
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    let mut child = server
+        .command(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut until = |start: &str| {
+        lines
+            .find_map(|line| line.ok().filter(|line| line.starts_with(start)))
+            .expect(start)
+    };
+    assert!(until("@page").ends_with("/create_channel"));
+    // It waits before the work.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!server.path("a.mp4").exists());
+    server.tube().refuses = None;
+    assert_eq!(until("@page"), "@page\t");
+    // Either can be first.
+    let more: Vec<String> = lines.map(Result::unwrap).collect();
+    for start in ["@link", "@done"] {
+        assert!(more.iter().any(|line| line.starts_with(start)), "{start}");
+    }
+    assert!(child.wait().unwrap().success());
+    drop(stdin);
+    assert_eq!(server.tube().videos.len(), 1);
+    assert!(server.restore(0) == data);
 }
 
 #[test]

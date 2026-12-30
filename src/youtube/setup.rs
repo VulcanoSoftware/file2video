@@ -37,7 +37,7 @@ pub const STEPS: [Step; 5] = [
     Step {
         title: "Have a YouTube channel",
         lines: &[
-            "Open the page and make a channel. Any name is good.",
+            "Open the page and press \"Create channel\". Any name is good. Google only lets you do this yourself.",
             "Do you see your own channel or the start page of YouTube? Then you already have one.",
         ],
         page: Some(CHANNEL),

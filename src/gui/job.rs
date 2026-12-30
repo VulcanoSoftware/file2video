@@ -472,7 +472,8 @@ impl Job {
                 Event::Moved => self.moved = true,
                 Event::Link(path, link) => self.links.push((path, link)),
                 Event::Uploaded(bytes) => self.uploaded = bytes,
-                Event::Page(page) => self.page = Some(page),
+                // An empty one: that is done.
+                Event::Page(page) => self.page = (!page.is_empty()).then_some(page),
                 Event::Open(path) => {
                     // Nothing stays afterwards.
                     self.done.clear();
