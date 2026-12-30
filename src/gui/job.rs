@@ -62,6 +62,12 @@ enum Event {
     Done(PathBuf),
     /// A video of an earlier job is ready, but not here any more.
     Moved,
+    /// A video is on YouTube, with this link.
+    Link(PathBuf, String),
+    /// How many bytes are on YouTube.
+    Uploaded(u64),
+    /// A page that somebody has to visit.
+    Page(String),
     /// Where the files of a video are for now.
     Open(PathBuf),
     /// A file in a video, and its size.
@@ -122,6 +128,12 @@ fn parse(line: &str) -> Event {
                 text: unescape(fields.next()?),
             }),
             "open" => Event::Open(PathBuf::from(unescape(fields.next()?))),
+            "link" => Event::Link(
+                PathBuf::from(unescape(fields.next()?)),
+                unescape(fields.next()?),
+            ),
+            "uploaded" => Event::Uploaded(fields.next()?.parse().ok()?),
+            "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
             _ => return None,
@@ -196,6 +208,9 @@ pub struct Job {
     /// Somebody saw it.
     shown: bool,
     done: Vec<PathBuf>,
+    links: Vec<(PathBuf, String)>,
+    uploaded: u64,
+    page: Option<String>,
     moved: bool,
     details: Details,
     live: Vec<(String, String)>,
@@ -299,6 +314,9 @@ impl Job {
             open: None,
             shown: false,
             done: Vec::new(),
+            links: Vec::new(),
+            uploaded: 0,
+            page: None,
             moved: false,
             details: Vec::new(),
             live: Vec::new(),
@@ -343,6 +361,20 @@ impl Job {
 
     pub fn take_found(&mut self) -> Vec<Match> {
         std::mem::take(&mut self.found)
+    }
+
+    /// The videos that are on YouTube.
+    pub fn take_links(&mut self) -> Vec<(PathBuf, String)> {
+        std::mem::take(&mut self.links)
+    }
+
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded
+    }
+
+    /// The page that should be open in the browser now.
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
     }
 
     pub fn graph(&self) -> &Graph {
@@ -438,6 +470,9 @@ impl Job {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
                 Event::Moved => self.moved = true,
+                Event::Link(path, link) => self.links.push((path, link)),
+                Event::Uploaded(bytes) => self.uploaded = bytes,
+                Event::Page(page) => self.page = Some(page),
                 Event::Open(path) => {
                     // Nothing stays afterwards.
                     self.done.clear();
@@ -634,6 +669,11 @@ mod tests {
             Event::Done(PathBuf::from("/tmp/my video.mp4"))
         );
         assert_eq!(parse("@moved\t/tmp/my video.mp4"), Event::Moved);
+        assert_eq!(
+            parse("@link\t/tmp/a.mp4\thttps://youtu.be/x"),
+            Event::Link("/tmp/a.mp4".into(), "https://youtu.be/x".into())
+        );
+        assert_eq!(parse("@uploaded\t7"), Event::Uploaded(7));
         assert_eq!(parse("@file\ta/b.txt\t5"), Event::File("a/b.txt".into(), 5));
         for other in ["GPU: unknown", "@progress\tx", "@future\t1", ""] {
             assert_eq!(parse(other), Event::Log(other.to_owned()));

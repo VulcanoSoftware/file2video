@@ -11,7 +11,7 @@ struct Step {
     text: &'static str,
 }
 
-const STEPS: [Step; 7] = [
+const STEPS: [Step; 8] = [
     Step {
         tab: Tab::Create,
         card: "",
@@ -29,6 +29,12 @@ const STEPS: [Step; 7] = [
         card: "Kind of video",
         title: "Choose how it looks",
         text: "Compact is the smallest and fastest, and looks like noise. Stealth hides your file in a video that you choose. Is the video for YouTube or another site? Then also turn on that it survives those.",
+    },
+    Step {
+        tab: Tab::Create,
+        card: "YouTube",
+        title: "Put it on YouTube",
+        text: "file2video can upload the video while it is being made. Connect your account once, in your browser. Later, the link is enough to get your file back.",
     },
     Step {
         tab: Tab::Create,

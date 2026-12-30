@@ -121,7 +121,8 @@ impl App {
                 index += 1;
                 continue;
             };
-            let side = self.sides.remove(index);
+            let mut side = self.sides.remove(index);
+            self.tube.links.extend(side.job.take_links());
             self.settled(
                 &side,
                 match outcome {

@@ -10,12 +10,14 @@ mod secret;
 mod side;
 mod theme;
 mod tour;
+mod tube;
 mod viewer;
 
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
 use crate::video::{human_duration, size_text};
+use crate::youtube::Privacy;
 use crate::{details, download, journal, preview};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use forecast::Facts;
@@ -32,6 +34,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use theme::{Look, Settings};
 use tour::Tour;
+use tube::Tube;
 use viewer::{Finder, Player, Reading, Viewer};
 use zeroize::Zeroizing;
 
@@ -78,6 +81,7 @@ pub fn run(file: Option<PathBuf>) -> eframe::Result {
             let tour = (!settings.toured && file.is_none()).then(Tour::default);
             let mut app = App::new(std::env::current_exe()?, file);
             app.settings = settings;
+            app.look_for_account();
             app.settings_folder = Some(folder);
             app.tour = tour;
             Ok(Box::new(app))
@@ -628,6 +632,9 @@ enum Task {
     Describe,
     /// Put more files in a video.
     Add,
+    /// Log in at YouTube.
+    Connect,
+    Disconnect,
 }
 
 /// How a file from the queue ended.
@@ -655,6 +662,8 @@ enum Field {
     Output,
     Video,
     Folder,
+    /// Who this program is at Google.
+    Client,
 }
 
 struct Create {
@@ -669,6 +678,8 @@ struct Create {
     robust: bool,
     /// Survive websites such as YouTube.
     online: bool,
+    /// Who can see the video on YouTube, if it goes there.
+    upload: Option<Privacy>,
     /// Leave some frames without data.
     gaps: bool,
     /// Plays on more devices.
@@ -823,6 +834,7 @@ impl Create {
             split: None,
             unfinished: None,
             verify: false,
+            upload: None,
             output: Some(output.to_owned()),
             ..*self
         };
@@ -906,6 +918,9 @@ impl Create {
         if self.online {
             arguments.push("--online".into());
         }
+        if let Some(privacy) = self.upload {
+            arguments.push(format!("--youtube={privacy}").into());
+        }
         if self.h264 && (self.online || self.style == Style::Stealth) {
             arguments.push("--h264".into());
         }
@@ -933,6 +948,8 @@ struct Restore {
     video: Option<PathBuf>,
     /// More videos: parts of the same file, or of others.
     more: Vec<PathBuf>,
+    /// Links to videos on YouTube.
+    links: String,
     /// The files to restore, for the next job; empty means all.
     only: Vec<String>,
     /// The files to put in the video, for the next job.
@@ -966,9 +983,13 @@ impl Restore {
             _ => "decode",
         };
         let mut arguments: Vec<OsString> = vec![command.into()];
-        arguments.push(self.video.as_ref()?.into());
+        arguments.extend(self.video.iter().map(OsString::from));
         if task != Task::Describe {
             arguments.extend(self.more.iter().map(OsString::from));
+            arguments.extend(tube::links(&self.links).map(OsString::from));
+        }
+        if arguments.len() == 1 {
+            return None;
         }
         if task == Task::Restore {
             arguments.push(self.folder.as_ref()?.into());
@@ -1316,6 +1337,7 @@ struct App {
     /// The size of what goes into the video that is being made.
     size: Option<u64>,
     contents: Contents,
+    tube: Tube,
     /// Somebody chose files from `contents` to restore.
     restore_picked: bool,
     /// What somebody wants to choose to put in the video.
@@ -1360,6 +1382,7 @@ impl App {
                 intensity: 40,
                 robust: false,
                 online: false,
+                upload: None,
                 gaps: false,
                 h264: false,
                 sound: true,
@@ -1378,6 +1401,7 @@ impl App {
             restore: Restore {
                 video: None,
                 more: Vec::new(),
+                links: String::new(),
                 only: Vec::new(),
                 extra: Vec::new(),
                 background: None,
@@ -1396,6 +1420,7 @@ impl App {
             finished: Vec::new(),
             size: None,
             contents: Contents::default(),
+            tube: Tube::default(),
             restore_picked: false,
             pack: None,
             gentle: false,
@@ -1429,9 +1454,11 @@ impl App {
             | Field::AddFolder
             | Field::PackFiles
             | Field::PackFolder => path.is_file() || path.is_dir(),
-            Field::AddVideo | Field::Background | Field::PackBackground | Field::Video => {
-                path.is_file()
-            }
+            Field::AddVideo
+            | Field::Background
+            | Field::PackBackground
+            | Field::Video
+            | Field::Client => path.is_file(),
         };
         if !fits {
             self.notice = Some(format!("\"{}\" is not a file.", name_of(&path)));
@@ -1484,6 +1511,7 @@ impl App {
                 self.restore.background = None;
             }
             Field::Folder => self.restore.folder = Some(path),
+            Field::Client => self.tube.client = Some(path),
         }
     }
 
@@ -1556,7 +1584,7 @@ impl App {
                 .background
                 .as_deref()
                 .or(self.create.background.as_deref()),
-            Field::Folder => None,
+            Field::Folder | Field::Client => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
         if let Some(folder) = near
@@ -1607,6 +1635,12 @@ impl App {
                     .pick_files(),
                 all
             ),
+            Field::Client => wait_for!(
+                dialog
+                    .set_title("Choose the file from the Google Cloud Console")
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            ),
             Field::Folder | Field::AddFolder | Field::PackFolder => {
                 wait_for!(dialog.set_title("Choose a folder").pick_folder())
             }
@@ -1650,6 +1684,13 @@ impl App {
 
     /// Handles the end of a job, and starts with the next file of the queue.
     fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
+        if matches!(self.task, Task::Connect | Task::Disconnect) {
+            self.look_for_account();
+            if let Outcome::Failed { .. } = outcome {
+                self.settle(outcome, ctx);
+            }
+            return;
+        }
         let create = &mut self.create;
         if let Outcome::Cancelled = outcome {
             // Parts that are ready stay.
@@ -1715,7 +1756,10 @@ impl App {
         self.task = task;
         self.contents = Contents::default();
         self.size = self.facts.size(&self.create, ctx);
+        let account = tube::arguments(task, self.tube.client.as_deref());
+        let nothing = Zeroizing::default();
         let (arguments, password) = match self.tab {
+            _ if account.is_some() => (account, &nothing),
             Tab::Create => {
                 // Another program may have taken the name in the meantime.
                 let (earlier, lost) = (self.create.unfinished.clone(), self.create.lost);
@@ -1786,7 +1830,7 @@ impl App {
         }
     }
 
-    fn create_form(&mut self, ui: &mut egui::Ui) -> Option<Field> {
+    fn create_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
         let create = &mut self.create;
         let mut open = None;
         card(ui, "Files to store", |ui| {
@@ -1887,9 +1931,12 @@ impl App {
                     );
                 }
             }
-            ui.checkbox(
-                &mut create.online,
-                "Survives YouTube and other sites that compress videos",
+            ui.add_enabled(
+                create.upload.is_none(),
+                egui::Checkbox::new(
+                    &mut create.online,
+                    "Survives YouTube and other sites that compress videos",
+                ),
             );
             if create.online || create.style == Style::Stealth {
                 ui.checkbox(
@@ -1932,6 +1979,9 @@ impl App {
                 }
             }
         });
+        let (client, task) = self.upload_card(ui);
+        open = open.or(client);
+        let create = &mut self.create;
         // The other videos are always both the smallest and the fastest.
         if create.style == Style::Stealth && create.h264 {
             card(ui, "Optimise for", |ui| {
@@ -2086,7 +2136,7 @@ impl App {
                 }
             });
         }
-        open
+        (open, task)
     }
 
     fn restore_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
@@ -2148,6 +2198,8 @@ impl App {
                 "Compact and stealth videos are recognised automatically.",
             );
         });
+        self.links_card(ui);
+        let restore = &mut self.restore;
         card(ui, "Password", |ui| {
             password_field(
                 ui,
@@ -2156,7 +2208,7 @@ impl App {
                 "Only if the video has one",
             );
         });
-        if restore.video.is_some() {
+        if restore.video.is_some() || !restore.links.trim().is_empty() {
             card(ui, "Restore to folder", |ui| {
                 if location(ui, restore.folder.as_deref(), "") {
                     open = Some(Field::Folder);
@@ -2194,6 +2246,8 @@ impl App {
             Task::Open => "Opening your video",
             Task::Add => "Adding the files",
             Task::Describe => "Looking into your video",
+            Task::Connect => "Connecting YouTube",
+            Task::Disconnect => "Disconnecting YouTube",
         }
         .to_owned();
         let waiting = match self.create.together {
@@ -2263,6 +2317,18 @@ impl App {
             };
             let running = crate::video::human_duration(job.running().as_secs());
             ui.label(format!("{text}  -  running for {running}"));
+            if job.uploaded() > 0 {
+                let uploaded = size_text(job.uploaded());
+                ui.label(format!("On YouTube so far: {uploaded}"));
+            }
+            if let Some(page) = job.page() {
+                ui.horizontal(|ui| {
+                    hint(ui, "No page in your browser?");
+                    if ui.button("Copy the link to it").clicked() {
+                        ui.ctx().copy_text(page.to_owned());
+                    }
+                });
+            }
             let live = job.live().iter();
             table(
                 ui,
@@ -2286,7 +2352,10 @@ impl App {
                     job.cancel();
                 }
             });
-            if !matches!(self.task, Task::Describe | Task::Open) {
+            if !matches!(
+                self.task,
+                Task::Describe | Task::Open | Task::Connect | Task::Disconnect
+            ) {
                 ui.checkbox(
                     &mut self.shut_down,
                     "Shut the computer down when everything is ready",
@@ -2340,6 +2409,8 @@ impl App {
                         Task::Check => "The video is healthy",
                         Task::Open => "The video was open",
                         Task::Describe => "Inside this video",
+                        // These end without this page.
+                        Task::Connect | Task::Disconnect => "Ready",
                     };
                     ui.label(RichText::new(title).heading().color(SUCCESS));
                     for path in paths {
@@ -2371,7 +2442,7 @@ impl App {
                         .button(match self.task {
                             Task::Create => "Create another video",
                             Task::Restore => "Restore another file",
-                            Task::Check | Task::Describe | Task::Add | Task::Open => "Back",
+                            _ => "Back",
                         })
                         .clicked();
                 });
@@ -2406,6 +2477,7 @@ impl App {
                 });
             }
         }
+        self.uploaded_card(ui);
         if let (Outcome::Done { files, details, .. }, Some(video)) = (outcome, &self.restore.video)
         {
             let reading = Reading {
@@ -2599,6 +2671,13 @@ fn explain(message: &str) -> (&'static str, String) {
             "This video was not made with file2video, or a site or app compressed it again and destroyed the data.".to_owned(),
         );
     }
+    if message.contains(crate::youtube::account::NOT_CONNECTED) {
+        return (
+            "YouTube is not connected",
+            "Your permission is not there, or not any more. Go back and press \"Connect YouTube\"."
+                .to_owned(),
+        );
+    }
     if message.contains(crate::GONE) {
         return (
             "Some videos are gone",
@@ -2641,6 +2720,7 @@ impl eframe::App for App {
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
                 self.graph = Some(job.take_graph());
+                self.tube.links.extend(job.take_links());
                 self.contents.single = job
                     .single()
                     .filter(|_| self.task == Task::Describe)
@@ -2750,17 +2830,20 @@ impl eframe::App for App {
                         } else {
                             "Create video"
                         },
-                        self.create.missing(),
+                        self.create
+                            .missing()
+                            .or((self.create.upload.is_some() && !self.tube.connected)
+                                .then_some("Connect YouTube first")),
                     ),
                     Tab::Restore => (
-                        if self.restore.more.is_empty() {
+                        if self.restore.more.is_empty()
+                            && tube::links(&self.restore.links).count() < 2
+                        {
                             "Restore file"
                         } else {
                             "Restore all"
                         },
-                        self.restore
-                            .video
-                            .is_none()
+                        (self.restore.video.is_none() && self.restore.links.trim().is_empty())
                             .then_some("Choose a video first"),
                     ),
                 };
@@ -2802,19 +2885,18 @@ impl eframe::App for App {
                                     Tab::Restore => {
                                         self.restore.video = None;
                                         self.restore.more.clear();
+                                        self.restore.links.clear();
                                     }
                                 }
                             }
                         }
                     } else {
-                        open = match self.tab {
+                        let (field, chosen) = match self.tab {
                             Tab::Create => self.create_form(ui),
-                            Tab::Restore => {
-                                let (open, chosen) = self.restore_form(ui);
-                                task = task.or(chosen);
-                                open
-                            }
+                            Tab::Restore => self.restore_form(ui),
                         };
+                        open = field;
+                        task = task.or(chosen);
                     }
                 });
         });
@@ -2827,6 +2909,7 @@ impl eframe::App for App {
         }
         if let Some(task) = task {
             self.finished.clear();
+            self.tube.links.clear();
             self.start(task, &ctx);
         }
         if self.shut_down_at.is_some() {
@@ -2926,8 +3009,33 @@ mod tests {
                     assert_eq!(arguments.contains(&"--h264".into()), h264);
                     let program = OsString::from("file2video");
                     crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
+                    if online {
+                        app.create.upload = Some(Privacy::Private);
+                        app.create.split = Some(Split::YouTube);
+                        let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
+                        assert!(arguments.contains(&"--youtube=private".into()));
+                        let program = std::iter::once("file2video".into());
+                        crate::Cli::try_parse_from(program.chain(arguments)).unwrap();
+                        if style == Style::Stealth {
+                            // The example is not a video to upload.
+                            let example = app
+                                .create
+                                .example_arguments(&dir.join("a.mp4"), &dir.join("calibration"))
+                                .unwrap();
+                            assert!(!example.contains(&"--youtube=private".into()));
+                            let program = std::iter::once("file2video".into());
+                            crate::Cli::try_parse_from(program.chain(example)).unwrap();
+                        }
+                        app.create.upload = None;
+                        app.create.split = None;
+                    }
                 }
             }
+        }
+        for task in [Task::Connect, Task::Disconnect] {
+            let arguments = tube::arguments(task, Some(&dir.join("client.json"))).unwrap();
+            let program = std::iter::once("file2video".into());
+            crate::Cli::try_parse_from(program.chain(arguments)).unwrap();
         }
         app.choose(Field::Video, dir.join("game.mp4"));
         app.choose(Field::PackFiles, dir.join("notes.txt"));
@@ -2945,6 +3053,49 @@ mod tests {
                 crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_link_is_enough_to_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.tab = Tab::Restore;
+        app.restore.folder = Some(temp.path().to_owned());
+        assert!(app.restore.arguments(Task::Restore).is_none());
+        app.restore.links = " https://youtu.be/abcdefghijk\nhttps://youtu.be/bbcdefghijk\n".into();
+        let arguments = app.restore.arguments(Task::Restore).unwrap();
+        assert_eq!(arguments[1], "https://youtu.be/abcdefghijk");
+        assert_eq!(arguments[2], "https://youtu.be/bbcdefghijk");
+        assert_eq!(arguments.len(), 5);
+        let ctx = egui::Context::default();
+        // The first frame only measures.
+        frame(&mut app, &ctx, Vec::new());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Restore all");
+        // A folder is not needed to know where to put it.
+        app.restore.folder = None;
+        frame(&mut app, &ctx, Vec::new());
+        assert!(app.restore.folder.is_some());
+    }
+
+    #[test]
+    fn uploading_needs_an_account_and_the_right_kind_of_video() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        let ctx = egui::Context::default();
+        click(
+            &mut app,
+            &ctx,
+            "Upload it to YouTube while it is being made",
+        );
+        assert_eq!(app.create.upload, Some(Privacy::Unlisted));
+        assert!(app.create.online && app.create.split == Some(Split::YouTube));
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Connect YouTube first");
+        app.tube.connected = true;
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Create video");
     }
 
     #[test]
@@ -3086,7 +3237,7 @@ mod tests {
         app.settings_folder = Some(folder.clone());
         app.tour = Some(Tour::default());
         let ctx = egui::Context::default();
-        for _ in 0..5 {
+        for _ in 0..6 {
             click(&mut app, &ctx, "Next");
             assert!(!Settings::load(&folder).toured);
         }
