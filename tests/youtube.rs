@@ -791,6 +791,40 @@ fn nothing_is_remembered_after_disconnecting() {
     assert!(!server.path("uploads.json").exists());
 }
 
+#[test]
+fn disconnecting_waits_for_an_upload_that_is_being_remembered() {
+    let server = Server::connected();
+    server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
+    let wait = || std::thread::sleep(Duration::from_millis(500));
+    // Another file2video is just writing down what it uploaded.
+    let lock = fs::File::create(server.path("uploads.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut disconnect = server.command(&["youtube", "disconnect"]).spawn().unwrap();
+    wait();
+    assert!(disconnect.try_wait().unwrap().is_none());
+    fs::write(server.path("uploads.json"), "[]").unwrap();
+    lock.unlock().unwrap();
+    assert!(disconnect.wait().unwrap().success());
+    assert!(!server.path("uploads.json").exists());
+    // And the other way round: this upload has to wait, and looks after that
+    // whether the account is still there.
+    let account = r#"{"client_id":"me","client_secret":"s","refresh_token":"stays"}"#;
+    fs::write(server.path("youtube.json"), account).unwrap();
+    lock.lock().unwrap();
+    let mut upload = server.command(&["upload", "a.mp4"]).spawn().unwrap();
+    while !server.tube().videos.last().is_some_and(|video| video.whole) {
+        assert!(upload.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait();
+    let account = r#"{"client_id":"me","client_secret":"s"}"#;
+    fs::write(server.path("youtube.json"), account).unwrap();
+    lock.unlock().unwrap();
+    assert!(upload.wait().unwrap().success());
+    assert!(!server.path("uploads.json").exists());
+}
+
 /// Makes something that behaves like yt-dlp and gives this video.
 #[cfg(unix)]
 fn imitation(server: &Server, video: &std::path::Path) -> PathBuf {

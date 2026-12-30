@@ -944,6 +944,7 @@ fn refusal(answer: &web::Answer) -> String {
 /// Forgets which videos are on YouTube.
 pub fn forget_all() -> Result<()> {
     let file = Uploaded::file();
+    let _alone = Uploaded::alone();
     match fs::remove_file(&file) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("could not remove {}", file.display()))
@@ -961,6 +962,13 @@ impl Uploaded {
 
     fn file() -> PathBuf {
         super::folder().join("uploads.json")
+    }
+
+    /// Another file2video waits until this is dropped before it changes the file.
+    fn alone() -> Option<File> {
+        let lock = File::create(super::folder().join("uploads.lock")).ok()?;
+        lock.lock().ok()?;
+        Some(lock)
     }
 
     fn load() -> Vec<Value> {
@@ -995,6 +1003,7 @@ impl Uploaded {
 
     /// Only costs another upload when this fails.
     fn remember(path: &Path, link: &str, privacy: Privacy, connection: Option<&str>) {
+        let _alone = Self::alone();
         // Disconnecting forgets everything, also what was still on its way.
         if !account::is_current(connection) {
             return;
