@@ -1605,6 +1605,15 @@ pub fn encode_waves<R: Read + Send>(
 
     let tmp = temporary(dir)?;
     crate::details::writes(tmp.path());
+    let mut live = match crate::youtube::follows(tmp.path())? {
+        true => Some(mp4::Stream::new(
+            tmp.as_file(),
+            &video,
+            codec,
+            u64::from(frames),
+        )?),
+        false => None,
+    };
     let mut end = mp4::first_offset(&video, codec, frames as usize, keys as usize);
     let mut samples = Vec::with_capacity(frames as usize);
     let mut key_frames = Vec::with_capacity(keys as usize);
@@ -1633,6 +1642,7 @@ pub fn encode_waves<R: Read + Send>(
             })
             .collect();
         let mut out = Vec::new();
+        let ready = samples.len();
         for (coded, old) in &coded {
             if let Some(journal) = journal {
                 journal.put(picture as usize, coded, 0, *old);
@@ -1678,13 +1688,24 @@ pub fn encode_waves<R: Read + Send>(
             }
             picture += 1;
         }
-        mp4::write_at(tmp.as_file(), &out, end)
-            .context("could not write the video (check free disk space)")?;
+        if let Some(live) = &mut live {
+            for (sample, number) in samples[ready..].iter().zip(ready as u32 + 1..) {
+                let from = (sample.offset - end) as usize;
+                let key = key_frames.binary_search(&number).is_ok();
+                live.push(&out[from..from + sample.size as usize], key)?;
+            }
+        } else {
+            mp4::write_at(tmp.as_file(), &out, end)
+                .context("could not write the video (check free disk space)")?;
+        }
         end += out.len() as u64;
         progress.update(samples.len() as u64, bytes)?;
         Ok(())
     })?;
-    mp4::finish(tmp.as_file(), &video, codec, &samples, &key_frames, end)?;
+    match live {
+        Some(live) => live.finish()?,
+        None => mp4::finish(tmp.as_file(), &video, codec, &samples, &key_frames, end)?,
+    }
     Ok((tmp, u64::from(frames)))
 }
 
@@ -1825,6 +1846,7 @@ pub fn encode<R: Read + Send>(
     let (width, height) = (header.width, header.height);
     let tmp = temporary(dir)?;
     crate::details::writes(tmp.path());
+    let index = mp4::index_flags(crate::youtube::follows(tmp.path())?);
     let mut background = settings
         .background
         .map(|path| {
@@ -1840,7 +1862,7 @@ pub fn encode<R: Read + Send>(
         Encoder::Gpu(_) => u32::from(header.hold),
     };
     let finish = |cmd: &mut Command| {
-        cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+        cmd.args(["-movflags", index, "-f", "mp4"])
             .arg(local_path(tmp.path()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null());

@@ -1,0 +1,590 @@
+//! Uploads to and downloads from an imitation of YouTube on this computer.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// What goes wrong with a piece of a video.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    /// Only half of it arrives.
+    Half,
+    /// It arrives, but the answer does not.
+    NoAnswer,
+    /// The connection breaks before it arrives.
+    Broken,
+    Busy,
+    /// The login expired.
+    Expired,
+    /// The whole upload is forgotten.
+    Lost,
+}
+
+#[derive(Default)]
+struct Video {
+    about: String,
+    data: Vec<u8>,
+    /// How many pieces came while the length was still unknown.
+    early: usize,
+    whole: bool,
+    /// The program said that the rest does not come.
+    dropped: bool,
+}
+
+#[derive(Default)]
+struct Tube {
+    videos: Vec<Video>,
+    trouble: Vec<Trouble>,
+    /// The number of videos that this account may still upload.
+    allowed: Option<usize>,
+    /// What YouTube makes of the choice who can see a video.
+    privacy: Option<&'static str>,
+    forms: Vec<String>,
+}
+
+struct Server {
+    port: u16,
+    tube: Arc<Mutex<Tube>>,
+    folder: tempfile::TempDir,
+}
+
+struct Request {
+    line: String,
+    fields: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read(from: &mut BufReader<TcpStream>) -> Option<Request> {
+    let mut line = String::new();
+    from.read_line(&mut line).ok().filter(|&count| count > 0)?;
+    let mut fields = BTreeMap::new();
+    loop {
+        let mut field = String::new();
+        from.read_line(&mut field).ok()?;
+        let Some((name, value)) = field.trim().split_once(':') else {
+            break;
+        };
+        fields.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let length = fields.get("content-length");
+    let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+    from.read_exact(&mut body).ok()?;
+    Some(Request { line, fields, body })
+}
+
+fn answer(to: &mut TcpStream, status: &str, fields: &str, body: &str) {
+    let _ = write!(
+        to,
+        "HTTP/1.1 {status}\r\n{fields}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tube = Arc::new(Mutex::new(Tube::default()));
+        let shared = tube.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (client, tube) = (client.unwrap(), shared.clone());
+                std::thread::spawn(move || {
+                    let mut to = client.try_clone().unwrap();
+                    let mut from = BufReader::new(client);
+                    while let Some(request) = read(&mut from) {
+                        let handled =
+                            std::panic::AssertUnwindSafe(|| handle(&request, port, &tube, &mut to));
+                        // The program would try again for an hour.
+                        let Ok(open) = std::panic::catch_unwind(handled) else {
+                            std::process::exit(1);
+                        };
+                        if !open {
+                            let _ = to.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        Self { port, tube, folder }
+    }
+
+    /// With an account that was connected before.
+    fn connected() -> Self {
+        let server = Self::start();
+        let account = r#"{"client_id":"me","client_secret":"s","refresh_token":"stays"}"#;
+        fs::write(server.path("youtube.json"), account).unwrap();
+        server
+    }
+
+    fn tube(&self) -> MutexGuard<'_, Tube> {
+        self.tube.lock().unwrap()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file2video"));
+        command
+            .args(arguments)
+            .current_dir(self.folder.path())
+            .env("FILE2VIDEO_TEST_YOUTUBE", self.port.to_string())
+            .env("FILE2VIDEO_SETTINGS", self.folder.path())
+            .env_remove("FILE2VIDEO_WORKER");
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().unwrap()
+    }
+
+    fn succeed(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{arguments:?}: {said}");
+        said
+    }
+
+    fn fail(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{arguments:?}: {said}");
+        said
+    }
+
+    /// A file that nothing can make smaller.
+    fn file(&self, name: &str, size: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut data = Vec::with_capacity(size + 8);
+        while data.len() < size {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.extend_from_slice(&state.to_le_bytes());
+        }
+        data.truncate(size);
+        fs::write(self.path(name), &data).unwrap();
+        data
+    }
+
+    /// Restores what arrived at YouTube.
+    fn restore(&self, video: usize) -> Vec<u8> {
+        fs::write(self.path("arrived.mp4"), &self.tube().videos[video].data).unwrap();
+        let _ = fs::remove_file(self.path("restored.bin"));
+        self.succeed(&["decode", "arrived.mp4", "restored.bin"]);
+        fs::read(self.path("restored.bin")).unwrap()
+    }
+}
+
+/// Answers one request; false when the connection breaks.
+fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) -> bool {
+    let mut words = request.line.split(' ');
+    let (method, path) = (words.next().unwrap(), words.next().unwrap());
+    let field = |name: &str| request.fields.get(name).map_or("", String::as_str);
+    let mut tube = tube.lock().unwrap();
+    let problem = |reason: &str| {
+        format!(r#"{{"error":{{"message":"No","errors":[{{"reason":"{reason}"}}]}}}}"#)
+    };
+    if path == "/token" {
+        let form = String::from_utf8(request.body.clone()).unwrap();
+        let good = form.contains("refresh_token=stays") || form.contains("code=the%2Fcode");
+        tube.forms.push(form);
+        if good {
+            let body = r#"{"access_token":"now","refresh_token":"stays","scope":"https://www.googleapis.com/auth/youtube.upload"}"#;
+            answer(to, "200 OK", "", body);
+        } else {
+            answer(to, "400 Bad", "", r#"{"error":"invalid_grant"}"#);
+        }
+        return true;
+    }
+    if path == "/revoke" {
+        tube.forms
+            .push(String::from_utf8(request.body.clone()).unwrap());
+        answer(to, "200 OK", "", "{}");
+        return true;
+    }
+    // The address of an upload is secret, and enough to stop it.
+    let allowed = field("authorization") == "Bearer now" || method == "DELETE";
+    assert!(allowed, "{}", request.line);
+    if method == "POST" && path.starts_with("/upload?uploadType=resumable") {
+        if tube.allowed == Some(0) {
+            answer(to, "403 No", "", &problem("quotaExceeded"));
+            return true;
+        }
+        tube.allowed = tube.allowed.map(|allowed| allowed - 1);
+        tube.videos.push(Video {
+            about: String::from_utf8(request.body.clone()).unwrap(),
+            ..Video::default()
+        });
+        let number = tube.videos.len() - 1;
+        let place = format!("Location: http://127.0.0.1:{port}/video/{number}\r\n");
+        answer(to, "200 OK", &place, "");
+        return true;
+    }
+    let number: usize = path.strip_prefix("/video/").unwrap().parse().unwrap();
+    if method == "DELETE" {
+        tube.videos[number].dropped = true;
+        answer(to, "499 Gone", "", "");
+        return true;
+    }
+    assert_eq!(method, "PUT");
+    let (range, total) = field("content-range")
+        .strip_prefix("bytes ")
+        .and_then(|range| range.split_once('/'))
+        .unwrap();
+    let mut data = &request.body[..];
+    let mut trouble = None;
+    if range != "*" {
+        let (from, last) = range.split_once('-').unwrap();
+        let (from, last): (usize, usize) = (from.parse().unwrap(), last.parse().unwrap());
+        assert_eq!(last + 1 - from, data.len());
+        assert_eq!(from, tube.videos[number].data.len(), "a gap in the video");
+        if total == "*" {
+            assert_eq!(data.len() % (256 << 10), 0, "YouTube refuses this size");
+        }
+        trouble = tube.trouble.pop();
+        match trouble {
+            Some(Trouble::Half) => data = &data[..data.len() / 2],
+            Some(Trouble::Broken) => return false,
+            Some(Trouble::Busy) => {
+                answer(to, "503 Busy", "", "");
+                return true;
+            }
+            Some(Trouble::Expired) => {
+                answer(to, "401 Who", "", "");
+                return true;
+            }
+            Some(Trouble::Lost) => {
+                answer(to, "404 Lost", "", "");
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let privacy = tube.privacy;
+    let video = &mut tube.videos[number];
+    assert!(!video.whole || range == "*", "there is nothing to add");
+    video.early += usize::from(range != "*" && total == "*");
+    video.data.extend_from_slice(data);
+    video.whole = total.parse() == Ok(video.data.len());
+    if trouble == Some(Trouble::NoAnswer) {
+        return false;
+    }
+    if video.whole {
+        let chosen = ["unlisted", "private", "public"]
+            .into_iter()
+            .find(|name| video.about.contains(&format!("\"{name}\"")));
+        let given = privacy.or(chosen).unwrap();
+        let body = format!(
+            r#"{{"id":"video-{number:05}","status":{{"uploadStatus":"uploaded","privacyStatus":"{given}"}}}}"#
+        );
+        answer(to, "200 OK", "", &body);
+    } else {
+        let has = match video.data.len() {
+            0 => String::new(),
+            length => format!("Range: bytes=0-{}\r\n", length - 1),
+        };
+        answer(to, "308 More", &has, "");
+    }
+    true
+}
+
+#[test]
+fn a_video_is_uploaded_while_it_is_made() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 9_000_000);
+    // The last one comes first.
+    server.tube().trouble = vec![
+        Trouble::NoAnswer,
+        Trouble::Expired,
+        Trouble::Busy,
+        Trouble::Half,
+        Trouble::Broken,
+    ];
+    let said = server.succeed(&[
+        "encode",
+        "data.bin",
+        "my video.mp4",
+        "--no-password",
+        "--youtube",
+        "--verify",
+    ]);
+    let link = "https://www.youtube.com/watch?v=video-00000";
+    assert!(said.contains(link), "{said}");
+    {
+        let tube = server.tube();
+        let [video] = &tube.videos[..] else {
+            panic!("there are {} videos", tube.videos.len())
+        };
+        assert!(video.whole && !video.dropped);
+        assert!(tube.trouble.is_empty(), "not everything was tried");
+        assert!(
+            video.early > 0,
+            "nothing was sent before the video was ready"
+        );
+        assert!(video.about.contains(r#""title":"my video""#));
+        assert!(video.about.contains(r#""privacyStatus":"unlisted""#));
+        assert!(video.data == fs::read(server.path("my video.mp4")).unwrap());
+    }
+    assert!(server.restore(0) == data);
+}
+
+#[test]
+fn stealth_videos_are_uploaded_too() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 60_000);
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=30:d=3",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p"])
+        .arg(server.path("scene.mp4"))
+        .status();
+    assert!(made.unwrap().success());
+    // The second way uses x264.
+    for (number, more) in [&[][..], &["--h264"]].into_iter().enumerate() {
+        let name = format!("{number}.mp4");
+        let mut arguments = vec!["encode", "data.bin", &name, "--no-password"];
+        arguments.extend(["--stealth", "scene.mp4", "--youtube=private"]);
+        arguments.extend(more);
+        let said = server.succeed(&arguments);
+        assert!(said.contains("(private)"), "{said}");
+        let same = server.tube().videos[number].data == fs::read(server.path(&name)).unwrap();
+        assert!(same, "{more:?}");
+        assert!(server.restore(number) == data, "{more:?}");
+        // One upload was enough, and it has the sound.
+        assert_eq!(server.tube().videos.len(), number + 1);
+        let sound = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(server.path("arrived.mp4"))
+            .args(["-map", "0:a", "-f", "s16le", "-ac", "1", "-"])
+            .output()
+            .unwrap();
+        assert!(sound.status.success(), "{more:?}");
+        assert!(sound.stdout.len() > 20 * 2 * 44100, "{more:?}");
+    }
+}
+
+#[test]
+fn a_lost_upload_starts_again() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 100_000);
+    server.tube().trouble = vec![Trouble::Lost];
+    server.tube().privacy = Some("private");
+    let said = server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"]);
+    assert!(
+        said.contains("made this video private instead of unlisted"),
+        "{said}"
+    );
+    assert!(server.restore(1) == data);
+}
+
+#[test]
+fn a_job_that_stops_leaves_nothing_on_youtube() {
+    let server = Server::connected();
+    server.file("data.bin", 40_000_000);
+    let mut child = server
+        .command(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let started = Instant::now();
+    let arrived = || {
+        let tube = server.tube();
+        tube.videos
+            .first()
+            .is_some_and(|video| !video.data.is_empty())
+    };
+    while !arrived() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(child.try_wait().unwrap().is_none(), "it was ready already");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stdin);
+    assert!(!child.wait().unwrap().success());
+    let tube = server.tube();
+    assert!(tube.videos[0].dropped && !tube.videos[0].whole);
+    assert!(!server.path("a.mp4").exists());
+}
+
+#[test]
+fn parts_are_not_uploaded_twice() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 300_000);
+    server.tube().allowed = Some(1);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password"];
+    let arguments = [&arguments[..], &["--split", "200000", "--youtube"]].concat();
+    let said = server.fail(&arguments);
+    assert!(
+        said.contains("quotaExceeded") && said.contains("tomorrow"),
+        "{said}"
+    );
+    assert_eq!(server.tube().videos.len(), 1);
+    server.tube().allowed = None;
+    let said = server.succeed(&arguments);
+    assert_eq!(server.tube().videos.len(), 2, "{said}");
+    for number in 0..2 {
+        let link = format!("watch?v=video-{number:05}");
+        assert!(said.contains(&link), "{said}");
+        let name = format!("part{number}.mp4");
+        fs::write(server.path(&name), &server.tube().videos[number].data).unwrap();
+    }
+    server.succeed(&["decode", "part1.mp4", "part0.mp4", "restored.bin"]);
+    assert!(fs::read(server.path("restored.bin")).unwrap() == data);
+}
+
+#[test]
+fn a_video_that_is_ready_can_be_uploaded() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
+    let output = server.run(&["upload", "a.mp4", "--privacy", "public", "--json"]);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains(r#""privacy":"public""#), "{said}");
+    assert!(said.contains("watch?v=video-00000"), "{said}");
+    assert!(server.restore(0) == data);
+    // This one would be destroyed.
+    server.succeed(&["encode", "data.bin", "b.mp4", "--no-password"]);
+    let said = server.fail(&["upload", "b.mp4"]);
+    assert!(said.contains("does not survive YouTube"), "{said}");
+}
+
+#[test]
+fn an_account_is_connected_and_forgotten() {
+    let server = Server::start();
+    let said = server.fail(&["youtube", "status"]);
+    assert!(said.contains("not connected"), "{said}");
+    server.file("data.bin", 1000);
+    let said = server.fail(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"]);
+    assert!(said.contains("not connected"), "{said}");
+    assert!(!server.path("a.mp4").exists());
+
+    let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s"}}"#;
+    fs::write(server.path("client.json"), client).unwrap();
+    let mut child = server
+        .command(&["youtube", "connect", "--client", "client.json"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let page = lines
+        .find_map(|line| line.ok().filter(|line| line.starts_with("http://")))
+        .unwrap();
+    let field = |name: &str| {
+        let (_, query) = page.split_once('?').unwrap();
+        let mut fields = query.split('&').filter_map(|field| field.split_once('='));
+        fields.find(|(key, _)| *key == name).unwrap().1.to_owned()
+    };
+    assert_eq!(field("client_id"), "me.apps");
+    assert_eq!(field("code_challenge_method"), "S256");
+    let port = field("redirect_uri")
+        .rsplit_once("%3A")
+        .unwrap()
+        .1
+        .to_owned();
+    let visit = |path: &str| {
+        let mut browser = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        write!(browser, "GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let mut page = String::new();
+        browser.read_to_string(&mut page).unwrap();
+        page
+    };
+    // Another page cannot connect its own account.
+    assert!(visit("/?state=guess&code=other").contains("404"));
+    let state = field("state");
+    let page = visit(&format!("/?state={state}&code=the%2Fcode"));
+    assert!(page.contains("is connected to YouTube"), "{page}");
+    assert!(child.wait().unwrap().success());
+    assert!(server.tube().forms[0].contains("code_verifier="));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = fs::metadata(server.path("youtube.json")).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+    server.succeed(&["youtube", "status"]);
+    server.succeed(&["youtube", "disconnect"]);
+    assert!(!server.path("youtube.json").exists());
+    assert!(server.tube().forms.last().unwrap().contains("token=stays"));
+}
+
+/// Makes something that behaves like yt-dlp and gives this video.
+#[cfg(unix)]
+fn imitation(server: &Server, video: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = server.path("yt-dlp");
+    let script = format!(
+        r#"#!/bin/sh
+for last; do :; done
+echo "$last" >> links.txt
+case "$last" in *private*) echo "ERROR: [youtube] x: Private video. Sign in" >&2; exit 1;; esac
+echo "@progress 10 NA 100.5"
+cp "{}" file2video-x.mp4
+echo "@ready 1920x1080 vp9 file2video-x.mp4"
+"#,
+        video.display()
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_downloaded_and_restored() {
+    let server = Server::start();
+    let data = server.file("data.bin", 50_000);
+    fs::write(server.path("password"), "secret").unwrap();
+    let password = ["--password-file", "password"];
+    server.succeed(&[&["encode", "data.bin", "a.mp4", "--online"], &password[..]].concat());
+    let program = imitation(&server, &server.path("a.mp4"));
+    let link = "https://youtu.be/abcdefghijk?si=track";
+    let run = |arguments: &[&str]| {
+        let mut command = server.command(arguments);
+        let output = command.env("FILE2VIDEO_YT_DLP", &program).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    // Without the password the download stays for the next time.
+    let (worked, said) = run(&["decode", link, "b.bin", "--no-download"]);
+    assert!(!worked && said.contains("file2video-x.mp4"), "{said}");
+    assert!(server.path("file2video-x.mp4").exists());
+    let (worked, said) = run(&[&["decode", link, "b.bin"], &password[..]].concat());
+    assert!(worked, "{said}");
+    assert!(fs::read(server.path("b.bin")).unwrap() == data);
+    assert!(!server.path("file2video-x.mp4").exists());
+    // Only the name of the video goes to the other program.
+    let links = fs::read_to_string(server.path("links.txt")).unwrap();
+    assert!(
+        links
+            .lines()
+            .all(|line| line == "https://www.youtube.com/watch?v=abcdefghijk")
+    );
+
+    let (worked, said) = run(&["decode", "https://youtu.be/private1234", "c.bin"]);
+    assert!(!worked && said.contains("make it unlisted"), "{said}");
+    let (worked, said) = run(&["decode", "https://example.com/a", "c.bin"]);
+    assert!(
+        !worked && said.contains("not a link to a video on YouTube"),
+        "{said}"
+    );
+}

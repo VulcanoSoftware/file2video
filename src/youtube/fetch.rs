@@ -1,0 +1,597 @@
+//! Getting a video from a link, without an account.
+//!
+//! YouTube has no official way for that. yt-dlp follows every change of
+//! YouTube, so this uses its newest version, and downloads it when it is
+//! needed. It needs Deno, which runs a script of YouTube.
+
+use super::{link, video_id, web};
+use crate::download::{cache_dir, executable, make_folder};
+use crate::{details, worker};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, SystemTime};
+
+const YT_DLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+const DENO: &str = "https://github.com/denoland/deno/releases/latest/download";
+/// How long a yt-dlp is good enough, as long as it works.
+const FRESH: Duration = Duration::from_secs(3 * 24 * 3600);
+/// No program is this large. Something else is wrong then.
+const LARGEST: u64 = 1 << 30;
+
+/// Whether this Linux only has the C library of Alpine.
+fn is_musl() -> bool {
+    let loader = |name: &str| Path::new(name).exists();
+    cfg!(target_os = "linux")
+        && !loader("/lib64/ld-linux-x86-64.so.2")
+        && !loader("/lib/ld-linux-aarch64.so.1")
+}
+
+/// The yt-dlp for this computer.
+fn yt_dlp_name() -> &'static str {
+    let arm = cfg!(target_arch = "aarch64");
+    if cfg!(windows) {
+        if arm {
+            "yt-dlp_arm64.exe"
+        } else {
+            "yt-dlp.exe"
+        }
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else {
+        match (is_musl(), arm) {
+            (false, false) => "yt-dlp_linux",
+            (false, true) => "yt-dlp_linux_aarch64",
+            (true, false) => "yt-dlp_musllinux",
+            (true, true) => "yt-dlp_musllinux_aarch64",
+        }
+    }
+}
+
+/// The Deno for this computer; there is none for Alpine.
+fn deno_name() -> Option<String> {
+    let system = if cfg!(windows) {
+        "pc-windows-msvc"
+    } else if cfg!(target_os = "macos") {
+        "apple-darwin"
+    } else {
+        "unknown-linux-gnu"
+    };
+    (!is_musl()).then(|| format!("deno-{}-{system}.zip", std::env::consts::ARCH))
+}
+
+fn tools() -> PathBuf {
+    cache_dir().join("youtube")
+}
+
+/// Whether the program starts.
+fn works(program: &Path) -> bool {
+    let run = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    run.is_ok_and(|status| status.success())
+}
+
+/// The first SHA-256 in a text.
+fn first_hash(text: &str) -> Option<String> {
+    let word = text
+        .split_whitespace()
+        .find(|word| word.len() == 64 && word.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    Some(word.to_ascii_lowercase())
+}
+
+/// The SHA-256 of a file, from a list.
+fn hash_in(list: &str, name: &str) -> Option<String> {
+    let mut lines = list.lines().map(|line| line.split_whitespace());
+    lines.find_map(|mut words| {
+        let hash = first_hash(words.next()?)?;
+        (words.next()?.trim_start_matches('*') == name).then_some(hash)
+    })
+}
+
+fn hex(hash: impl Digest) -> String {
+    let bytes = hash.finalize();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn text(address: &str) -> Result<String> {
+    let mut text = String::new();
+    web::open(address)?
+        .take(1 << 20)
+        .read_to_string(&mut text)
+        .with_context(|| format!("could not download {address}"))?;
+    Ok(text)
+}
+
+/// Downloads a file next to where it will be, and checks it.
+fn download(address: &str, hash: &str, folder: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    let mut from = web::open(address)?.take(LARGEST);
+    let mut sum = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        worker::check()?;
+        let count = from
+            .read(&mut buffer)
+            .with_context(|| format!("could not download {address}"))?;
+        if count == 0 {
+            break;
+        }
+        sum.update(&buffer[..count]);
+        file.write_all(&buffer[..count])
+            .context("could not write a program (check free disk space)")?;
+    }
+    ensure!(
+        hex(sum) == hash,
+        "{address} did not arrive in one piece; try again"
+    );
+    Ok(file)
+}
+
+/// Puts a program in its place.
+fn install(file: tempfile::NamedTempFile, place: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    // A program cannot start while it is open for writing.
+    file.into_temp_path()
+        .persist(place)
+        .with_context(|| format!("could not install {}", place.display()))
+}
+
+/// The newest yt-dlp. `now` also looks for a new one when it is recent.
+fn update_yt_dlp(folder: &Path, now: bool) -> Result<PathBuf> {
+    let place = folder.join(executable("yt-dlp"));
+    let checked = folder.join("yt-dlp.checked");
+    let recent = fs::metadata(&checked)
+        .and_then(|file| file.modified())
+        .is_ok_and(|time| {
+            SystemTime::now()
+                .duration_since(time)
+                .is_ok_and(|age| age < FRESH)
+        });
+    if recent && !now && place.exists() {
+        return Ok(place);
+    }
+    let name = yt_dlp_name();
+    let list = text(&format!("{YT_DLP}/SHA2-256SUMS"))?;
+    let hash = hash_in(&list, name).with_context(|| format!("yt-dlp has no {name} any more"))?;
+    let same = File::open(&place).is_ok_and(|mut file| {
+        let mut sum = Sha256::new();
+        std::io::copy(&mut file, &mut sum).is_ok() && hex(sum) == hash
+    });
+    if !same {
+        eprintln!("Downloading yt-dlp, which gets videos from YouTube...");
+        install(
+            download(&format!("{YT_DLP}/{name}"), &hash, folder)?,
+            &place,
+        )?;
+    }
+    fs::write(&checked, "")?;
+    Ok(place)
+}
+
+/// Deno. YouTube does not ask for new versions, so one stays until it breaks.
+fn get_deno(folder: &Path) -> Result<PathBuf> {
+    let place = folder.join(executable("deno"));
+    if place.exists() && works(&place) {
+        return Ok(place);
+    }
+    let name = deno_name().context("there is no Deno for this computer")?;
+    let hash = text(&format!("{DENO}/{name}.sha256sum"))?;
+    let hash = first_hash(&hash).context("Deno has no checksum")?;
+    eprintln!("Downloading Deno, which yt-dlp needs for YouTube...");
+    let archive = download(&format!("{DENO}/{name}"), &hash, folder)?;
+    let mut archive = zip::ZipArchive::new(archive.reopen()?)?;
+    let mut program = tempfile::NamedTempFile::new_in(folder)?;
+    let mut packed = archive.by_name(&executable("deno"))?.take(LARGEST);
+    std::io::copy(&mut packed, &mut program).context("could not unpack Deno")?;
+    install(program, &place)?;
+    ensure!(works(&place), "Deno does not start on this computer");
+    Ok(place)
+}
+
+/// The programs that get videos from YouTube.
+struct Tools {
+    yt_dlp: PathBuf,
+    /// What yt-dlp should use for the script of YouTube.
+    script: String,
+}
+
+impl Tools {
+    fn find(may_download: bool, now: bool) -> Result<Self> {
+        let folder = tools();
+        // One that somebody chose, for example in a test.
+        if let Some(yt_dlp) = std::env::var_os("FILE2VIDEO_YT_DLP") {
+            return Ok(Self {
+                yt_dlp: yt_dlp.into(),
+                script: "node".into(),
+            });
+        }
+        let known = |name: &str| {
+            let place = folder.join(executable(name));
+            let place = if place.exists() { place } else { name.into() };
+            works(&place).then_some(place)
+        };
+        if !may_download {
+            return Ok(Self {
+                yt_dlp: known("yt-dlp").context(
+                    "getting a video from YouTube needs yt-dlp; leave out --no-download, or install it",
+                )?,
+                script: known("deno").map_or("node".into(), |deno| script(&deno)),
+            });
+        }
+        details::step("Getting yt-dlp, which downloads from YouTube");
+        make_folder(&folder)?;
+        let yt_dlp = match update_yt_dlp(&folder, now) {
+            Ok(path) => path,
+            Err(error) => {
+                worker::check()?;
+                // An older one is better than nothing.
+                let old = known("yt-dlp");
+                let Some(old) = old else { return Err(error) };
+                eprintln!("Warning: could not look for a new yt-dlp: {error:#}");
+                old
+            }
+        };
+        let deno = get_deno(&folder);
+        worker::check()?;
+        let script = match deno {
+            Ok(deno) => script(&deno),
+            Err(error) => {
+                eprintln!("Warning: {error:#}. Without it, YouTube may not give its best video.");
+                known("deno").map_or("node".into(), |deno| script(&deno))
+            }
+        };
+        Ok(Self { yt_dlp, script })
+    }
+}
+
+fn script(deno: &Path) -> String {
+    format!("deno:{}", deno.display())
+}
+
+/// Videos that were downloaded for this job.
+pub struct Downloads {
+    files: Vec<PathBuf>,
+}
+
+impl Downloads {
+    /// Replaces every link by a video in `folder`. That video stays when the
+    /// job fails, because getting it can take hours.
+    pub fn get(inputs: &mut [PathBuf], folder: &Path, may_download: bool) -> Result<Option<Self>> {
+        let links = inputs
+            .iter_mut()
+            .filter(|input| input.to_str().is_some_and(super::is_address));
+        // Before the work.
+        let mut links = links
+            .map(|input| Ok((video_id(input.to_str().unwrap_or_default())?, input)))
+            .collect::<Result<Vec<_>>>()?;
+        if links.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            folder.is_dir(),
+            "the folder {} does not exist",
+            folder.display()
+        );
+        let mut tools = Tools::find(may_download, false)?;
+        let mut files: Vec<PathBuf> = Vec::new();
+        let count = links.len();
+        for (index, (id, input)) in links.iter_mut().enumerate() {
+            let number = match count {
+                1 => String::new(),
+                _ => format!(" {} of {count}", index + 1),
+            };
+            details::step(&format!("Downloading video{number} from YouTube"));
+            eprintln!("Downloading video{number} from {}...", link(id));
+            let found = match get(&tools, id, folder) {
+                Ok(found) => found,
+                Err(Failure::Final(error)) => return Err(error),
+                Err(Failure::Other(error)) => {
+                    if !may_download {
+                        return Err(error);
+                    }
+                    // YouTube often changes something, and then there is a new
+                    // yt-dlp soon.
+                    eprintln!("{error:#}\nTrying again with the newest yt-dlp...");
+                    tools = Tools::find(may_download, true)?;
+                    get(&tools, id, folder).map_err(Failure::into_error)?
+                }
+            };
+            **input = found.clone();
+            if !files.contains(&found) {
+                files.push(found);
+            }
+        }
+        Ok(Some(Self { files }))
+    }
+
+    /// Everything worked, so the videos can go.
+    pub fn remove(self) {
+        for file in self.files {
+            if let Err(error) = fs::remove_file(&file) {
+                eprintln!("Warning: could not remove {}: {error}", file.display());
+            }
+        }
+    }
+
+    /// Says what somebody can do after a problem.
+    pub fn explain(&self) {
+        for file in &self.files {
+            eprintln!(
+                "The downloaded video stays in {}, so that another try is quick. If YouTube is still working on a new video, it only has small versions of it: wait until the quality of the original can be chosen on YouTube, and try again.",
+                file.display()
+            );
+        }
+    }
+}
+
+enum Failure {
+    /// Another yt-dlp will not help.
+    Final(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl Failure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Final(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+/// Lines of yt-dlp that are for us start with these.
+const PROGRESS: &str = "@progress ";
+const READY: &str = "@ready ";
+
+/// What yt-dlp has to do for this video.
+fn arguments(tools: &Tools, id: &str) -> Vec<String> {
+    let mut arguments: Vec<String> = [
+        "--ignore-config",
+        "--no-playlist",
+        "--no-colors",
+        "--newline",
+        "--progress",
+        "--no-simulate",
+        "--no-mtime",
+        "--retries=20",
+        "--fragment-retries=20",
+        "--concurrent-fragments=4",
+        // Only the pictures matter. A video in VP9 came back from YouTube
+        // without a single error, so that goes before others of the same size.
+        "--format=bv/b",
+        "--format-sort=res,fps,vcodec:vp9",
+    ]
+    .map(str::to_owned)
+    .into();
+    arguments.push(format!("--js-runtimes={}", tools.script));
+    arguments.push(format!(
+        "--progress-template=download:{PROGRESS}%(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
+    ));
+    arguments.push(format!(
+        "--print=after_move:{READY}%(width)sx%(height)s %(vcodec)s %(filepath)s"
+    ));
+    // Another version gets another name, so that a job that failed with a
+    // small one does not use it again.
+    arguments.push("--output=file2video-%(id)s-%(height)sp-%(format_id)s.%(ext)s".into());
+    arguments.push("--".into());
+    arguments.push(link(id));
+    arguments
+}
+
+/// Ends yt-dlp. It is a program in a program, and only the outer one is ours,
+/// so it gets a moment to stop the other.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: the process is ours, and nobody waited for it yet.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        for _ in 0..30 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Downloads one video.
+fn get(tools: &Tools, id: &str, folder: &Path) -> std::result::Result<PathBuf, Failure> {
+    let mut command = Command::new(&tools.yt_dlp);
+    command
+        .args(arguments(tools, id))
+        .current_dir(folder)
+        // Names can have any letter, also on Windows.
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::log::command(&command);
+    let start = || -> Result<Child> {
+        command
+            .spawn()
+            .with_context(|| format!("could not run {}", tools.yt_dlp.display()))
+    };
+    let mut start = start;
+    let mut child = start().map_err(Failure::Other)?;
+    let (sender, lines) = channel();
+    let (output, errors) = (child.stdout.take(), child.stderr.take());
+    let errors = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        for line in BufReader::new(errors.expect("stderr is piped")).split(b'\n') {
+            let Ok(line) = line else { break };
+            let line = String::from_utf8_lossy(&line).trim().to_owned();
+            crate::log::note(format_args!("yt-dlp: {line}"));
+            said.push(line);
+        }
+        said
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(output.expect("stdout is piped")).split(b'\n') {
+            let Ok(line) = line else { break };
+            if sender
+                .send(String::from_utf8_lossy(&line).trim().to_owned())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut ready = None;
+    let mut told = std::time::Instant::now();
+    loop {
+        if let Err(error) = worker::check() {
+            // It continues here the next time.
+            stop(&mut child);
+            return Err(Failure::Final(error.into()));
+        }
+        let line = match lines.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some((done, all)) = line.strip_prefix(PROGRESS).and_then(progress) {
+            if all > 1 {
+                worker::progress(done.min(all - 1), all);
+            }
+            worker::ready(done);
+            if !worker::active() && told.elapsed() > Duration::from_secs(5) {
+                told = std::time::Instant::now();
+                let size = crate::video::size_text;
+                eprintln!("Download: {} of {}", size(done), size(all));
+            }
+        } else if let Some(line) = line.strip_prefix(READY) {
+            ready = Some(line.to_owned());
+        } else {
+            crate::log::note(format_args!("yt-dlp: {line}"));
+        }
+    }
+    let status = child.wait();
+    let said = errors.join().unwrap_or_default();
+    let found = ready.as_deref().and_then(|line| {
+        let mut words = line.splitn(3, ' ');
+        Some((words.next()?, words.next()?, words.next()?))
+    });
+    if let Some((size, codec, file)) = found
+        && status.is_ok_and(|status| status.success())
+    {
+        let file = folder.join(file);
+        if file.is_file() {
+            eprintln!("YouTube gave a video of {size} ({codec}).");
+            return Ok(file);
+        }
+    }
+    Err(problem(&said))
+}
+
+/// The bytes that are here, and all of them.
+fn progress(line: &str) -> Option<(u64, u64)> {
+    let mut numbers = line
+        .split(' ')
+        .map(|number| number.parse::<f64>().ok().map(|number| number as u64));
+    let done = numbers.next()??;
+    let (all, guess) = (numbers.next()?, numbers.next()?);
+    Some((done, all.or(guess).unwrap_or(0)))
+}
+
+/// What went wrong, from the messages of yt-dlp.
+fn problem(said: &[String]) -> Failure {
+    let error = said
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("ERROR: "))
+        .or(said.last().map(String::as_str))
+        .unwrap_or("yt-dlp stopped without a reason");
+    let has = |text: &str| error.contains(text);
+    if has("Private video") {
+        return Failure::Final(anyhow::anyhow!(
+            "this video is private, so YouTube only gives it to its owner; make it unlisted in YouTube Studio, or download it there yourself and choose the file"
+        ));
+    }
+    if has("Video unavailable") || has("has been removed") {
+        return Failure::Final(anyhow::anyhow!(
+            "this video is not on YouTube, or not any more ({error})"
+        ));
+    }
+    if has("confirm you") && has("not a bot") {
+        return Failure::Other(anyhow::anyhow!(
+            "YouTube wants to be sure that you are a person, and does not give the video to a program now; try again later, or download it yourself and choose the file"
+        ));
+    }
+    Failure::Other(anyhow::anyhow!("could not download the video: {error}"))
+}
+
+/// Where a video goes when the job itself writes nothing.
+pub fn waiting_room() -> Result<PathBuf> {
+    let folder = tools().join("videos");
+    if let Err(error) = make_folder(&folder) {
+        bail!("could not make the folder {}: {error}", folder.display());
+    }
+    Ok(folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_are_found() {
+        let hash = "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a";
+        let list = format!(
+            "{}  yt-dlp\n{hash}  yt-dlp_linux\n{}  yt-dlp_linux.zip\n",
+            "0".repeat(64),
+            "1".repeat(64)
+        );
+        assert_eq!(hash_in(&list, "yt-dlp_linux").as_deref(), Some(hash));
+        assert_eq!(hash_in(&list, "yt-dlp_lin"), None);
+        // Deno has another kind of list for Windows.
+        let windows = format!(
+            "\r\nAlgorithm : SHA256\r\nHash      : {}\r\nPath      : C:\\a\\deno.zip\r\n",
+            hash.to_uppercase()
+        );
+        assert_eq!(first_hash(&windows).as_deref(), Some(hash));
+        assert_eq!(first_hash("not found"), None);
+    }
+
+    #[test]
+    fn progress_is_understood() {
+        assert_eq!(progress("1024 4096 NA"), Some((1024, 4096)));
+        assert_eq!(progress("1024 NA 4096.7"), Some((1024, 4096)));
+        assert_eq!(progress("1024 NA NA"), Some((1024, 0)));
+        assert_eq!(progress("NA NA NA"), None);
+    }
+
+    #[test]
+    fn some_problems_need_no_other_version() {
+        let said = |text: &str| problem(&["WARNING: x".into(), text.to_owned()]);
+        let private = said("ERROR: [youtube] abc: Private video. Sign in if");
+        assert!(matches!(private, Failure::Final(_)));
+        let other = said("ERROR: unable to download video data: HTTP Error 403: Forbidden");
+        assert!(matches!(other, Failure::Other(_)));
+        assert!(other.into_error().to_string().contains("403"));
+    }
+
+    #[test]
+    fn a_link_cannot_become_an_option() {
+        let tools = Tools {
+            yt_dlp: "yt-dlp".into(),
+            script: "node".into(),
+        };
+        let arguments = arguments(&tools, "-----------");
+        assert_eq!(arguments[arguments.len() - 2], "--");
+        assert!(arguments[arguments.len() - 1].starts_with("https://"));
+    }
+}

@@ -30,6 +30,12 @@ zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
 ppmd-rust = "1.6"
 liblzma = { version = "0.4", features = ["static"] }
 lepton_jpeg = "0.5.8"
+# YouTube.
+ureq = { version = "3.6", default-features = false, features = ["platform-verifier", "rustls"] }
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Unpacks for zip, which leaves the choice of how to us.
+flate2 = "1"
 
 # sha2 only uses the ARMv8 SHA instructions with its assembly feature.
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]

@@ -898,7 +898,8 @@ impl Muxer {
                 let file = sound_round(tools, sound, economy, round, dir)?;
                 cmd.args(["-f", "aac", "-i"]).arg(local_path(&file));
                 ready = Some(file);
-                ["-c:a", "copy"].as_slice()
+                // FFmpeg only finds this out by itself for some kinds of MP4.
+                ["-c:a", "copy", "-bsf:a", "aac_adtstoasc"].as_slice()
             } else {
                 cmd.arg("-i").arg(local_path(sound.path));
                 &["-c:a", "aac", "-b:a", sound.rate]
@@ -906,7 +907,8 @@ impl Muxer {
             cmd.args(["-map", "0:v", "-map", "1:a:0", "-shortest"])
                 .args(codec);
         }
-        cmd.args(["-c:v", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        let index = crate::mp4::index_flags(crate::youtube::follows(output)?);
+        cmd.args(["-c:v", "copy", "-movflags", index, "-f", "mp4"])
             .arg(local_path(output))
             .stdin(Stdio::piped())
             .stdout(Stdio::null());

@@ -1,0 +1,455 @@
+//! Connecting a YouTube account.
+//!
+//! The user logs in once, in the browser, and never types a password here.
+//! Google then sends the browser to this program, which listens on this
+//! computer for a moment, with a code for permission to upload and nothing
+//! else. Released programs know who they are at Google (the client), because
+//! CI puts that in; others need the file with it from the Google Cloud Console.
+
+use super::web;
+use crate::worker;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+/// Only sending videos: this cannot see or change anything else.
+const PERMISSION: &str = "https://www.googleapis.com/auth/youtube.upload";
+/// How long somebody may take to log in.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// A login works for an hour; a little less leaves time to use it.
+const FRESH: Duration = Duration::from_secs(50 * 60);
+/// The window looks for this.
+pub const NOT_CONNECTED: &str = "file2video is not connected to YouTube";
+
+/// Who this program is at Google. Every desktop program has the secret inside,
+/// so Google does not count on nobody finding it.
+#[derive(Clone, Debug, PartialEq)]
+struct Client {
+    id: String,
+    secret: String,
+}
+
+impl Client {
+    /// The one that was put in the program when it was built.
+    fn built_in() -> Option<Self> {
+        let filled = |value: Option<&str>| value.map(str::trim).unwrap_or_default().to_owned();
+        let id = filled(option_env!("FILE2VIDEO_YOUTUBE_CLIENT_ID"));
+        (!id.is_empty()).then(|| Self {
+            id,
+            secret: filled(option_env!("FILE2VIDEO_YOUTUBE_CLIENT_SECRET")),
+        })
+    }
+
+    /// The file that the Google Cloud Console gives.
+    fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let json: Value = serde_json::from_str(&text).unwrap_or_default();
+        ensure!(
+            json["web"].is_null(),
+            "{} is for a website; make a client of the type \"Desktop app\" in the Google Cloud Console",
+            path.display()
+        );
+        Self::from(&json["installed"]).with_context(|| {
+            format!(
+                "{} is not the file of a \"Desktop app\" client from the Google Cloud Console",
+                path.display()
+            )
+        })
+    }
+
+    fn from(json: &Value) -> Option<Self> {
+        Some(Self {
+            id: json["client_id"].as_str()?.to_owned(),
+            secret: json["client_secret"].as_str().unwrap_or("").to_owned(),
+        })
+    }
+}
+
+/// Whether somebody can connect without a file from Google.
+pub fn is_registered() -> bool {
+    Client::built_in().is_some()
+}
+
+fn file() -> PathBuf {
+    super::folder().join("youtube.json")
+}
+
+/// Whether an account was connected. It may have expired in the meantime.
+pub fn is_connected() -> bool {
+    Account::load().is_some()
+}
+
+/// The permission to upload.
+pub struct Account {
+    client: Client,
+    refresh: Zeroizing<String>,
+    /// What to send along, and since when.
+    login: Option<(Zeroizing<String>, Instant)>,
+}
+
+impl Account {
+    fn load() -> Option<Self> {
+        let text = Zeroizing::new(fs::read_to_string(file()).ok()?);
+        let json: Value = serde_json::from_str(&text).ok()?;
+        Some(Self {
+            client: Client::from(&json)?,
+            refresh: Zeroizing::new(json["refresh_token"].as_str()?.to_owned()),
+            login: None,
+        })
+    }
+
+    fn save(&self) -> Result<()> {
+        let folder = super::folder();
+        let save = || -> Result<()> {
+            crate::download::make_folder(&folder)?;
+            // On Linux and macOS nobody else can read a temporary file, and on
+            // Windows nobody else can read this folder.
+            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            let text = json!({
+                "client_id": self.client.id,
+                "client_secret": self.client.secret,
+                "refresh_token": *self.refresh,
+            });
+            file.write_all(Zeroizing::new(text.to_string()).as_bytes())?;
+            file.persist(self::file())?;
+            Ok(())
+        };
+        save().with_context(|| format!("could not remember the account in {}", folder.display()))
+    }
+
+    /// Opens the account that was connected, and checks that it still works.
+    pub fn open() -> Result<Self> {
+        let mut account = Self::load().with_context(|| {
+            format!("{NOT_CONNECTED}; do that once with \"file2video youtube connect\"")
+        })?;
+        account.login()?;
+        Ok(account)
+    }
+
+    /// What to send along to show who is asking.
+    pub fn login(&mut self) -> Result<Zeroizing<String>> {
+        if let Some((login, since)) = &self.login
+            && since.elapsed() < FRESH
+        {
+            return Ok(login.clone());
+        }
+        let answer = web::post(
+            &web::tokens(),
+            &[
+                ("client_id", &self.client.id),
+                ("client_secret", &self.client.secret),
+                ("refresh_token", &self.refresh),
+                ("grant_type", "refresh_token"),
+            ],
+        )?;
+        ensure!(
+            answer.reason() != "invalid_grant",
+            "{NOT_CONNECTED} any more: the permission expired or was taken away; connect again with \"file2video youtube connect\""
+        );
+        let login = token(&answer, "access_token")
+            .with_context(|| format!("Google refused the login: {}", answer.problem()))?;
+        self.login = Some((login.clone(), Instant::now()));
+        Ok(login)
+    }
+
+    /// Asks for a new login the next time.
+    pub fn renew(&mut self) {
+        self.login = None;
+    }
+}
+
+fn token(answer: &web::Answer, name: &str) -> Option<Zeroizing<String>> {
+    if answer.status != 200 {
+        return None;
+    }
+    let json = answer.json();
+    Some(Zeroizing::new(json[name].as_str()?.to_owned()))
+}
+
+/// Letters that nobody can guess.
+fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes)
+        .ok()
+        .context("no random numbers")?;
+    Ok(base64(&bytes))
+}
+
+/// The kind of base64 that fits in an address, without `=` at the end.
+fn base64(data: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for group in data.chunks(3) {
+        let mut bits = [0; 4];
+        bits[1..=group.len()].copy_from_slice(group);
+        let bits = u32::from_be_bytes(bits);
+        for at in 0..=group.len() {
+            out.push(LETTERS[(bits >> (18 - 6 * at)) as usize & 63].into());
+        }
+    }
+    out
+}
+
+/// Lets the user log in, and remembers it. `client` is a file from the Google
+/// Cloud Console, for programs that have none inside.
+pub fn connect(client: Option<&Path>) -> Result<()> {
+    let client = match client {
+        Some(path) => Client::read(path)?,
+        None => Client::built_in()
+            .or_else(|| Account::load().map(|account| account.client))
+            .context("this build is not registered with Google; pass the file of a client from the Google Cloud Console with --client (see \"Uploading to YouTube\" in the README)")?,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).context("could not wait for the browser")?;
+    listener.set_nonblocking(true)?;
+    let here = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    // Only an answer to this question counts, and the code in it is worth
+    // nothing to anybody who does not know `verifier`.
+    let (state, verifier) = (random()?, Zeroizing::new(random()?));
+    let address = format!(
+        "{}?{}",
+        web::login(),
+        web::form(&[
+            ("client_id", &client.id),
+            ("redirect_uri", &here),
+            ("response_type", "code"),
+            ("scope", PERMISSION),
+            ("state", &state),
+            (
+                "code_challenge",
+                &base64(&Sha256::digest(verifier.as_bytes()))
+            ),
+            ("code_challenge_method", "S256"),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+        ])
+    );
+    crate::details::step("Log in with Google, in the browser that opens");
+    worker::send("page", &[&address]);
+    let shown = super::show_page(&address);
+    eprintln!(
+        "{} this page, on this computer:\n\n{address}\n",
+        if shown {
+            "Log in with Google in your browser. If it does not open, go to"
+        } else {
+            "To log in with Google, open"
+        }
+    );
+    let (mut browser, code) = wait(&listener, &state)?;
+    let finish = || -> Result<Account> {
+        let answer = web::post(
+            &web::tokens(),
+            &[
+                ("client_id", &client.id),
+                ("client_secret", &client.secret),
+                ("code", &code?),
+                ("code_verifier", &verifier),
+                ("redirect_uri", &here),
+                ("grant_type", "authorization_code"),
+            ],
+        )?;
+        let refresh = token(&answer, "refresh_token")
+            .with_context(|| format!("Google refused the login: {}", answer.problem()))?;
+        // Somebody can untick the permission.
+        let json = answer.json();
+        let given = json["scope"].as_str().unwrap_or(PERMISSION);
+        ensure!(
+            given.split(' ').any(|scope| scope == PERMISSION),
+            "Google did not give permission to upload videos; try again and allow that"
+        );
+        Ok(Account {
+            client,
+            refresh,
+            login: None,
+        })
+    };
+    let result = finish().and_then(|account| account.save());
+    reply(
+        &mut browser,
+        "200 OK",
+        match &result {
+            Ok(()) => "file2video is connected to YouTube. You can close this page.",
+            Err(_) => "This did not work. Go back to file2video to see why.",
+        },
+    );
+    result?;
+    worker::send("done", &[&file().display()]);
+    eprintln!("Connected to YouTube.");
+    Ok(())
+}
+
+/// Waits until the browser comes back with the code.
+fn wait(listener: &TcpListener, state: &str) -> Result<(TcpStream, Result<String>)> {
+    let started = Instant::now();
+    loop {
+        worker::check()?;
+        ensure!(
+            started.elapsed() < PATIENCE,
+            "nobody logged in within ten minutes; try again"
+        );
+        let mut browser = match listener.accept() {
+            Ok((browser, _)) => browser,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(error) => return Err(error).context("could not wait for the browser"),
+        };
+        match asked(&mut browser).and_then(|path| code(&path, state)) {
+            Some(code) => return Ok((browser, code)),
+            // Browsers also ask for an icon.
+            None => reply(&mut browser, "404 Not Found", "There is nothing here."),
+        }
+    }
+}
+
+/// The path that the browser asks for.
+fn asked(browser: &mut TcpStream) -> Option<String> {
+    browser.set_nonblocking(false).ok()?;
+    let patience = Some(Duration::from_secs(5));
+    browser.set_read_timeout(patience).ok()?;
+    browser.set_write_timeout(patience).ok()?;
+    let started = Instant::now();
+    let mut data = Vec::new();
+    let mut buffer = [0; 1024];
+    while !data.windows(4).any(|end| end == b"\r\n\r\n") {
+        let count = browser.read(&mut buffer).ok()?;
+        if count == 0 || data.len() > 1 << 14 || started.elapsed() > Duration::from_secs(5) {
+            return None;
+        }
+        data.extend_from_slice(&buffer[..count]);
+    }
+    let text = String::from_utf8_lossy(&data);
+    let mut words = text.lines().next()?.split(' ');
+    let path = words.nth(1).filter(|_| text.starts_with("GET "))?;
+    Some(path.to_owned())
+}
+
+/// The code in the answer of Google, or why there is none. `None` when it is
+/// an answer to something else.
+fn code(path: &str, state: &str) -> Option<Result<String>> {
+    let (_, query) = path.strip_prefix('/')?.split_once('?')?;
+    let field = |name: &str| {
+        let mut fields = query.split('&').filter_map(|field| field.split_once('='));
+        let value = fields.find_map(|(key, value)| (key == name).then_some(value))?;
+        Some(web::unescape(value))
+    };
+    if field("state")? != state {
+        return None;
+    }
+    Some(match (field("code"), field("error").as_deref()) {
+        (Some(code), None) => Ok(code),
+        (_, Some("access_denied")) => Err(anyhow::anyhow!(
+            "Google did not give permission: it was refused in the browser, or this account is not one of the test users"
+        )),
+        (_, error) => Err(anyhow::anyhow!(
+            "Google did not give permission ({})",
+            error.unwrap_or("without a reason")
+        )),
+    })
+}
+
+fn reply(browser: &mut TcpStream, status: &str, text: &str) {
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><title>file2video</title><p style=\"font:1.2em sans-serif;margin:3em\">{text}</p>"
+    );
+    // The page is only nice to have.
+    let _ = write!(
+        browser,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = browser.flush();
+}
+
+/// Forgets the account, here and at Google.
+pub fn disconnect() -> Result<()> {
+    let Some(account) = Account::load() else {
+        eprintln!("No YouTube account is connected.");
+        return Ok(());
+    };
+    let answer = web::post(&web::revoke(), &[("token", &account.refresh)]);
+    let file = file();
+    fs::remove_file(&file).with_context(|| format!("could not remove {}", file.display()))?;
+    worker::send("done", &[&file.display()]);
+    match answer {
+        Ok(answer) if answer.status == 200 || answer.reason() == "invalid_token" => {
+            eprintln!("Disconnected from YouTube.");
+        }
+        _ => eprintln!(
+            "The account is removed from this computer, but Google could not be told. Take the permission away yourself at https://myaccount.google.com/connections"
+        ),
+    }
+    Ok(())
+}
+
+pub fn status() -> Result<()> {
+    if !is_connected() {
+        bail!("{NOT_CONNECTED}; do that once with \"file2video youtube connect\"");
+    }
+    Account::open()?;
+    eprintln!("Connected to YouTube.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_the_kind_for_addresses() {
+        for (data, text) in [
+            ("", ""),
+            ("f", "Zg"),
+            ("fo", "Zm8"),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg"),
+        ] {
+            assert_eq!(base64(data.as_bytes()), text);
+        }
+        assert_eq!(base64(&[0xff, 0xef, 0xfe]), "_-_-");
+        // The example of RFC 7636.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            base64(&Sha256::digest(verifier)),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn only_the_answer_to_our_question_counts() {
+        let answer = |path| code(path, "abc");
+        let good = answer("/?state=abc&code=4%2F0A&scope=x").unwrap();
+        assert_eq!(good.unwrap(), "4/0A");
+        assert!(answer("/?state=abc&error=access_denied").unwrap().is_err());
+        assert!(answer("/?state=abc").unwrap().is_err());
+        for other in ["/favicon.ico", "/?code=1", "/?state=abd&code=1", ""] {
+            assert!(answer(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_google_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("client.json");
+        let read = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Client::read(&path)
+        };
+        let good = r#"{"installed":{"client_id":"a","client_secret":"b","project_id":"c"}}"#;
+        let client = Client {
+            id: "a".into(),
+            secret: "b".into(),
+        };
+        assert_eq!(read(good).unwrap(), client);
+        let web = read(r#"{"web":{"client_id":"a"}}"#).unwrap_err();
+        assert!(web.to_string().contains("Desktop app"));
+        assert!(read("{}").is_err() && read("nothing").is_err());
+    }
+}

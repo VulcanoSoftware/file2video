@@ -50,6 +50,7 @@ mod turn;
 mod video;
 mod vp9;
 mod worker;
+mod youtube;
 
 use calibrate::{Calibration, Target};
 use config::{Config, Profile};
@@ -215,6 +216,20 @@ enum Operation {
         /// the place of the old one.
         #[arg(long, conflicts_with_all = ["split", "preview"])]
         add: bool,
+        /// Upload the video to YouTube while it is being made, and give the
+        /// link. This turns on --online and --split youtube. Connect your
+        /// account once with "file2video youtube connect". Without a choice,
+        /// only people with the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview", "stealth_block", "stealth_dense", "stealth_gaps", "chroma", "intra"]
+        )]
+        youtube: Option<youtube::Privacy>,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
         #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
@@ -222,9 +237,9 @@ enum Operation {
     },
     /// Recover and authenticate an original file from an MP4 video.
     Decode {
-        /// The video. For a file in several videos: one of them when they are
-        /// in the same folder and kept their names, or all of them in any
-        /// order, or a folder with videos.
+        /// The video, or a link to it on YouTube. For a file in several
+        /// videos: one of them when they are in the same folder and kept their
+        /// names, or all of them in any order, or a folder with videos.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         output: PathBuf,
@@ -251,7 +266,8 @@ enum Operation {
     /// they get a drive letter, elsewhere a folder. They are unpacked in the
     /// cache folder in the meantime, and removed afterwards.
     Open {
-        /// The video, or all videos of a file in several videos.
+        /// The video or its link on YouTube, or all videos of a file in
+        /// several videos.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         #[command(flatten)]
@@ -259,7 +275,7 @@ enum Operation {
     },
     /// Check that a video can be restored, without writing the file.
     Verify {
-        /// The video, or several.
+        /// The video or its link on YouTube, or several.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         /// Also compare every byte with this file or folder.
@@ -312,6 +328,20 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
+    /// Upload videos that are ready to YouTube, and give their links. Only
+    /// videos made with --online survive that.
+    Upload {
+        #[arg(required = true, value_name = "VIDEO")]
+        videos: Vec<PathBuf>,
+        /// Who can see them.
+        #[arg(long, value_enum, value_name = "WHO", default_value_t)]
+        privacy: youtube::Privacy,
+    },
+    /// Connect your YouTube account, which --youtube and upload need.
+    Youtube {
+        #[command(subcommand)]
+        action: Account,
+    },
     /// Check whether every GPU can encode, and offer to install the driver it needs.
     Drivers,
     /// Benchmark encode/decode configurations on this machine (backend x mode).
@@ -324,6 +354,22 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
+}
+
+#[derive(Subcommand)]
+enum Account {
+    /// Log in with Google in your browser. file2video only gets permission to
+    /// upload videos, and remembers it.
+    Connect {
+        /// The file of a "Desktop app" client from the Google Cloud Console,
+        /// only needed for a program that you built yourself.
+        #[arg(long, value_name = "FILE")]
+        client: Option<PathBuf>,
+    },
+    /// Forget the account, here and at Google.
+    Disconnect,
+    /// Tell whether an account is connected and still works.
+    Status,
 }
 
 /// A password, and how it becomes a key.
@@ -3394,6 +3440,11 @@ fn files(cli: &Cli) -> Vec<&Path> {
         Operation::Play { input, .. } => (std::slice::from_ref(input), None, None, None),
         Operation::Estimate { inputs, .. } => (inputs, None, None, None),
         Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
+        Operation::Upload { videos, .. } => (videos, None, None, None),
+        Operation::Youtube { action } => match action {
+            Account::Connect { client } => (client.as_slice(), None, None, None),
+            _ => (&[], None, None, None),
+        },
         Operation::Drivers => (&[], None, None, None),
     };
     [
@@ -3518,7 +3569,7 @@ fn is_in_folder(file: &Path, folder: &Path) -> bool {
     })
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(mut cli: Cli) -> Result<()> {
     if cli.gentle {
         gentle::lower_priority();
     }
@@ -3532,6 +3583,87 @@ fn run(cli: Cli) -> Result<()> {
         log::open(path)?;
     }
     let config = Config::load(cli.config.as_deref())?;
+    match &mut cli.command {
+        Operation::Encode {
+            youtube: Some(_),
+            online,
+            split,
+            ..
+        } => {
+            // YouTube destroys all others, and refuses long ones.
+            *online = true;
+            split.get_or_insert(Split::YouTube);
+        }
+        Operation::Upload { videos, privacy } => return upload(videos, *privacy),
+        Operation::Youtube { action } => {
+            return match action {
+                Account::Connect { client } => youtube::account::connect(client.as_deref()),
+                Account::Disconnect => youtube::account::disconnect(),
+                Account::Status => youtube::account::status(),
+            };
+        }
+        _ => {}
+    }
+    let downloads = download_links(&mut cli)?;
+    let restored = work(cli, &config);
+    if let Some(downloads) = downloads {
+        match restored {
+            Ok(()) => downloads.remove(),
+            Err(_) => downloads.explain(),
+        }
+    }
+    restored
+}
+
+/// Uploads videos that are ready.
+fn upload(videos: &[PathBuf], privacy: youtube::Privacy) -> Result<()> {
+    for video in videos {
+        file_size(video)?;
+        ensure!(
+            direct::Reader::open_file(video)?.is_none(),
+            "{} does not survive YouTube, which compresses every video again; make one with --online, or with --youtube to upload it right away",
+            video.display()
+        );
+    }
+    let uploads = youtube::Uploads::start(privacy)?;
+    for video in videos {
+        uploads.upload(video)?;
+    }
+    uploads.finish()?;
+    for video in videos {
+        worker::send("done", &[&video.display()]);
+    }
+    Ok(())
+}
+
+/// Gets the videos on YouTube that somebody gave the link of.
+fn download_links(cli: &mut Cli) -> Result<Option<youtube::fetch::Downloads>> {
+    let is_link = |input: &PathBuf| input.to_str().is_some_and(youtube::is_address);
+    let (inputs, folder) = match &mut cli.command {
+        // On the disk with room for what comes out of it.
+        Operation::Decode { inputs, output, .. } => {
+            let folder = if output.is_dir() {
+                output.as_path()
+            } else {
+                parent(output)
+            };
+            (inputs, Some(folder.to_owned()))
+        }
+        Operation::Open { inputs, .. } | Operation::Verify { inputs, .. } => (inputs, None),
+        _ => return Ok(None),
+    };
+    if !inputs.iter().any(is_link) {
+        return Ok(None);
+    }
+    let folder = match folder {
+        Some(folder) => folder,
+        None => youtube::fetch::waiting_room()?,
+    };
+    youtube::fetch::Downloads::get(inputs, &folder, !cli.no_download)
+}
+
+/// Does what somebody asked.
+fn work(cli: Cli, config: &Config) -> Result<()> {
     let gentle = || cli.gentle.then(gentle::threads);
     let threads = cli.threads.or_else(gentle).or(config.threads).unwrap_or(0);
     let calibration = cli
@@ -3539,7 +3671,7 @@ fn run(cli: Cli) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(calibrate::FILE_NAME));
     let ctx = Ctx {
-        config: &config,
+        config,
         calibration: &calibration,
         quiet: false,
     };
@@ -3549,7 +3681,7 @@ fn run(cli: Cli) -> Result<()> {
             .num_threads(threads)
             .build_global()?;
     }
-    let alone = needs_no_ffmpeg(&cli, &config)?;
+    let alone = needs_no_ffmpeg(&cli, config)?;
     let with_video = uses_video(&cli) && !alone;
     let tools = video::Tools {
         ffmpeg: match &cli.ffmpeg {
@@ -3594,8 +3726,11 @@ fn run(cli: Cli) -> Result<()> {
             missing,
             verify,
             add,
+            youtube,
             preview,
         } => {
+            // Before work that would be for nothing.
+            let uploads = youtube.map(youtube::Uploads::start).transpose()?;
             let stealth = stealth
                 .map(|path| scenery::background(&tools, path))
                 .transpose()?;
@@ -3635,7 +3770,7 @@ fn run(cli: Cli) -> Result<()> {
                         video::size_text(package.size)
                     );
                 }
-                job.all(source, &output, split, missing, verify)?;
+                job.all(source, &output, split, missing, verify, uploads)?;
             }
         }
         Operation::Decode {
@@ -3834,7 +3969,9 @@ fn run(cli: Cli) -> Result<()> {
             play::play(&tools, &input, &video, from, wide)?;
             worker::send("done", &[&input.display()]);
         }
-        Operation::Drivers => unreachable!("handled above"),
+        Operation::Drivers | Operation::Upload { .. } | Operation::Youtube { .. } => {
+            unreachable!("handled above")
+        }
         Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,
         Operation::Benchmark {
             input,
@@ -3905,6 +4042,7 @@ impl Making<'_> {
         split: Option<Split>,
         missing: Option<parts::Missing>,
         verify: bool,
+        uploads: Option<youtube::Uploads>,
     ) -> Result<()> {
         report::set("input", source.total()?);
         let split = split
@@ -3982,6 +4120,9 @@ impl Making<'_> {
                         show_checked();
                         plan.done(index, true, state)?;
                     }
+                    if let Some(uploads) = &uploads {
+                        uploads.catch_up(&path)?;
+                    }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, verify)?;
                 } else if fate.is_none() {
@@ -4006,11 +4147,15 @@ impl Making<'_> {
                 let seen = parts::Seen::new(&path)?;
                 if self.verify(source, &path).is_ok() {
                     plan.done(index, true, seen.unchanged(&path)?)?;
+                    if let Some(uploads) = &uploads {
+                        uploads.catch_up(&path)?;
+                    }
                     worker::send("done", &[&path.display()]);
                     self.tell(source, &path, None, true)?;
                     continue;
                 }
             }
+            let following = uploads.as_ref().map(|uploads| uploads.follow(&path));
             let Made { frames, seen } = self.report(source, &path)?;
             let state = if verify {
                 self.read_back(source, &path, seen)?
@@ -4018,8 +4163,15 @@ impl Making<'_> {
                 seen.and_then(|seen| seen.state)
             };
             plan.done(index, verify, state)?;
+            if let Some(following) = following {
+                following.ready()?;
+            }
             worker::send("done", &[&path.display()]);
             self.tell(source, &path, Some(frames), verify)?;
+        }
+        // First, because this can take long, and what is lost is not here.
+        if let Some(uploads) = uploads {
+            uploads.finish()?;
         }
         ensure!(
             lost.is_empty(),

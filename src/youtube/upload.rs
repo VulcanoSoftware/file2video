@@ -1,0 +1,823 @@
+//! Sending videos to YouTube, also while they are still being made.
+//!
+//! YouTube accepts a video in pieces, without knowing how long it will be. A
+//! thread reads the file behind the one that writes it. YouTube only makes a
+//! video of it after the last piece, and that one waits until the video is
+//! ready (and was read back, with `--verify`): a job that fails leaves nothing
+//! on YouTube. A connection that breaks continues where it was.
+
+use super::account::Account;
+use super::{Privacy, link, web};
+use crate::mp4::read_at;
+use crate::video::size_text;
+use crate::{details, report, worker};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// YouTube wants whole numbers of these.
+const UNIT: usize = 256 << 10;
+/// The size of the first piece. Later ones grow on a fast connection.
+const PIECE: usize = 32 * UNIT;
+const LARGEST: usize = 256 * UNIT;
+/// How long the internet may be gone.
+const PATIENCE: Duration = Duration::from_secs(3600);
+/// How often YouTube may lose what it had, before this gives up.
+const TRIES: u32 = 3;
+
+/// The video that is being made now, if somebody wants to upload it.
+static CURRENT: Mutex<Option<Arc<Feed>>> = Mutex::new(None);
+
+fn current() -> MutexGuard<'static, Option<Arc<Feed>>> {
+    CURRENT.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Called by everything that starts to write a video, with the file. When this
+/// says yes, the video is read while it grows: then it must be written from
+/// start to end, and what was written may not change any more.
+pub fn follows(path: &Path) -> Result<bool> {
+    let Some(feed) = &*current() else {
+        return Ok(false);
+    };
+    let file = File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    feed.change(|state| {
+        state.file = Some(Arc::new(file));
+        state.turn += 1;
+    });
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Making,
+    Ready,
+    /// There will be no video.
+    Gone,
+}
+
+struct State {
+    file: Option<Arc<File>>,
+    /// Goes up when the video starts from the beginning again.
+    turn: u32,
+    phase: Phase,
+}
+
+/// Tells the thread that uploads about a video that is being made.
+struct Feed {
+    path: PathBuf,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// What the thread can do.
+enum Next {
+    /// This much is there, and more will come.
+    More,
+    /// The video is ready and this long.
+    Last(u64),
+    /// Another file takes the place of the one so far.
+    Again,
+    Gone,
+}
+
+impl Feed {
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state.lock().unwrap_or_else(|error| error.into_inner()));
+        self.changed.notify_all();
+    }
+
+    /// Waits until there are more than `bytes`, or until nothing will come.
+    fn wait(&self, turn: u32, bytes: u64) -> Result<Next> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            worker::check()?;
+            if state.phase == Phase::Gone {
+                return Ok(Next::Gone);
+            }
+            if state.turn != turn {
+                return Ok(Next::Again);
+            }
+            if let Some(file) = &state.file {
+                let length = file.metadata()?.len();
+                if state.phase == Phase::Ready {
+                    return Ok(Next::Last(length));
+                }
+                // Not the last piece: only a video that is ready has one.
+                if length > bytes {
+                    return Ok(Next::More);
+                }
+            }
+            let wait = Duration::from_millis(250);
+            let waited = self.changed.wait_timeout(state, wait);
+            state = waited.unwrap_or_else(|error| error.into_inner()).0;
+        }
+    }
+
+    /// The file, and which one it is.
+    fn file(&self) -> Option<(Arc<File>, u32)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Some((state.file.clone()?, state.turn))
+    }
+}
+
+/// A video that is being made and uploaded at the same time. Dropping it means
+/// that there will be no video.
+pub struct Following(Arc<Feed>);
+
+impl Following {
+    /// The video is ready, and nothing will change any more.
+    pub fn ready(self) -> Result<()> {
+        // Another file can only be there when the video did not come from a
+        // writer that called `follows`.
+        let file = File::open(&self.0.path)
+            .with_context(|| format!("could not read {}", self.0.path.display()))?;
+        self.0.change(|state| {
+            state.file = Some(Arc::new(file));
+            state.turn = state.turn.max(1);
+            state.phase = Phase::Ready;
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.change(|state| {
+            if state.phase == Phase::Making {
+                state.phase = Phase::Gone;
+            }
+        });
+        *current() = None;
+    }
+}
+
+/// What the thread tells.
+#[derive(Default)]
+struct Counts {
+    /// Bytes of videos that are ready to upload, and of what was sent.
+    ready: AtomicU64,
+    sent: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// Uploads videos one after the other, on its own thread.
+pub struct Uploads {
+    privacy: Privacy,
+    videos: Option<Sender<Arc<Feed>>>,
+    thread: Option<JoinHandle<Vec<(PathBuf, anyhow::Error)>>>,
+    counts: Arc<Counts>,
+}
+
+impl Uploads {
+    /// Fails when no account is connected, before any other work is done.
+    pub fn start(privacy: Privacy) -> Result<Self> {
+        let account = Account::open()?;
+        let (videos, waiting) = channel();
+        let counts = Arc::new(Counts::default());
+        let sender = Uploader {
+            account,
+            privacy,
+            counts: counts.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("upload".into())
+            .spawn(move || sender.run(waiting))?;
+        Ok(Self {
+            privacy,
+            videos: Some(videos),
+            thread: Some(thread),
+            counts,
+        })
+    }
+
+    fn add(&self, path: &Path) -> Arc<Feed> {
+        let feed = Arc::new(Feed {
+            path: path.to_owned(),
+            state: Mutex::new(State {
+                file: None,
+                turn: 0,
+                phase: Phase::Making,
+            }),
+            changed: Condvar::new(),
+        });
+        // The thread only stops when nothing can be uploaded any more, and
+        // `finish` tells why.
+        let videos = self.videos.as_ref().expect("this is not over yet");
+        let _ = videos.send(feed.clone());
+        feed
+    }
+
+    /// Uploads the video that will be made now. It gets this name.
+    pub fn follow(&self, path: &Path) -> Following {
+        let feed = self.add(path);
+        *current() = Some(feed.clone());
+        Following(feed)
+    }
+
+    /// Uploads a video that is ready, unless an earlier job did that.
+    pub fn catch_up(&self, path: &Path) -> Result<()> {
+        if let Some(link) = Uploaded::find(path, self.privacy) {
+            tell(path, &link, self.privacy);
+            return Ok(());
+        }
+        self.upload(path)
+    }
+
+    /// Uploads a video that is ready.
+    pub fn upload(&self, path: &Path) -> Result<()> {
+        Following(self.add(path)).ready()?;
+        Ok(())
+    }
+
+    /// Waits until everything is on YouTube.
+    pub fn finish(mut self) -> Result<()> {
+        self.videos = None;
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        if !thread.is_finished() {
+            details::step("Uploading to YouTube");
+            eprintln!("The rest of the upload to YouTube...");
+        }
+        let started = Instant::now();
+        let already = self.counts.sent.load(Ordering::Relaxed);
+        let mut told = Instant::now();
+        while !thread.is_finished() {
+            std::thread::sleep(Duration::from_millis(200));
+            let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+            let (sent, all) = (count(&self.counts.sent), count(&self.counts.ready));
+            if all > sent {
+                worker::progress(sent, all);
+            }
+            if told.elapsed() > Duration::from_secs(5) && all > 0 {
+                told = Instant::now();
+                let speed = sent.saturating_sub(already) as f64 / started.elapsed().as_secs_f64();
+                eprintln!(
+                    "Upload: {} of {} ({:.1}%), {}/s",
+                    size_text(sent),
+                    size_text(all),
+                    100.0 * sent as f64 / all as f64,
+                    size_text(speed as u64)
+                );
+            }
+        }
+        let problems = thread.join().expect("the upload does not panic");
+        worker::check()?;
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let problems = problems.iter().map(|(path, error)| {
+            format!(
+                "{} is ready, but is not on YouTube: {error:#}",
+                path.display()
+            )
+        });
+        bail!(
+            "{}. Upload it later with \"file2video upload\"",
+            problems.collect::<Vec<_>>().join("; ")
+        )
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        self.counts.stop.store(true, Ordering::Relaxed);
+        self.videos = None;
+        // It tells YouTube that the rest does not come, but an answer can take
+        // long.
+        let since = Instant::now();
+        while self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+            && since.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn tell(path: &Path, link: &str, privacy: Privacy) {
+    eprintln!("{} is on YouTube ({privacy}): {link}", path.display());
+    worker::send("link", &[&path.display(), &link]);
+    report::add(
+        "uploads",
+        vec![
+            ("path", path.into()),
+            ("link", link.into()),
+            ("privacy", privacy.name().into()),
+        ],
+    );
+}
+
+/// The thread that uploads.
+struct Uploader {
+    account: Account,
+    privacy: Privacy,
+    counts: Arc<Counts>,
+}
+
+/// How YouTube reacted to a piece.
+enum Reaction {
+    /// It has this many bytes, and wants more.
+    Has(u64),
+    Done(Value),
+    /// It does not know this upload any more.
+    Lost,
+}
+
+impl Uploader {
+    fn run(mut self, videos: Receiver<Arc<Feed>>) -> Vec<(PathBuf, anyhow::Error)> {
+        let mut problems = Vec::new();
+        for feed in videos {
+            let before = self.counts.sent.load(Ordering::Relaxed);
+            match self.video(&feed) {
+                Ok(None) => {}
+                Ok(Some((link, privacy))) => {
+                    Uploaded::remember(&feed.path, &link, privacy);
+                    tell(&feed.path, &link, privacy);
+                }
+                Err(_) if self.stopped() => break,
+                Err(error) => {
+                    eprintln!(
+                        "Warning: uploading {} did not work: {error:#}",
+                        feed.path.display()
+                    );
+                    self.counts.sent.store(before, Ordering::Relaxed);
+                    problems.push((feed.path.clone(), error));
+                }
+            }
+        }
+        problems
+    }
+
+    fn stopped(&self) -> bool {
+        worker::cancelled() || self.counts.stop.load(Ordering::Relaxed)
+    }
+
+    fn check(&self) -> Result<()> {
+        worker::check()?;
+        ensure!(!self.stopped(), "stopped");
+        Ok(())
+    }
+
+    /// Waits before another attempt.
+    fn rest(&self, pause: Duration) -> Result<()> {
+        let until = Instant::now() + pause;
+        while Instant::now() < until {
+            self.check()?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Uploads one video, and gives its link. `None` when there was no video.
+    fn video(&mut self, feed: &Feed) -> Result<Option<(String, Privacy)>> {
+        let before = self.counts.sent.load(Ordering::Relaxed);
+        let mut lost = 0;
+        loop {
+            self.counts.sent.store(before, Ordering::Relaxed);
+            let (file, turn) = loop {
+                if let Some(found) = feed.file() {
+                    break found;
+                }
+                if let Next::Gone = feed.wait(0, 0)? {
+                    return Ok(None);
+                }
+                self.check()?;
+            };
+            if let Next::Gone = feed.wait(turn, PIECE as u64)? {
+                return Ok(None);
+            }
+            let session = self.begin(&feed.path)?;
+            let sent = self.send(feed, file, turn, &session, before);
+            // Tells YouTube that the rest does not come.
+            if !matches!(sent, Ok(Sent::Done(_) | Sent::Lost)) {
+                let _ = web::api().delete(&session).call();
+            }
+            match sent? {
+                Sent::Done(video) => return self.done(&video).map(Some),
+                Sent::Gone => return Ok(None),
+                Sent::Again => {}
+                Sent::Lost => {
+                    lost += 1;
+                    ensure!(lost < TRIES, "YouTube lost the upload several times");
+                    eprintln!("YouTube lost the upload; it starts again.");
+                }
+            }
+        }
+    }
+
+    fn done(&self, video: &Value) -> Result<(String, Privacy)> {
+        let id = video["id"]
+            .as_str()
+            .context("YouTube did not give a link")?;
+        let status = &video["status"];
+        if let Some(reason) = status["rejectionReason"]
+            .as_str()
+            .or(status["failureReason"].as_str())
+        {
+            bail!("YouTube refused the video ({reason})");
+        }
+        let given = [Privacy::Unlisted, Privacy::Private, Privacy::Public]
+            .into_iter()
+            .find(|privacy| status["privacyStatus"] == privacy.name());
+        let privacy = given.unwrap_or(self.privacy);
+        if privacy != self.privacy {
+            eprintln!(
+                "Warning: YouTube made this video {privacy} instead of {}. You can try to change that in YouTube Studio.",
+                self.privacy
+            );
+        }
+        Ok((link(id), privacy))
+    }
+
+    /// Does a request, again and again while the internet or YouTube is not
+    /// there. A refusal that will not change is an answer too.
+    fn ask(
+        &mut self,
+        mut request: impl FnMut(&str) -> Result<web::Answer>,
+        mut again: impl FnMut() -> bool,
+    ) -> Result<Option<web::Answer>> {
+        let started = Instant::now();
+        let mut pause = Duration::from_secs(1);
+        let mut renewed = false;
+        loop {
+            self.check()?;
+            let answer = self.account.login().and_then(|login| request(&login));
+            let problem = match answer {
+                Ok(answer) if answer.status == 401 && !renewed => {
+                    renewed = true;
+                    self.account.renew();
+                    continue;
+                }
+                Ok(answer) if answer.status < 500 && !matches!(answer.status, 408 | 429) => {
+                    return Ok(Some(answer));
+                }
+                Ok(answer) => anyhow::anyhow!(answer.problem()),
+                // Somebody took the permission away.
+                Err(error) if error.to_string().contains(super::account::NOT_CONNECTED) => {
+                    return Err(error);
+                }
+                Err(error) => error,
+            };
+            self.check()?;
+            if started.elapsed() > PATIENCE {
+                return Err(problem.context("the connection with YouTube does not come back"));
+            }
+            crate::log::note(format_args!("Upload: {problem:#}; trying again"));
+            self.rest(pause)?;
+            pause = (2 * pause).min(Duration::from_secs(60));
+            if !again() {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Tells YouTube about the video; gives the address for the pieces.
+    fn begin(&mut self, path: &Path) -> Result<String> {
+        let about = json!({
+            "snippet": {"title": title(path), "categoryId": "22"},
+            "status": {
+                "privacyStatus": self.privacy.name(),
+                "selfDeclaredMadeForKids": false,
+            },
+        })
+        .to_string();
+        let address = format!(
+            "{}?uploadType=resumable&part=snippet,status&notifySubscribers=false",
+            web::upload()
+        );
+        let answer = self.ask(
+            |login| {
+                let answer = web::api()
+                    .post(&address)
+                    .header("Authorization", format!("Bearer {login}"))
+                    .header("X-Upload-Content-Type", "video/mp4")
+                    .content_type("application/json; charset=UTF-8")
+                    .send(&about)
+                    .context("could not reach YouTube")?;
+                web::Answer::read(answer)
+            },
+            || true,
+        )?;
+        let answer = answer.context("no answer")?;
+        ensure!(answer.status == 200, "{}", refusal(&answer));
+        let address = answer.location.unwrap_or_default();
+        ensure!(
+            web::is_google(&address),
+            "YouTube did not say where to send the video"
+        );
+        Ok(address)
+    }
+
+    fn send(
+        &mut self,
+        feed: &Feed,
+        mut file: Arc<File>,
+        turn: u32,
+        session: &str,
+        before: u64,
+    ) -> Result<Sent> {
+        let mut piece = PIECE;
+        let mut buffer = Vec::new();
+        let mut at = 0u64;
+        // What was sent must be what is in the video in the end.
+        let mut hash = Sha256::new();
+        let mut checked = false;
+        let mut moved = Instant::now();
+        let mut pause = Duration::from_secs(1);
+        loop {
+            self.check()?;
+            let total = match feed.wait(turn, at + piece as u64)? {
+                Next::More => None,
+                Next::Last(length) => Some(length),
+                Next::Again => return Ok(Sent::Again),
+                Next::Gone => return Ok(Sent::Gone),
+            };
+            if let Some(length) = total {
+                if !std::mem::replace(&mut checked, true) {
+                    self.counts.ready.store(before + length, Ordering::Relaxed);
+                    // The one with the final name is what counts.
+                    if let Some((ready, _)) = feed.file() {
+                        file = ready;
+                    }
+                    if length < at || hash_of(&file, at)? != hash.clone().finalize()[..] {
+                        crate::log::note(format_args!(
+                            "The video changed while it was uploaded, so that starts again"
+                        ));
+                        return Ok(Sent::Again);
+                    }
+                }
+                ensure!(length > 0, "the video is empty");
+                if length <= at {
+                    return Ok(Sent::Lost);
+                }
+            }
+            let left = total.map_or(u64::MAX, |length| length - at);
+            buffer.resize(left.min(piece as u64) as usize, 0);
+            read_at(&file, &mut buffer, at).context("could not read the video")?;
+            let started = Instant::now();
+            let has = match self.piece(session, &buffer, at, total, before)? {
+                Reaction::Done(video) => {
+                    ensure!(
+                        total == Some(at + buffer.len() as u64),
+                        "YouTube stopped before the end of the video"
+                    );
+                    self.counts
+                        .sent
+                        .store(before + total.unwrap_or(0), Ordering::Relaxed);
+                    return Ok(Sent::Done(video));
+                }
+                Reaction::Lost => return Ok(Sent::Lost),
+                Reaction::Has(has) => has,
+            };
+            // It may have less, but never less than what it had.
+            let Some(new) = has
+                .checked_sub(at)
+                .filter(|&new| new <= buffer.len() as u64)
+            else {
+                return Ok(Sent::Lost);
+            };
+            if new == 0 {
+                ensure!(
+                    moved.elapsed() < PATIENCE,
+                    "YouTube does not take the video any more"
+                );
+                self.rest(pause)?;
+                pause = (2 * pause).min(Duration::from_secs(60));
+            } else {
+                moved = Instant::now();
+                pause = Duration::from_secs(1);
+            }
+            hash.update(&buffer[..new as usize]);
+            at = has;
+            self.counts.sent.store(before + at, Ordering::Relaxed);
+            worker::send("uploaded", &[&(before + at)]);
+            if started.elapsed() < Duration::from_secs(4) {
+                piece = (2 * piece).min(LARGEST);
+            }
+        }
+    }
+
+    /// Sends one piece, from `at`.
+    fn piece(
+        &mut self,
+        session: &str,
+        data: &[u8],
+        at: u64,
+        total: Option<u64>,
+        before: u64,
+    ) -> Result<Reaction> {
+        let whole = total.map_or("*".to_owned(), |total| total.to_string());
+        let range = format!("bytes {at}-{}/{whole}", at + data.len() as u64 - 1);
+        let counts = self.counts.clone();
+        let failed = AtomicBool::new(false);
+        loop {
+            // After a problem, YouTube first has to say what it has.
+            let asking = failed.load(Ordering::Relaxed);
+            let answer = self.ask(
+                |login| {
+                    let request = web::api()
+                        .put(session)
+                        .header("Authorization", format!("Bearer {login}"));
+                    let answer = if asking {
+                        request
+                            .header("Content-Range", format!("bytes */{whole}"))
+                            .send_empty()
+                    } else {
+                        let mut body = Body {
+                            data,
+                            sent: 0,
+                            counts: &counts,
+                            before: before + at,
+                        };
+                        request
+                            .content_type("video/mp4")
+                            .header("Content-Length", data.len().to_string())
+                            .header("Content-Range", &range)
+                            .send(ureq::SendBody::from_reader(&mut body))
+                    };
+                    web::Answer::read(answer.context("the connection with YouTube broke")?)
+                },
+                || {
+                    failed.store(true, Ordering::Relaxed);
+                    // The next request is another one, unless this was that.
+                    asking
+                },
+            )?;
+            let Some(answer) = answer else { continue };
+            return match answer.status {
+                200 | 201 => Ok(Reaction::Done(answer.json())),
+                308 => {
+                    let range = answer.range.as_deref();
+                    let last = range.and_then(|range| range.rsplit_once('-'));
+                    let last = last.and_then(|(_, last)| last.parse::<u64>().ok());
+                    let has = last.map_or(0, |last| last + 1);
+                    Ok(Reaction::Has(has))
+                }
+                404 | 410 => Ok(Reaction::Lost),
+                _ => bail!("{}", refusal(&answer)),
+            };
+        }
+    }
+}
+
+/// How an upload ended.
+enum Sent {
+    Done(Value),
+    Gone,
+    /// The video is another one now.
+    Again,
+    Lost,
+}
+
+/// A piece that can stop halfway, and that tells how far it is.
+struct Body<'a> {
+    data: &'a [u8],
+    sent: usize,
+    counts: &'a Counts,
+    before: u64,
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        worker::check()?;
+        if self.counts.stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("stopped"));
+        }
+        let left = &self.data[self.sent..];
+        let count = left.len().min(buffer.len()).min(1 << 16);
+        buffer[..count].copy_from_slice(&left[..count]);
+        self.sent += count;
+        let sent = self.before + self.sent as u64;
+        self.counts.sent.store(sent, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+fn hash_of(file: &File, length: u64) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    let mut at = 0;
+    while at < length {
+        worker::check()?;
+        let count = (length - at).min(buffer.len() as u64) as usize;
+        read_at(file, &mut buffer[..count], at).context("could not read the video")?;
+        hash.update(&buffer[..count]);
+        at += count as u64;
+    }
+    Ok(hash.finalize().into())
+}
+
+/// The name of the file, as YouTube accepts it.
+fn title(path: &Path) -> String {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = name.replace(['<', '>'], " ").replace(char::is_control, " ");
+    let short: String = name.trim().chars().take(100).collect();
+    match short.trim() {
+        "" => "Video".to_owned(),
+        title => title.to_owned(),
+    }
+}
+
+/// Why YouTube refuses a video, for people.
+fn refusal(answer: &web::Answer) -> String {
+    let advice = match answer.reason().as_str() {
+        "quotaExceeded" | "dailyLimitExceeded" | "rateLimitExceeded" => {
+            "file2video uploaded as many videos today as Google allows for all its users together; try again tomorrow, or upload the video yourself at https://www.youtube.com/upload"
+        }
+        "uploadLimitExceeded" => {
+            "you uploaded as many videos as YouTube allows for your account today; try again tomorrow"
+        }
+        "youtubeSignupRequired" => {
+            "this Google account has no YouTube channel yet; make one at https://www.youtube.com/create_channel"
+        }
+        "accessNotConfigured" => {
+            "the YouTube Data API is not turned on for this client in the Google Cloud Console"
+        }
+        _ => return format!("YouTube refused the video: {}", answer.problem()),
+    };
+    format!("{advice} ({})", answer.problem())
+}
+
+/// Remembers which videos are on YouTube, so that a job in several parts that
+/// continues does not upload them twice.
+struct Uploaded;
+
+impl Uploaded {
+    const MOST: usize = 1000;
+
+    fn file() -> PathBuf {
+        super::folder().join("uploads.json")
+    }
+
+    fn load() -> Vec<Value> {
+        let text = fs::read_to_string(Self::file()).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// What makes this video different from another one with the same name.
+    fn about(path: &Path) -> Option<Value> {
+        let path = path.canonicalize().ok()?;
+        let file = fs::metadata(&path).ok()?;
+        let time = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(json!([
+            path.to_str()?,
+            file.len(),
+            time.as_nanos().to_string()
+        ]))
+    }
+
+    fn find(path: &Path, privacy: Privacy) -> Option<String> {
+        let about = Self::about(path)?;
+        let videos = Self::load();
+        let same = |video: &&Value| video["file"] == about && video["privacy"] == privacy.name();
+        let video = videos.iter().rfind(same)?;
+        Some(video["link"].as_str()?.to_owned())
+    }
+
+    /// Only costs another upload when this fails.
+    fn remember(path: &Path, link: &str, privacy: Privacy) {
+        let Some(about) = Self::about(path) else {
+            return;
+        };
+        let mut videos = Self::load();
+        videos.push(json!({"file": about, "link": link, "privacy": privacy.name()}));
+        videos.drain(..videos.len().saturating_sub(Self::MOST));
+        let save = || -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(super::folder())?;
+            serde_json::to_writer(&mut file, &videos)?;
+            file.persist(Self::file())?;
+            Ok(())
+        };
+        if let Err(error) = save() {
+            crate::log::note(format_args!("Could not remember the upload: {error:#}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_what_youtube_accepts() {
+        let title = |name: &str| title(Path::new(name));
+        assert_eq!(title("/tmp/My holiday.part1.mp4"), "My holiday.part1");
+        assert_eq!(title("a<b>\n.mp4"), "a b");
+        assert_eq!(title("  .mp4"), "Video");
+        assert_eq!(
+            title(&format!("{}.mp4", "é".repeat(200))).chars().count(),
+            100
+        );
+    }
+}
