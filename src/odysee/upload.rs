@@ -5,15 +5,14 @@
 //! on its blockchain, under a channel of the user.
 
 use super::account::{Account, Channel};
-use super::{CHANNEL, NOT_CONNECTED, Visible, api};
+use super::{CHANNEL, api};
 use crate::mp4::read_at;
-use crate::sites::Site;
-use crate::video::{human_duration, size_text};
+use crate::sites::Visible;
+use crate::uploads::{Place, Rows, TRIES, again, random, rest, title};
 use crate::web::{self, Answer, escape};
-use crate::{details, report, worker};
+use crate::{details, worker};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -25,90 +24,43 @@ const PIECE: usize = 16 << 20;
 /// How long the internet may be gone, and how long Odysee may be busy with
 /// publishing.
 const PATIENCE: Duration = Duration::from_secs(3600);
-/// How often Odysee may lose what it had.
-const TRIES: u32 = 3;
 /// What Odysee gives to a video that it should not announce to anybody.
 const FAR_AWAY: u64 = 2_147_483_647;
 /// A deposit in the coin of Odysee, which stays yours. This is the least that
 /// Odysee takes.
 const DEPOSIT: &str = "0.001";
 
-/// The window looks for this.
-pub const NOT_THERE: &str = "is ready, but is not on Odysee";
-
-/// Fails when somebody still has to do something before a video can go to
-/// Odysee.
-pub fn check() -> Result<()> {
-    details::step("Asking Odysee");
-    Account::open()?.channel().map(drop)
+/// An account that is ready for videos.
+pub struct Ready {
+    account: Account,
+    channel: Channel,
 }
 
-/// Sends videos that are ready, one after the other.
-pub fn upload(videos: &[&Path], visible: Visible) -> Result<()> {
+pub fn open() -> Result<Ready> {
     let account = Account::open()?;
     let channel = account.channel()?;
-    worker::phase(worker::Phase::Upload);
-    let mut problems = Vec::new();
-    let mut rows = Rows::new(visible, videos.len());
-    for path in videos {
-        details::step("Uploading to Odysee");
-        eprintln!("Uploading {} to Odysee...", path.display());
-        rows.next(path);
-        match video(&account, &channel, path, visible, &mut rows) {
-            Ok(link) => tell(path, &link, visible),
-            Err(error) => {
-                worker::check()?;
-                let last = format!("{error:#}").contains(NOT_CONNECTED);
-                problems.push(format!("{} {NOT_THERE}: {error:#}", path.display()));
-                if last {
-                    break;
-                }
-            }
-        }
+    Ok(Ready { account, channel })
+}
+
+impl Place for Ready {
+    fn send(&self, path: &Path, file: &File, visible: Visible, rows: &mut Rows) -> Result<String> {
+        video(&self.account, &self.channel, path, file, visible, rows)
     }
-    ensure!(
-        problems.is_empty(),
-        "{}. Upload it later with \"file2video upload --to odysee\"",
-        problems.join("; ")
-    );
-    eprintln!("It can take some minutes before a new video on Odysee can be downloaded.");
-    Ok(())
 }
 
-fn tell(path: &Path, link: &str, visible: Visible) {
-    eprintln!("{} is on Odysee ({visible}): {link}", path.display());
-    worker::send("link", &[&path.display(), &link]);
-    report::add(
-        "uploads",
-        vec![
-            ("path", path.into()),
-            ("link", link.into()),
-            ("privacy", visible.to_string().into()),
-        ],
-    );
-}
-
-/// Sends and publishes one video; gives its link.
 fn video(
     account: &Account,
     channel: &Channel,
     path: &Path,
+    file: &File,
     visible: Visible,
     rows: &mut Rows,
 ) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("could not read {}", path.display()))?;
     let size = file.metadata()?.len();
-    let most = Site::Odysee.about().largest;
-    ensure!(
-        size <= most,
-        "it has {}, and Odysee accepts {}; spread the file over several videos with --split odysee",
-        size_text(size),
-        size_text(most)
-    );
     let (name, title) = names(path, visible)?;
     let mut lost = 0;
     let place = loop {
-        if let Some(place) = send(account, &file, size, &name, rows)? {
+        if let Some(place) = send(account, file, size, &name, rows)? {
             break place;
         }
         lost += 1;
@@ -185,13 +137,10 @@ fn key(account: &Account, channel: &Channel, id: &str) -> Result<String> {
 /// The name in the link, and the title. What is written on the blockchain
 /// stays there, so an unlisted video says nothing about the file.
 fn names(path: &Path, visible: Visible) -> Result<(String, String)> {
-    let mut bytes = [0; 6];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no random numbers: {error}"))?;
-    let random: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let title: String = stem.replace(char::is_control, " ").trim().into();
-    if visible == Visible::Unlisted || title.is_empty() {
-        return Ok((format!("video-{random}"), "Video".to_owned()));
+    let random = random(6)?;
+    let title = title(path, visible);
+    if visible == Visible::Unlisted {
+        return Ok((format!("video-{random}"), title));
     }
     let known = |letter: char| letter.is_ascii_alphanumeric();
     let words = title.split(|letter| !known(letter));
@@ -199,39 +148,6 @@ fn names(path: &Path, visible: Visible) -> Result<(String, String)> {
     let short: String = words.join("-").chars().take(60).collect();
     let name = format!("{short}-{random}");
     Ok((name.trim_start_matches('-').to_owned(), title))
-}
-
-/// Waits before another attempt.
-fn rest(pause: Duration) -> Result<()> {
-    let pause = if web::is_test() { pause / 50 } else { pause };
-    let until = Instant::now() + pause;
-    while Instant::now() < until {
-        worker::check()?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
-
-/// Does something again and again while the internet or Odysee is not there.
-/// Only for things that do no harm when they happen twice.
-fn again<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut pause = Duration::from_secs(1);
-    let mut tries = 0;
-    loop {
-        worker::check()?;
-        let error = match work() {
-            Ok(done) => return Ok(done),
-            Err(error) => error,
-        };
-        worker::check()?;
-        tries += 1;
-        if tries == 6 || format!("{error:#}").contains(NOT_CONNECTED) {
-            return Err(error);
-        }
-        crate::log::note(format_args!("Odysee: {error:#}; trying again"));
-        rest(pause)?;
-        pause *= 2;
-    }
 }
 
 /// Waits until the video is published.
@@ -451,123 +367,6 @@ impl Read for Body<'_> {
         self.rows
             .now_and_then(self.at + self.sent as u64, self.size);
         Ok(count)
-    }
-}
-
-/// What people see about the upload.
-struct Rows {
-    visible: Visible,
-    count: usize,
-    number: usize,
-    name: String,
-    busy: &'static str,
-    traffic: u64,
-    problems: u32,
-    started: Instant,
-    shown: Instant,
-    told: Instant,
-    /// The traffic at some moments in the last few seconds.
-    recent: VecDeque<(Instant, u64)>,
-}
-
-impl Rows {
-    fn new(visible: Visible, count: usize) -> Self {
-        let now = Instant::now();
-        Self {
-            visible,
-            count,
-            number: 0,
-            name: String::new(),
-            busy: "",
-            traffic: 0,
-            problems: 0,
-            started: now,
-            shown: now,
-            told: now,
-            recent: VecDeque::new(),
-        }
-    }
-
-    fn next(&mut self, path: &Path) {
-        self.number += 1;
-        self.name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        (self.traffic, self.problems) = (0, 0);
-        self.started = Instant::now();
-        self.recent.clear();
-    }
-
-    fn now_and_then(&mut self, sent: u64, size: u64) {
-        if self.shown.elapsed() > Duration::from_millis(250) {
-            self.show(sent, size);
-        }
-    }
-
-    fn show(&mut self, sent: u64, size: u64) {
-        self.shown = Instant::now();
-        self.recent.push_back((self.shown, self.traffic));
-        while self.recent.len() > 2 && self.recent[0].0.elapsed() > Duration::from_secs(5) {
-            self.recent.pop_front();
-        }
-        let (since, before) = self.recent[0];
-        let time = since.elapsed().as_secs_f64();
-        let speed = (time > 0.2).then(|| details::rate(self.traffic - before, time));
-        let percent = 100.0 * sent as f64 / size.max(1) as f64;
-        if self.told.elapsed() > Duration::from_secs(5) && !worker::active() {
-            self.told = self.shown;
-            eprintln!(
-                "Upload: {} of {} ({percent:.1}%), {}",
-                size_text(sent),
-                size_text(size),
-                speed.as_deref().unwrap_or("starting")
-            );
-        }
-        if !worker::active() {
-            return;
-        }
-        let mut rows = vec![
-            ("Busy with", self.busy.to_owned()),
-            (
-                "Video",
-                match self.count {
-                    1 => self.name.clone(),
-                    count => format!("{} ({} of {count})", self.name, self.number),
-                },
-            ),
-            (
-                "Sent",
-                format!("{} of {} ({percent:.1}%)", size_text(sent), size_text(size)),
-            ),
-        ];
-        rows.extend(speed.map(|speed| ("Speed now", speed)));
-        let time = self.started.elapsed();
-        if sent > 0 && sent < size {
-            let left = time.as_secs_f64() * (size - sent) as f64 / sent as f64;
-            let left = human_duration(left.ceil() as u64);
-            rows.push(("Time left", format!("about {left} at this speed")));
-        }
-        rows.push(("Time", human_duration(time.as_secs())));
-        rows.push((
-            "Connection",
-            match self.problems {
-                0 => "no problems".to_owned(),
-                1 => "1 problem".to_owned(),
-                many => format!("{many} problems"),
-            },
-        ));
-        rows.push(("Who can see it", self.visible.to_string()));
-        let done = worker::Sent {
-            traffic: self.traffic,
-            sent,
-            size,
-        };
-        worker::tube(&done, &rows);
-        if sent < size {
-            worker::progress(sent, size);
-        }
     }
 }
 

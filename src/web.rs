@@ -21,13 +21,17 @@ pub fn test_server(site: &str) -> Option<String> {
 
 /// Whether nothing may leave this computer.
 pub fn is_test() -> bool {
-    test_server("YOUTUBE").or(test_server("ODYSEE")).is_some()
+    let sites = ["YOUTUBE", "ODYSEE", "RUMBLE", "VK"];
+    sites.into_iter().any(|site| test_server(site).is_some())
 }
 
 /// How long a connection may be silent.
 const SILENCE: Duration = Duration::from_secs(120);
 
-fn agent(redirects: u32, silence: Duration) -> Agent {
+/// How long one request may take to send.
+const PIECE: Duration = Duration::from_secs(600);
+
+fn agent(redirects: u32, silence: Duration, sending: Duration) -> Agent {
     // The certificates of the computer, because some companies have their own.
     // Very small Linux systems have none.
     let known = ["/etc/ssl", "/etc/pki", "/system/etc/security"];
@@ -49,7 +53,7 @@ fn agent(redirects: u32, silence: Duration) -> Agent {
         .max_redirects(redirects)
         .max_redirects_will_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_send_body(Some(Duration::from_secs(600)))
+        .timeout_send_body(Some(sending))
         .timeout_recv_response(Some(silence))
         // Files can take long, but something has to arrive now and then.
         .timeout_per_read(Some(silence))
@@ -60,13 +64,21 @@ fn agent(redirects: u32, silence: Duration) -> Agent {
 /// For a website where the user has an account: it never follows it to
 /// another address, because the login would go along.
 pub fn api() -> &'static Agent {
-    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(0, SILENCE));
+    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(0, SILENCE, PIECE));
+    &AGENT
+}
+
+/// The same for a whole video in one request, which takes hours. The website
+/// may need long to look at it before it answers.
+pub fn sender() -> &'static Agent {
+    static AGENT: LazyLock<Agent> =
+        LazyLock::new(|| agent(0, 15 * SILENCE, Duration::from_secs(48 * 3600)));
     &AGENT
 }
 
 /// The start of a file on another website, which may send us to another place.
 pub fn open(address: &str) -> Result<impl Read> {
-    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(10, SILENCE));
+    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(10, SILENCE, PIECE));
     let answer = AGENT
         .get(address)
         .call()
@@ -198,7 +210,9 @@ mod tests {
                 .unwrap();
             let _ = wait.recv();
         });
-        let answer = agent(0, Duration::from_millis(300)).get(&address).call();
+        let answer = agent(0, Duration::from_millis(300), PIECE)
+            .get(&address)
+            .call();
         assert!(Answer::read(answer.unwrap()).is_err());
         drop(done);
         server.join().unwrap();

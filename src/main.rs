@@ -47,13 +47,16 @@ mod play;
 mod preview;
 mod report;
 mod rights;
+mod rumble;
 mod scenery;
 mod sections;
 mod sites;
 mod space;
 mod stealth;
 mod turn;
+mod uploads;
 mod video;
+mod vk;
 mod vp9;
 mod web;
 mod worker;
@@ -72,7 +75,7 @@ use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video
 use parts::Split;
 use payload::{Effort, Original, Payload, Restorer, Source, Target as Destination, file_size};
 use sha2::{Digest, Sha256};
-use sites::Site;
+use sites::{Site, Visible};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -152,7 +155,7 @@ struct Cli {
 enum Operation {
     /// Turn a file into an error-corrected H.264/MP4 video
     /// (password-encrypted by default; see --no-password).
-    #[command(group(ArgGroup::new("several").args(["split", "youtube", "odysee", "site"]).multiple(true)))]
+    #[command(group(ArgGroup::new("several").args(["split", "youtube", "odysee", "vk", "rumble", "site"]).multiple(true)))]
     Encode {
         /// The file, or a folder, or several files and folders that go into
         /// one video together.
@@ -252,11 +255,31 @@ enum Operation {
             default_missing_value = "unlisted",
             conflicts_with_all = ["add", "preview", "youtube"]
         )]
-        odysee: Option<odysee::Visible>,
+        odysee: Option<Visible>,
+        /// Upload the video to VK Video when it is ready, and give the link.
+        /// This turns on --online and --split vk. Connect your account once
+        /// with "file2video vk connect". Without a choice, only people with
+        /// the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview", "youtube", "odysee"]
+        )]
+        vk: Option<Visible>,
+        /// Upload the video to Rumble when it is ready, and give the link.
+        /// Everybody can see it there, with the name of the file. This turns
+        /// on --online and --split rumble. Give your key from Rumble once with
+        /// "file2video rumble connect".
+        #[arg(long, conflicts_with_all = ["add", "preview", "youtube", "odysee", "vk"])]
+        rumble: bool,
         /// Make videos that this website accepts, which you upload yourself.
         /// This turns on --online (not for odysee, which does not compress
         /// videos) and spreads a large file over several videos.
-        #[arg(long, value_enum, value_name = "WEBSITE", conflicts_with_all = ["add", "preview", "youtube", "odysee"])]
+        #[arg(long, value_enum, value_name = "WEBSITE", conflicts_with_all = ["add", "preview", "youtube", "odysee", "vk", "rumble"])]
         site: Option<Site>,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
@@ -372,12 +395,13 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
-    /// Upload videos that are ready to YouTube or Odysee, and give their links.
-    /// Only videos made with --online survive YouTube.
+    /// Upload videos that are ready to YouTube, Odysee, Rumble or VK Video, and
+    /// give their links. Only videos made with --online survive that, except
+    /// on Odysee.
     Upload {
         #[arg(required = true, value_name = "VIDEO")]
         videos: Vec<PathBuf>,
-        /// Where they go: youtube or odysee.
+        /// Where they go: youtube, odysee, rumble or vk.
         #[arg(
             long,
             value_enum,
@@ -386,7 +410,8 @@ enum Operation {
             hide_possible_values = true
         )]
         to: Site,
-        /// Who can see them. Odysee has no private videos.
+        /// Who can see them. Only YouTube has private videos, and Rumble only
+        /// takes public ones.
         #[arg(long, value_enum, value_name = "WHO", default_value_t)]
         privacy: youtube::Privacy,
     },
@@ -399,6 +424,16 @@ enum Operation {
     Odysee {
         #[command(subcommand)]
         action: OdyseeAccount,
+    },
+    /// Connect your VK account, which --vk and upload --to vk need.
+    Vk {
+        #[command(subcommand)]
+        action: VkAccount,
+    },
+    /// Give your key for uploads, which --rumble and upload --to rumble need.
+    Rumble {
+        #[command(subcommand)]
+        action: RumbleAccount,
     },
     /// Check whether every GPU can encode, and offer to install the driver it needs.
     Drivers,
@@ -447,6 +482,38 @@ enum OdyseeAccount {
     /// Forget the account, here and at Odysee.
     Disconnect,
     /// Tell whether an account is connected, and which channel gets the videos.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum VkAccount {
+    /// Log in at VK in your browser. Then file2video asks for the address of
+    /// the empty page that comes after it.
+    Connect {
+        /// The number of your own app of the kind "Standalone", which you make
+        /// for free at https://dev.vk.com/ru/admin/create-app. Only needed the
+        /// first time.
+        #[arg(long, value_name = "NUMBER")]
+        app: Option<u64>,
+    },
+    /// Forget the account on this computer.
+    Disconnect,
+    /// Tell whether an account is connected and still works.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum RumbleAccount {
+    /// Remember the key that Rumble gave you; file2video asks for it. Rumble
+    /// gives one to people who ask for it at bd@rumble.com.
+    Connect {
+        /// The number of the channel for your videos, when you have several.
+        #[arg(long, value_name = "NUMBER")]
+        channel: Option<u64>,
+    },
+    /// Forget the key on this computer.
+    Disconnect,
+    /// Tell whether there is a key.
     Status,
 }
 
@@ -3535,7 +3602,10 @@ fn files(cli: &Cli) -> Vec<&Path> {
             Account::Connect { client } => (client.as_slice(), None, None, None),
             _ => (&[], None, None, None),
         },
-        Operation::Odysee { .. } | Operation::Drivers => (&[], None, None, None),
+        Operation::Odysee { .. }
+        | Operation::Vk { .. }
+        | Operation::Rumble { .. }
+        | Operation::Drivers => (&[], None, None, None),
     };
     [
         output,
@@ -3677,6 +3747,8 @@ fn run(mut cli: Cli) -> Result<()> {
         Operation::Encode {
             youtube,
             odysee,
+            vk,
+            rumble,
             site,
             online,
             split,
@@ -3689,7 +3761,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let chosen = if youtube.is_some() {
                 Some(Site::YouTube)
             } else {
-                odysee.map(|_| Site::Odysee).or(*site)
+                target(*odysee, *vk, *rumble).map(|to| to.0).or(*site)
             };
             if let Some(site) = chosen {
                 // Most websites destroy all others, and all refuse long or
@@ -3727,6 +3799,20 @@ fn run(mut cli: Cli) -> Result<()> {
                 OdyseeAccount::Status => odysee::account::status(),
             };
         }
+        Operation::Vk { action } => {
+            return match action {
+                VkAccount::Connect { app } => vk::connect(*app),
+                VkAccount::Disconnect => vk::disconnect(),
+                VkAccount::Status => vk::status(),
+            };
+        }
+        Operation::Rumble { action } => {
+            return match action {
+                RumbleAccount::Connect { channel } => rumble::connect(*channel),
+                RumbleAccount::Disconnect => rumble::disconnect(),
+                RumbleAccount::Status => rumble::status(),
+            };
+        }
         Operation::Youtube { action } => {
             return match action {
                 Account::Connect { client } => youtube::account::connect(client.as_deref()),
@@ -3747,21 +3833,31 @@ fn run(mut cli: Cli) -> Result<()> {
     restored
 }
 
+/// Where the video goes when it is ready, and who can see it there.
+fn target(odysee: Option<Visible>, vk: Option<Visible>, rumble: bool) -> Option<(Site, Visible)> {
+    let rumble = rumble.then_some((Site::Rumble, Visible::Public));
+    let vk = vk.map(|visible| (Site::Vk, visible));
+    odysee
+        .map(|visible| (Site::Odysee, visible))
+        .or(vk)
+        .or(rumble)
+}
+
 /// Uploads videos that are ready.
 fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()> {
-    if to == Site::Odysee {
+    if to != Site::YouTube && to.uploads() {
         let visible = match privacy {
-            youtube::Privacy::Unlisted => odysee::Visible::Unlisted,
-            youtube::Privacy::Public => odysee::Visible::Public,
-            youtube::Privacy::Private => {
-                bail!("Odysee has no private videos; choose unlisted, and use a password")
-            }
+            youtube::Privacy::Unlisted => Visible::Unlisted,
+            youtube::Privacy::Public => Visible::Public,
+            youtube::Privacy::Private => bail!(
+                "file2video makes no private videos on {}; choose another --privacy, and use a password",
+                to.name()
+            ),
         };
         for video in videos {
-            file_size(video)?;
+            survives(video, to)?;
         }
-        let paths: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
-        odysee::upload(&paths, visible)?;
+        uploads::upload(to, videos, visible)?;
         for video in videos {
             worker::send("done", &[&video.display()]);
         }
@@ -3774,12 +3870,7 @@ fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()>
         to.about().page
     );
     for video in videos {
-        file_size(video)?;
-        ensure!(
-            direct::Reader::open_file(video)?.is_none(),
-            "{} does not survive YouTube, which compresses every video again; make one with --online, or with --youtube to upload it right away",
-            video.display()
-        );
+        survives(video, to)?;
     }
     let uploads = youtube::Uploads::start(privacy)?;
     for video in videos {
@@ -3789,6 +3880,18 @@ fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()>
     for video in videos {
         worker::send("done", &[&video.display()]);
     }
+    Ok(())
+}
+
+/// Fails when a website would destroy this video.
+fn survives(video: &Path, site: Site) -> Result<()> {
+    file_size(video)?;
+    ensure!(
+        site.keeps() || direct::Reader::open_file(video)?.is_none(),
+        "{} does not survive {}, which compresses every video again; make one with --online, or with --{site} to upload it right away",
+        video.display(),
+        site.name()
+    );
     Ok(())
 }
 
@@ -3894,12 +3997,15 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             add,
             youtube,
             odysee,
+            vk,
+            rumble,
             site,
             preview,
         } => {
+            let target = target(odysee, vk, rumble);
             // Before work that would be for nothing.
-            if odysee.is_some() {
-                odysee::check()?;
+            if let Some((site, visible)) = target {
+                uploads::check(site, visible)?;
             }
             let uploads = youtube.map(youtube::Uploads::start).transpose()?;
             let stealth = stealth
@@ -3942,9 +4048,8 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                     );
                 }
                 let videos = job.all(source, &output, split, missing, verify, uploads)?;
-                if let Some(visible) = odysee {
-                    let paths: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
-                    odysee::upload(&paths, visible)?;
+                if let Some((site, visible)) = target {
+                    uploads::upload(site, &videos, visible)?;
                 } else if let Some(site) = site {
                     explain_upload(site, &videos);
                 }
@@ -4153,7 +4258,9 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
         Operation::Drivers
         | Operation::Upload { .. }
         | Operation::Youtube { .. }
-        | Operation::Odysee { .. } => {
+        | Operation::Odysee { .. }
+        | Operation::Vk { .. }
+        | Operation::Rumble { .. } => {
             unreachable!("handled above")
         }
         Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,

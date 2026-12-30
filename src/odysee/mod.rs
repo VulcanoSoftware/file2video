@@ -16,10 +16,7 @@ pub mod account;
 mod api;
 mod upload;
 
-pub use upload::{NOT_THERE, check, upload};
-
-use clap::ValueEnum;
-use std::fmt::{self, Display, Formatter};
+pub use upload::open;
 
 /// Where somebody makes an account, and a channel.
 pub const SIGN_UP: &str = "https://odysee.com/$/signup";
@@ -28,22 +25,3 @@ pub const CHANNEL: &str = "https://odysee.com/$/channel/new";
 pub const NOT_CONNECTED: &str = "file2video is not connected to Odysee";
 pub const NO_CHANNEL: &str = "your Odysee account has no channel yet";
 pub const NO_ACCOUNT: &str = "Odysee has no account with this email address";
-
-/// Who can see a video on Odysee.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
-pub enum Visible {
-    /// Everybody who has the link. The blockchain only gets a meaningless name.
-    #[default]
-    Unlisted,
-    /// Everybody, with the name of the file as the title.
-    Public,
-}
-
-impl Display for Visible {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Self::Unlisted => "unlisted",
-            Self::Public => "public",
-        })
-    }
-}

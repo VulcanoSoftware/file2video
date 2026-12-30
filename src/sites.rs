@@ -15,7 +15,7 @@ use std::fmt::{self, Display, Formatter};
 const GB: u64 = 1_000_000_000;
 const HOUR: u64 = 3600;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum Site {
     #[value(name = "youtube")]
     YouTube,
@@ -72,7 +72,7 @@ impl Site {
                 largest: 15 * GB,
                 side: 1080,
                 page: "https://rumble.com/upload.php",
-                note: "Rumble only lets programs upload that it knows, so you upload the video yourself. Choose \"Unlisted\" there, unless everybody may see it.",
+                note: "Upload the video yourself, and choose \"Unlisted\" there unless everybody may see it. Or let file2video do it, with a key that you ask Rumble for; then everybody can see the video.",
             },
             Self::Vk => About {
                 name: "VK Video",
@@ -80,7 +80,7 @@ impl Site {
                 largest: 256 * GB,
                 side: 1080,
                 page: "https://vkvideo.ru/",
-                note: "You upload the video yourself. Let everybody with the link see it, or file2video cannot download it again without your login.",
+                note: "Let everybody with the link see the video, or file2video cannot download it again without your login.",
             },
             Self::Rutube => About {
                 name: "Rutube",
@@ -119,6 +119,11 @@ impl Site {
         self == Self::Odysee
     }
 
+    /// Whether this program can send videos that are ready there.
+    pub fn uploads(self) -> bool {
+        matches!(self, Self::Odysee | Self::Rumble | Self::Vk)
+    }
+
     /// Whether a login can give a better video, or one that others cannot see.
     pub fn knows_visitors(self) -> bool {
         !matches!(self, Self::YouTube | Self::Odysee)
@@ -130,6 +135,25 @@ impl Display for Site {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let value = self.to_possible_value().expect("no website is hidden");
         f.write_str(value.get_name())
+    }
+}
+
+/// Who can see a video that this program uploads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
+pub enum Visible {
+    /// Everybody who has the link. The website only gets a meaningless name.
+    #[default]
+    Unlisted,
+    /// Everybody, with the name of the file as the title.
+    Public,
+}
+
+impl Display for Visible {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unlisted => "unlisted",
+            Self::Public => "public",
+        })
     }
 }
 

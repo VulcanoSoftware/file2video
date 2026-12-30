@@ -1,11 +1,12 @@
 //! The parts of the window about websites other than YouTube.
 
+use super::tube::Tube;
 use super::{App, Create, DANGER, SUCCESS, Task, card, hint, name_of, primary};
-use crate::odysee::{self, Visible};
 use crate::parts::Split;
-use crate::sites::{Browser, Link, Site};
+use crate::sites::{Browser, Link, Site, Visible};
 use crate::video::size_text;
 use crate::web::show_page;
+use crate::{odysee, rumble, vk};
 use clap::ValueEnum;
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
@@ -18,7 +19,10 @@ impl Create {
         }
         let earlier = self.site;
         self.site = site;
-        self.odysee = (site == Some(Site::Odysee)).then(Visible::default);
+        // Everybody can see what this program puts on Rumble, so somebody has to
+        // choose that.
+        let sends = site.is_some_and(|site| site.uploads() && site != Site::Rumble);
+        self.send = sends.then(Visible::default);
         self.online = site.is_some_and(|site| !site.keeps());
         // Sizes that somebody chose stay.
         if self.split.is_none() || self.split == earlier.map(Split::Site) {
@@ -33,8 +37,12 @@ impl App {
     pub fn uploads_to(&self) -> Site {
         match self.task {
             Task::Upload => self.tube.to,
-            _ if self.create.odysee.is_some() => Site::Odysee,
-            _ => Site::YouTube,
+            Task::ConnectTo(site) | Task::DisconnectFrom(site) => site,
+            _ => self
+                .create
+                .site
+                .filter(|_| self.create.send.is_some())
+                .unwrap_or(Site::YouTube),
         }
     }
 
@@ -62,71 +70,59 @@ impl App {
                         }
                     });
             });
+            if chosen != create.site {
+                // It belongs to the other website.
+                tube.secret = Default::default();
+            }
             create.choose_site(chosen);
             let Some(site) = chosen else { return };
             hint(ui, site.about().note);
-            if site != Site::Odysee {
+            let mut wanted = create.send.is_some();
+            if site.uploads() {
+                let text = format!("Upload it to {} when it is ready", site.name());
+                ui.checkbox(&mut wanted, text);
+            }
+            if wanted != create.send.is_some() {
+                create.send = wanted.then(Visible::default);
+            }
+            let Some(visible) = &mut create.send else {
                 hint(
                     ui,
                     "When the video is ready, a button here opens the page where you upload it.",
                 );
                 return;
-            }
-            let mut wanted = create.odysee.is_some();
-            ui.checkbox(&mut wanted, "Upload it to Odysee when it is ready");
-            if wanted != create.odysee.is_some() {
-                create.odysee = wanted.then(Visible::default);
-            }
-            let Some(visible) = &mut create.odysee else {
-                return;
             };
-            ui.horizontal(|ui| {
-                ui.label("Who can see it");
-                let text = |visible| match visible {
-                    Visible::Unlisted => "Only people with the link",
-                    Visible::Public => "Everybody, with the name of the video",
-                };
-                egui::ComboBox::from_id_salt("visible")
-                    .width(290.0)
-                    .selected_text(text(*visible))
-                    .show_ui(ui, |ui| {
-                        for option in [Visible::Unlisted, Visible::Public] {
-                            ui.selectable_value(visible, option, text(option));
-                        }
-                    });
-            });
-            if tube.odysee {
+            if site == Site::Rumble {
+                *visible = Visible::Public;
+                let text = "Everybody can see the video there, with the name of the file.";
+                ui.label(RichText::new(text).color(DANGER));
+            } else {
+                who_sees_it(ui, visible);
+            }
+            if tube.accounts.contains(&site) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Connected to your Odysee account.").color(SUCCESS));
+                    let text = match site {
+                        Site::Rumble => "Your key from Rumble is here.".to_owned(),
+                        site => format!("Connected to your {} account.", site.name()),
+                    };
+                    ui.label(RichText::new(text).color(SUCCESS));
                     if ui.button("Disconnect").clicked() {
-                        task = Some(Task::DisconnectOdysee);
+                        task = Some(Task::DisconnectFrom(site));
                     }
                 });
                 return;
             }
-            ui.horizontal(|ui| {
-                ui.label("Your email address at Odysee");
-                ui.add(egui::TextEdit::singleline(&mut tube.email).desired_width(230.0));
-            });
-            ui.horizontal(|ui| {
-                let ready = tube.email.contains('@');
-                if ui
-                    .add_enabled(ready, primary(ui, "Connect Odysee"))
-                    .clicked()
-                {
-                    task = Some(Task::ConnectOdysee);
-                }
-                if ui.button("Make an account").clicked() {
-                    show_page(odysee::SIGN_UP);
-                }
-                if ui.button("Make a channel").clicked() {
-                    show_page(odysee::CHANNEL);
-                }
-            });
-            hint(
-                ui,
-                "Odysee sends you an email with a link. Press that link, and file2video is connected. Your account needs a channel; any name is good.",
-            );
+            match site {
+                Site::Rumble => rumble_steps(ui, tube),
+                Site::Vk => vk_steps(ui, tube),
+                _ => odysee_steps(ui, tube),
+            }
+            let ready = tube.lacks(site).is_none();
+            let text = format!("Connect {}", site.name());
+            let button = primary(ui, &text);
+            if ui.add_enabled(ready, button).clicked() {
+                task = Some(Task::ConnectTo(site));
+            }
         });
         task
     }
@@ -134,7 +130,7 @@ impl App {
     /// What to do with a video for a website that this program cannot upload
     /// to.
     pub fn yourself_card(&self, ui: &mut egui::Ui, videos: &[PathBuf]) {
-        let Some(site) = self.create.site.filter(|_| self.create.odysee.is_none()) else {
+        let Some(site) = self.create.site.filter(|_| self.create.send.is_none()) else {
             return;
         };
         if self.task != Task::Create || videos.is_empty() {
@@ -203,4 +199,96 @@ impl App {
             .filter_map(|link| Some(link.err()?.to_string()))
             .collect()
     }
+}
+
+fn who_sees_it(ui: &mut egui::Ui, visible: &mut Visible) {
+    ui.horizontal(|ui| {
+        ui.label("Who can see it");
+        let text = |visible| match visible {
+            Visible::Unlisted => "Only people with the link",
+            Visible::Public => "Everybody, with the name of the video",
+        };
+        egui::ComboBox::from_id_salt("visible")
+            .width(290.0)
+            .selected_text(text(*visible))
+            .show_ui(ui, |ui| {
+                for option in [Visible::Unlisted, Visible::Public] {
+                    ui.selectable_value(visible, option, text(option));
+                }
+            });
+    });
+}
+
+fn odysee_steps(ui: &mut egui::Ui, tube: &mut Tube) {
+    ui.horizontal(|ui| {
+        ui.label("Your email address at Odysee");
+        ui.add(egui::TextEdit::singleline(&mut tube.email).desired_width(230.0));
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Make an account").clicked() {
+            show_page(odysee::SIGN_UP);
+        }
+        if ui.button("Make a channel").clicked() {
+            show_page(odysee::CHANNEL);
+        }
+    });
+    hint(
+        ui,
+        "Odysee sends you an email with a link. Press that link, and file2video is connected. Your account needs a channel; any name is good.",
+    );
+}
+
+fn vk_steps(ui: &mut egui::Ui, tube: &mut Tube) {
+    hint(
+        ui,
+        "VK only takes videos from programs that are registered there. You do that once, for free.",
+    );
+    ui.horizontal(|ui| {
+        ui.label("1. Make an app of the kind \"Standalone\"");
+        if ui.button("Make the app").clicked() {
+            show_page(vk::NEW_APP);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("2. The number (ID) of that app");
+        ui.add(egui::TextEdit::singleline(&mut tube.app).desired_width(130.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("3. Log in, and allow it");
+        let ready = vk::is_app(&tube.app);
+        let button = egui::Button::new("Log in at VK");
+        if ui.add_enabled(ready, button).clicked() {
+            show_page(&vk::login_page(&tube.app));
+        }
+    });
+    ui.label("4. An empty page comes. Copy its whole address, and paste it here");
+    secret(ui, tube, "https://oauth.vk.com/blank.html#access_token=...");
+    hint(
+        ui,
+        "That address is like a password. Do not give it to others.",
+    );
+}
+
+fn rumble_steps(ui: &mut egui::Ui, tube: &mut Tube) {
+    hint(
+        ui,
+        &format!(
+            "Rumble gives a key to people who ask for it. Send an email to {} from the address of your Rumble account, and ask for an access token for the upload API. No key? Turn this off, and upload the video yourself.",
+            rumble::MAIL
+        ),
+    );
+    if ui.button("What Rumble says about it").clicked() {
+        show_page(rumble::ASK);
+    }
+    ui.label("Your key from Rumble");
+    secret(ui, tube, "40 letters and digits");
+}
+
+fn secret(ui: &mut egui::Ui, tube: &mut Tube, example: &str) {
+    ui.add(
+        egui::TextEdit::singleline(&mut *tube.secret)
+            .password(true)
+            .hint_text(example)
+            .desired_width(f32::INFINITY),
+    );
 }

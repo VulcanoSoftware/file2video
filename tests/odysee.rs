@@ -339,8 +339,8 @@ fn a_public_video_has_a_name() {
         "holiday.mp4",
     ]);
     assert!(said.contains("no private videos"), "{said}");
-    let said = server.fail(&["upload", "--to", "rumble", "holiday.mp4"]);
-    assert!(said.contains("https://rumble.com/upload.php"), "{said}");
+    let said = server.fail(&["upload", "--to", "rutube", "holiday.mp4"]);
+    assert!(said.contains("https://studio.rutube.ru/"), "{said}");
 }
 
 #[test]

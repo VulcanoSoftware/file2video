@@ -7,13 +7,11 @@
 
 use super::api::{self, Reply};
 use super::{CHANNEL, NO_ACCOUNT, NO_CHANNEL, NOT_CONNECTED, SIGN_UP};
-use crate::web;
-use crate::{details, worker};
+use crate::sites::Site;
+use crate::{details, uploads, web, worker};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use std::fs;
-use std::io::{ErrorKind, IsTerminal, Write};
-use std::path::PathBuf;
+use serde_json::json;
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -34,10 +32,6 @@ pub struct Channel {
     pub id: String,
 }
 
-fn file() -> PathBuf {
-    crate::download::settings_dir().join("odysee.json")
-}
-
 /// Whether an account was connected. It may have ended in the meantime.
 pub fn is_connected() -> bool {
     Account::load().is_some()
@@ -45,8 +39,7 @@ pub fn is_connected() -> bool {
 
 impl Account {
     fn load() -> Option<Self> {
-        let text = Zeroizing::new(fs::read_to_string(file()).ok()?);
-        let json: Value = serde_json::from_str(&text).ok()?;
+        let json = uploads::load(Site::Odysee)?;
         Some(Self {
             login: Zeroizing::new(json["login"].as_str()?.to_owned()),
             channel: json["channel"].as_str().map(str::to_owned),
@@ -60,18 +53,8 @@ impl Account {
     }
 
     fn save(&self) -> Result<()> {
-        let folder = crate::download::settings_dir();
-        let save = || -> Result<()> {
-            crate::download::make_folder(&folder)?;
-            // On Linux and macOS nobody else can read a temporary file, and on
-            // Windows nobody else can read this folder.
-            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
-            let text = json!({"login": self.login.as_str(), "channel": self.channel});
-            file.write_all(Zeroizing::new(text.to_string()).as_bytes())?;
-            file.persist(self::file())?;
-            Ok(())
-        };
-        save().with_context(|| format!("could not remember the account in {}", folder.display()))
+        let account = json!({"login": self.login.as_str(), "channel": self.channel});
+        uploads::save(Site::Odysee, &account)
     }
 
     /// What to send along to show who is asking.
@@ -122,13 +105,6 @@ impl Account {
 fn same(name: &str, wanted: &str) -> bool {
     let bare = |name: &str| name.trim_start_matches('@').to_lowercase();
     bare(name) == bare(wanted)
-}
-
-/// An identifier for this program, as every browser has one.
-fn identifier() -> Result<String> {
-    let mut bytes = [0; 33];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no random numbers: {error}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn ask_for_email() -> Result<String> {
@@ -220,7 +196,8 @@ pub fn connect(email: Option<&str>, channel: Option<&str>) -> Result<()> {
         "this is not an email address"
     );
     details::step("Asking Odysee for an email");
-    let identifier = identifier()?;
+    // An identifier for this program, as every browser has one.
+    let identifier = uploads::random(33)?;
     let new = api::account(
         "user/new",
         "",
@@ -244,8 +221,7 @@ pub fn connect(email: Option<&str>, channel: Option<&str>) -> Result<()> {
     eprintln!("Connected to Odysee.");
     let chosen = account.channel()?;
     eprintln!("Videos go to {} on Odysee.", chosen.name);
-    // The window waits for something that is ready.
-    worker::send("done", &[&file().display()]);
+    uploads::account_changed(Site::Odysee);
     Ok(())
 }
 
@@ -253,11 +229,11 @@ pub fn connect(email: Option<&str>, channel: Option<&str>) -> Result<()> {
 pub fn disconnect() -> Result<()> {
     let Some(account) = Account::load() else {
         eprintln!("No Odysee account is connected.");
-        return forget();
+        return uploads::forget(Site::Odysee);
     };
     let ended = api::account("user/signout", &account.login, &[]);
-    forget()?;
-    worker::send("done", &[&file().display()]);
+    uploads::forget(Site::Odysee)?;
+    uploads::account_changed(Site::Odysee);
     match ended {
         Ok(reply) if reply.worked() => eprintln!("Disconnected from Odysee."),
         _ => eprintln!(
@@ -265,16 +241,6 @@ pub fn disconnect() -> Result<()> {
         ),
     }
     Ok(())
-}
-
-fn forget() -> Result<()> {
-    let file = file();
-    match fs::remove_file(&file) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("could not remove {}", file.display()))
-        }
-        _ => Ok(()),
-    }
 }
 
 pub fn status() -> Result<()> {
@@ -291,6 +257,5 @@ mod tests {
     fn a_channel_has_a_name_with_or_without_at() {
         assert!(same("@Some", "some") && same("@Some", "@Some"));
         assert!(!same("@Some", "other"));
-        assert_eq!(identifier().unwrap().len(), 66);
     }
 }

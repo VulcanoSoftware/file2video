@@ -14,15 +14,15 @@ mod tour;
 mod tube;
 mod viewer;
 
-use crate::odysee::{self, Visible};
+use crate::odysee;
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
-use crate::sites::{Browser, Site};
+use crate::sites::{Browser, Site, Visible};
 use crate::video::{human_duration, size_text};
 use crate::worker::Phase;
 use crate::youtube::{self, Privacy, account};
-use crate::{details, download, journal, preview};
+use crate::{details, download, journal, preview, uploads, vk};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use forecast::Facts;
 use graph::Graph;
@@ -687,10 +687,10 @@ enum Task {
     /// Log in at YouTube.
     Connect,
     Disconnect,
-    /// Log in at Odysee.
-    ConnectOdysee,
-    DisconnectOdysee,
-    /// Send videos to YouTube or Odysee that are ready.
+    /// Log in at another website.
+    ConnectTo(Site),
+    DisconnectFrom(Site),
+    /// Send videos to a website that are ready.
     Upload,
 }
 
@@ -741,8 +741,8 @@ struct Create {
     upload: Option<Privacy>,
     /// Another website that the video is for.
     site: Option<Site>,
-    /// Who can see the video on Odysee, if it goes there.
-    odysee: Option<Visible>,
+    /// Who can see the video there, if this program uploads it.
+    send: Option<Visible>,
     /// Leave some frames without data.
     gaps: bool,
     /// Plays on more devices.
@@ -899,7 +899,7 @@ impl Create {
             verify: false,
             upload: None,
             site: None,
-            odysee: None,
+            send: None,
             output: Some(output.to_owned()),
             ..*self
         };
@@ -985,10 +985,13 @@ impl Create {
         }
         if let Some(privacy) = self.upload {
             arguments.push(format!("--youtube={privacy}").into());
-        } else if let Some(visible) = self.odysee {
-            arguments.push(format!("--odysee={visible}").into());
         } else if let Some(site) = self.site {
-            arguments.push(format!("--site={site}").into());
+            arguments.push(match self.send {
+                // Everybody can see those.
+                Some(_) if site == Site::Rumble => "--rumble".into(),
+                Some(visible) => format!("--{site}={visible}").into(),
+                None => format!("--site={site}").into(),
+            });
         }
         if self.h264 && (self.online || self.style == Style::Stealth) {
             arguments.push("--h264".into());
@@ -1460,7 +1463,7 @@ impl App {
                 online: false,
                 upload: None,
                 site: None,
-                odysee: None,
+                send: None,
                 gaps: false,
                 h264: false,
                 sound: true,
@@ -1783,7 +1786,7 @@ impl App {
     fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
         if matches!(
             self.task,
-            Task::Connect | Task::Disconnect | Task::ConnectOdysee | Task::DisconnectOdysee
+            Task::Connect | Task::Disconnect | Task::ConnectTo(_) | Task::DisconnectFrom(_)
         ) {
             self.account_changed(&outcome);
             if let Outcome::Failed { .. } = outcome {
@@ -1862,7 +1865,10 @@ impl App {
         let account = self.tube.arguments(task);
         let nothing = Zeroizing::default();
         let (arguments, password) = match self.tab {
-            _ if account.is_some() => (account, &nothing),
+            _ if account.is_some() => match task {
+                Task::ConnectTo(_) => (account, &self.tube.secret),
+                _ => (account, &nothing),
+            },
             Tab::Create => {
                 // Another program may have taken the name in the meantime.
                 let (earlier, lost) = (self.create.unfinished.clone(), self.create.lost);
@@ -2351,6 +2357,8 @@ impl App {
             });
             return;
         }
+        let connecting = format!("Connecting {}", on_site.name());
+        let disconnecting = format!("Disconnecting {}", on_site.name());
         let on_site = uploading(on_site);
         let mut title = match self.task {
             Task::Create => "Creating your video",
@@ -2361,8 +2369,8 @@ impl App {
             Task::Describe => "Looking into your video",
             Task::Connect => "Connecting YouTube",
             Task::Disconnect => "Disconnecting YouTube",
-            Task::ConnectOdysee => "Connecting Odysee",
-            Task::DisconnectOdysee => "Disconnecting Odysee",
+            Task::ConnectTo(_) => &connecting,
+            Task::DisconnectFrom(_) => &disconnecting,
             Task::Upload => &on_site,
         }
         .to_owned();
@@ -2460,8 +2468,8 @@ impl App {
                     | Task::Open
                     | Task::Connect
                     | Task::Disconnect
-                    | Task::ConnectOdysee
-                    | Task::DisconnectOdysee
+                    | Task::ConnectTo(_)
+                    | Task::DisconnectFrom(_)
             ) {
                 ui.checkbox(
                     &mut self.shut_down,
@@ -2544,8 +2552,8 @@ impl App {
                         // These end without this page.
                         Task::Connect
                         | Task::Disconnect
-                        | Task::ConnectOdysee
-                        | Task::DisconnectOdysee => "Ready",
+                        | Task::ConnectTo(_)
+                        | Task::DisconnectFrom(_) => "Ready",
                         Task::Upload => &there,
                     };
                     ui.label(RichText::new(title).heading().color(SUCCESS));
@@ -2822,14 +2830,47 @@ fn explain(message: &str) -> (&'static str, String) {
             "This video was not made with file2video, or a site or app compressed it again and destroyed the data.".to_owned(),
         );
     }
-    if let Some((_, reason)) = message.split_once(odysee::NOT_THERE) {
-        let reason = reason.trim_start_matches(": ");
-        let reason = reason
-            .split_once(". Upload it later")
-            .map_or(reason, |cut| cut.0);
-        return (
+    for (site, title, lost) in [
+        (
+            Site::Odysee,
             "Your video is ready, but not on Odysee yet",
-            format!("The video is safe on your computer. Odysee did not take it: {reason}."),
+            "Odysee is not connected",
+        ),
+        (
+            Site::Rumble,
+            "Your video is ready, but not on Rumble yet",
+            "Rumble does not accept your key",
+        ),
+        (
+            Site::Vk,
+            "Your video is ready, but not on VK Video yet",
+            "VK Video is not connected",
+        ),
+    ] {
+        let name = site.name();
+        if let Some((_, reason)) = message.split_once(&uploads::not_there(site)) {
+            let reason = reason.trim_start_matches(": ");
+            let reason = reason
+                .split_once(". Upload it later")
+                .map_or(reason, |cut| cut.0);
+            return (
+                title,
+                format!("The video is safe on your computer. {name} did not take it: {reason}."),
+            );
+        }
+        if message.contains(&uploads::not_connected(site)) {
+            return (
+                lost,
+                format!(
+                    "Your login is not there, or not any more. Go back and press \"Connect {name}\"."
+                ),
+            );
+        }
+    }
+    if message.contains(vk::NO_RIGHT) {
+        return (
+            "VK does not let your app upload videos",
+            "Look at your app at VK: it must be of the kind \"Standalone\". VK decides which apps get the permission for videos; when it says no, upload the video yourself.".to_owned(),
         );
     }
     if message.contains(odysee::NO_CHANNEL) {
@@ -2842,13 +2883,6 @@ fn explain(message: &str) -> (&'static str, String) {
         return (
             "Odysee does not know this email address",
             "Press the button to make an account, which is free. Or go back and check the address."
-                .to_owned(),
-        );
-    }
-    if message.contains(odysee::NOT_CONNECTED) {
-        return (
-            "Odysee is not connected",
-            "Your login is not there, or not any more. Go back and press \"Connect Odysee\"."
                 .to_owned(),
         );
     }
@@ -3040,13 +3074,15 @@ impl eframe::App for App {
                 if self.tab == Tab::Create {
                     self.create.ask_about_lost(ui);
                 }
-                let odysee = self.create.odysee.is_some() && !self.tube.odysee;
-                let first = if odysee {
-                    Some(("Connect Odysee", Some(Task::ConnectOdysee)))
+                let to = self.create.site.filter(|_| self.create.send.is_some());
+                let to = to.filter(|site| !self.tube.accounts.contains(site));
+                let connect = to.map(|site| format!("Connect {}", site.name()));
+                let first = if let (Some(site), Some(text)) = (to, &connect) {
+                    Some((text.as_str(), Some(Task::ConnectTo(site))))
                 } else {
                     self.tube.first().filter(|_| self.create.upload.is_some())
                 };
-                let nobody = odysee && !self.tube.email.contains('@');
+                let lacks = to.and_then(|site| self.tube.lacks(site));
                 let (label, missing) = match self.tab {
                     Tab::Create => (
                         if let Some((label, _)) = first {
@@ -3058,9 +3094,7 @@ impl eframe::App for App {
                         } else {
                             "Create video"
                         },
-                        self.create
-                            .missing()
-                            .or(nobody.then_some("Type your email address at Odysee first")),
+                        self.create.missing().or(lacks),
                     ),
                     Tab::Restore => (
                         if self.restore.more.is_empty()
@@ -3158,7 +3192,7 @@ impl eframe::App for App {
             task = Some(next);
         }
         if let Some(task) = task {
-            if !matches!(task, Task::Connect | Task::ConnectOdysee) {
+            if !matches!(task, Task::Connect | Task::ConnectTo(_)) {
                 self.finished.clear();
             }
             if task == Task::Create {
@@ -3413,18 +3447,83 @@ mod tests {
         assert_eq!(app.create.split, Some(Split::Site(Site::Odysee)));
         app.tube.email = "me@example.com ".to_owned();
         assert_eq!(
-            app.tube.arguments(Task::ConnectOdysee).unwrap(),
+            app.tube.arguments(Task::ConnectTo(Site::Odysee)).unwrap(),
             ["odysee", "connect", "--email=me@example.com"]
         );
-        app.tube.odysee = true;
+        app.tube.accounts.insert(Site::Odysee);
         find(&frame(&mut app, &ctx, Vec::new()), "Create video");
-        app.create.odysee = None;
+        app.create.send = None;
         assert!(has(&app, "--site=odysee"));
 
         // A size that somebody chose stays, and YouTube takes over.
         app.create.split = Some(Split::Site(Site::Odysee));
         app.create.choose_site(None);
         assert_eq!(app.create.split, None);
+    }
+
+    #[test]
+    fn vk_and_rumble_say_what_they_need() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        let calibration = temp.path().join("calibration");
+        let has = |app: &App, text: &str| {
+            let arguments = app.create.arguments(&calibration).unwrap();
+            arguments.iter().any(|argument| argument == text)
+        };
+        let ctx = egui::Context::default();
+        let shows = |app: &mut App, text: &str| {
+            frame_of(app, &ctx, 3000.0, Vec::new());
+            find(&frame_of(app, &ctx, 3000.0, Vec::new()), text);
+        };
+        app.create.choose_site(Some(Site::Vk));
+        assert!(has(&app, "--vk=unlisted") && has(&app, "--online"));
+        shows(&mut app, "Type the number of your VK app first");
+        app.tube.app = "51234567".to_owned();
+        shows(&mut app, "Paste the address of the page of VK first");
+        app.tube.secret = Zeroizing::new("secret".to_owned());
+        shows(&mut app, "Connect VK Video");
+        // The secret is not in the list of programs that everybody can see.
+        assert_eq!(
+            app.tube.arguments(Task::ConnectTo(Site::Vk)).unwrap(),
+            ["vk", "connect", "--app=51234567"]
+        );
+        app.tube.accounts.insert(Site::Vk);
+        shows(&mut app, "Create video");
+
+        // Everybody can see videos on Rumble, so it does not go by itself.
+        app.create.choose_site(Some(Site::Rumble));
+        assert!(app.create.send.is_none() && has(&app, "--site=rumble"));
+        app.create.send = Some(Visible::Unlisted);
+        app.tube.secret = Zeroizing::default();
+        shows(
+            &mut app,
+            "Everybody can see the video there, with the name of the file.",
+        );
+        assert!(has(&app, "--rumble"));
+        shows(&mut app, "Paste your key from Rumble first");
+        app.tube
+            .send_to(Site::Rumble, vec!["a.mp4".into()], app.create.send);
+        assert_eq!(
+            app.tube.arguments(Task::Upload).unwrap()[1..3],
+            ["--to=rumble", "--privacy=public"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_goes_to_the_worker_without_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let seen = temp.path().join("seen");
+        let script = format!("echo \"$password $*\" > '{}'", seen.display());
+        let mut app = with_worker(temp.path(), &script, &[]);
+        app.tube.secret = Zeroizing::new("very-secret".to_owned());
+        let ctx = egui::Context::default();
+        app.start(Task::ConnectTo(Site::Rumble), &ctx);
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        let seen = fs::read_to_string(seen).unwrap();
+        assert!(seen.starts_with("very-secret rumble connect"), "{seen}");
+        assert_eq!(seen.matches("very-secret").count(), 1);
     }
 
     #[test]
@@ -3457,14 +3556,14 @@ mod tests {
         let script = format!(
             "echo 'Error: the video {} {}: too short. Upload it later' >&2; exit 1",
             video.display(),
-            odysee::NOT_THERE
+            uploads::not_there(Site::Odysee)
         );
         let mut app = with_worker(temp.path(), &script, &[]);
-        app.tube.odysee = true;
+        app.tube.accounts.insert(Site::Odysee);
         app.create.choose_site(Some(Site::Odysee));
-        app.create.odysee = Some(Visible::Public);
+        app.create.send = Some(Visible::Public);
         app.tube
-            .send_to_odysee(vec![video.clone()], app.create.odysee);
+            .send_to(Site::Odysee, vec![video.clone()], app.create.send);
         let ctx = egui::Context::default();
         app.start(Task::Upload, &ctx);
         frames_until(&mut app, &ctx, |app| app.job.is_none());

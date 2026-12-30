@@ -1,0 +1,345 @@
+//! Uploads to imitations of VK Video and Rumble, which get a whole video in
+//! one form.
+
+mod server;
+
+use server::{Request, answer};
+use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Default)]
+struct Site {
+    /// The answers to the next uploads; a normal one when there are no more.
+    answers: Vec<Reply>,
+    /// What VK was asked, and with what.
+    asked: Vec<String>,
+    /// What came with a video, and the video itself.
+    forms: Vec<String>,
+    videos: Vec<Vec<u8>>,
+    /// An error that VK gives to a question.
+    refuses: Option<(&'static str, u32)>,
+    /// VK gives no permission for videos.
+    no_videos: bool,
+}
+
+enum Reply {
+    /// The connection ends after everything arrived.
+    Silence,
+    Text(&'static str, &'static str),
+}
+
+struct Server {
+    port: u16,
+    site: Arc<Mutex<Site>>,
+    folder: tempfile::TempDir,
+}
+
+const KEY: &str = "0123456789abcdef0123456789abcdef01234567";
+
+impl Server {
+    /// With accounts at both websites.
+    fn start() -> Self {
+        let site = Arc::new(Mutex::new(Site::default()));
+        let shared = site.clone();
+        let port = server::start(move |request, port, to| handle(request, port, &shared, to));
+        let folder = tempfile::tempdir().unwrap();
+        let server = Self { port, site, folder };
+        let vk = r#"{"app":"51234567","login":"me"}"#;
+        fs::write(server.path("vk.json"), vk).unwrap();
+        let rumble = format!(r#"{{"key":"{KEY}","channel":"12"}}"#);
+        fs::write(server.path("rumble.json"), rumble).unwrap();
+        fs::write(server.path("my secret.bin"), server::noise(3_000)).unwrap();
+        server
+    }
+
+    fn site(&self) -> MutexGuard<'_, Site> {
+        self.site.lock().unwrap()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    /// Runs the program, and gives what it said when it ends as it should.
+    fn run(&self, good: bool, arguments: &[&str], typed: &str) -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .args(arguments)
+            .current_dir(self.folder.path())
+            .env("FILE2VIDEO_TEST_VK", self.port.to_string())
+            .env("FILE2VIDEO_TEST_RUMBLE", self.port.to_string())
+            .env("FILE2VIDEO_SETTINGS", self.folder.path())
+            .env_remove("FILE2VIDEO_WORKER")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // It may not read this.
+        let _ = stdin.write_all(typed.as_bytes());
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.success(), good, "{arguments:?}: {said}");
+        assert!(!said.contains(KEY) && !said.contains("vk1.a"), "{said}");
+        said
+    }
+
+    fn encode(&self, good: bool, options: &[&str]) -> String {
+        let start = ["encode", "my secret.bin", "my secret.mp4", "--no-password"];
+        self.run(good, &[&start[..], options].concat(), "")
+    }
+
+    /// Restores what arrived.
+    fn restores(&self, video: usize) {
+        fs::write(self.path("arrived.mp4"), &self.site().videos[video]).unwrap();
+        self.run(true, &["decode", "arrived.mp4", "back.bin"], "");
+        let (back, right) = (self.path("back.bin"), self.path("my secret.bin"));
+        assert!(fs::read(back).unwrap() == fs::read(right).unwrap());
+    }
+}
+
+/// The fields before the video, and the video.
+fn form(request: &Request, field: &str) -> (String, Vec<u8>) {
+    let kind = &request.fields["content-type"];
+    let border = kind.split_once("boundary=").unwrap().1;
+    let find = |text: &str, from: usize| {
+        let at = request.body[from..]
+            .windows(text.len())
+            .position(|part| part == text.as_bytes());
+        from + at.unwrap_or_else(|| panic!("no {text}"))
+    };
+    let file = find(&format!("name=\"{field}\"; filename=\"video.mp4\""), 0);
+    let start = find("\r\n\r\n", file) + 4;
+    let last = format!("\r\n--{border}--\r\n");
+    let end = request.body.len() - last.len();
+    assert_eq!(&request.body[end..], last.as_bytes());
+    let fields = String::from_utf8(request.body[..file].to_vec()).unwrap();
+    (fields, request.body[start..end].to_vec())
+}
+
+fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) -> bool {
+    let path = request.line.split(' ').nth(1).unwrap();
+    assert!(request.line.starts_with("POST "));
+    let mut site = site.lock().unwrap();
+    let field = match path {
+        "/upload" => Some("video"),
+        "/spot" => Some("video_file"),
+        _ => None,
+    };
+    if let Some(field) = field {
+        let (fields, video) = form(request, field);
+        site.forms.push(fields);
+        site.videos.push(video);
+        match site.answers.pop() {
+            Some(Reply::Silence) => return false,
+            Some(Reply::Text(status, text)) => answer(to, status, "", text),
+            None if field == "video" => {
+                let text = r#"{"success":true,"video_id":"abc","url_monetized":"https://rumble.com/v1abc-my-secret.html?mref=x"}"#;
+                answer(to, "200 OK", "", text);
+            }
+            None => answer(to, "200 OK", "", r#"{"size":1,"video_id":77}"#),
+        }
+        return true;
+    }
+    let method = &path[1..];
+    let text = String::from_utf8(request.body.clone()).unwrap();
+    assert!(text.contains("v=5.199"));
+    site.asked.push(format!("{method}?{text}"));
+    if let Some((refused, code)) = site.refuses
+        && refused == method
+    {
+        let text = format!(r#"{{"error":{{"error_code":{code},"error_msg":"No way"}}}}"#);
+        answer(to, "200 OK", "", &text);
+        return true;
+    }
+    let response = match method {
+        "users.get" => r#"[{"first_name":"Some","last_name":"Body"}]"#.to_owned(),
+        "account.getAppPermissions" if site.no_videos => "65536".to_owned(),
+        "account.getAppPermissions" => "65552".to_owned(),
+        "video.save" => format!(
+            r#"{{"upload_url":"http://127.0.0.1:{port}/spot","owner_id":-5,"video_id":77,"access_key":"aaaa"}}"#
+        ),
+        "video.edit" => r#"{"success":1,"access_key":"bbbb"}"#.to_owned(),
+        "video.delete" => "1".to_owned(),
+        _ => panic!("{method}"),
+    };
+    answer(to, "200 OK", "", &format!(r#"{{"response":{response}}}"#));
+    true
+}
+
+#[test]
+fn a_video_goes_to_vk_and_comes_back() {
+    let server = Server::start();
+    let said = server.encode(true, &["--vk"]);
+    assert!(
+        said.contains("https://vkvideo.ru/video-5_77?list=bbbb"),
+        "{said}"
+    );
+    server.restores(0);
+    let site = server.site();
+    let save = site.asked.iter().find(|asked| asked.contains("save"));
+    let save = save.unwrap();
+    // An unlisted video says nothing about the file.
+    assert!(
+        save.contains("name=Video&privacy_view=by_link&wallpost=0"),
+        "{save}"
+    );
+    assert!(!site.forms[0].contains("secret") && !site.forms[0].contains("access_token"));
+    drop(site);
+    let public = ["upload", "--to", "vk", "--privacy", "public"];
+    let said = server.run(true, &[&public[..], &["my secret.mp4"]].concat(), "");
+    assert!(said.contains("https://vkvideo.ru/video-5_77\n"), "{said}");
+    let asked = server.site().asked.join("\n");
+    assert!(asked.contains("name=my%20secret&privacy_view=all"));
+}
+
+#[test]
+fn vk_can_refuse_a_video() {
+    let server = Server::start();
+    // The empty video of a try that did not work goes away.
+    server.site().answers = vec![Reply::Text("500 Busy", "")];
+    server.encode(true, &["--vk"]);
+    let count = |server: &Server, name: &str| {
+        let site = server.site();
+        site.asked
+            .iter()
+            .filter(|asked| asked.starts_with(name))
+            .count()
+    };
+    assert_eq!(count(&server, "video.save"), 2);
+    assert_eq!(count(&server, "video.delete"), 1);
+
+    let upload = ["upload", "--to", "vk", "my secret.mp4"];
+    server.site().answers = vec![Reply::Silence];
+    let said = server.run(false, &upload, "");
+    assert!(said.contains("is ready, but is not on VK Video"), "{said}");
+    assert!(said.contains("look at your videos there"), "{said}");
+    // Nobody knows whether that one arrived, so it stays, and there is no
+    // second one.
+    assert_eq!(count(&server, "video.delete"), 1);
+    assert_eq!(server.site().videos.len(), 3);
+
+    // Then everybody might see it.
+    server.site().refuses = Some(("video.edit", 204));
+    let said = server.run(false, &upload, "");
+    assert!(said.contains("look at its settings there"), "{said}");
+}
+
+#[test]
+fn no_video_is_made_when_vk_does_not_want_it() {
+    let server = Server::start();
+    server.site().refuses = Some(("users.get", 5));
+    let said = server.encode(false, &["--vk"]);
+    assert!(
+        said.contains("not connected to VK Video any more"),
+        "{said}"
+    );
+    server.site().refuses = None;
+    server.site().no_videos = true;
+    let said = server.encode(false, &["--vk"]);
+    assert!(said.contains("does not let your app upload"), "{said}");
+    assert!(!server.path("my secret.mp4").exists());
+}
+
+#[test]
+fn vk_is_connected_with_the_address_of_a_page() {
+    let server = Server::start();
+    server.run(true, &["vk", "disconnect"], "");
+    assert!(!server.path("vk.json").exists());
+    let said = server.run(false, &["vk", "connect"], "");
+    assert!(said.contains("dev.vk.com"), "{said}");
+    let connect = ["vk", "connect", "--app", "51234567"];
+    let page = "https://oauth.vk.com/blank.html#";
+    let said = server.run(false, &connect, &format!("{page}error=access_denied\n"));
+    assert!(said.contains("access_denied"), "{said}");
+    assert!(!server.path("vk.json").exists());
+    let address = format!("{page}access_token=vk1.a.new&expires_in=0&user_id=1\n");
+    let said = server.run(true, &connect, &address);
+    assert!(said.contains("client_id=51234567"), "{said}");
+    assert!(said.contains("as Some Body"), "{said}");
+    let account = fs::read_to_string(server.path("vk.json")).unwrap();
+    assert!(account.contains(r#""login":"vk1.a.new""#), "{account}");
+    server.run(true, &["vk", "status"], "");
+    // The number of the app is known now.
+    server.run(true, &["vk", "connect"], &address);
+}
+
+#[test]
+fn a_video_goes_to_rumble_and_comes_back() {
+    let server = Server::start();
+    let said = server.encode(true, &["--rumble"]);
+    assert!(
+        said.contains("https://rumble.com/v1abc-my-secret.html\n"),
+        "{said}"
+    );
+    server.restores(0);
+    let form = server.site().forms[0].replace("\r\n", "|");
+    for (name, value) in [
+        ("access_token", KEY),
+        ("title", "my secret"),
+        ("license_type", "0"),
+        ("channel_id", "12"),
+    ] {
+        assert!(
+            form.contains(&format!("name=\"{name}\"||{value}|")),
+            "{form}"
+        );
+    }
+    // Everybody would see it, so that must be a choice.
+    let said = server.run(false, &["upload", "--to", "rumble", "my secret.mp4"], "");
+    assert!(said.contains("everybody can see"), "{said}");
+    assert_eq!(server.site().videos.len(), 1);
+}
+
+#[test]
+fn rumble_can_refuse_a_video() {
+    let server = Server::start();
+    let refused = |reply: Reply| {
+        server.site().answers = vec![reply];
+        server.encode(false, &["--rumble"])
+    };
+    let said = refused(Reply::Text("403 No", ""));
+    assert!(said.contains("does not accept the key"), "{said}");
+    let _ = fs::remove_file(server.path("my secret.mp4"));
+    let said = refused(Reply::Text(
+        "200 OK",
+        r#"{"success":false,"errors":["Too long"]}"#,
+    ));
+    assert!(said.contains("Too long"), "{said}");
+    let _ = fs::remove_file(server.path("my secret.mp4"));
+    // It can be there already, so it does not go twice.
+    let said = refused(Reply::Silence);
+    assert!(said.contains("look at your videos there"), "{said}");
+    assert_eq!(server.site().videos.len(), 3);
+}
+
+#[test]
+fn the_key_of_rumble_is_remembered() {
+    let server = Server::start();
+    server.run(true, &["rumble", "disconnect"], "");
+    let said = server.encode(false, &["--rumble"]);
+    assert!(said.contains("not connected to Rumble"), "{said}");
+    server.run(false, &["rumble", "connect"], "no key\n");
+    server.run(
+        true,
+        &["rumble", "connect", "--channel", "7"],
+        &format!("{KEY}\n"),
+    );
+    let account = fs::read_to_string(server.path("rumble.json")).unwrap();
+    assert!(account.contains(KEY) && account.contains(r#""channel":"7""#));
+    let said = server.run(true, &["rumble", "status"], "");
+    assert!(said.contains("channel 7"), "{said}");
+}
+
+#[test]
+fn a_compact_video_is_not_for_a_website_that_compresses_it() {
+    let server = Server::start();
+    server.encode(true, &[]);
+    let said = server.run(false, &["upload", "--to", "vk", "my secret.mp4"], "");
+    assert!(said.contains("does not survive VK Video"), "{said}");
+    assert!(server.site().asked.is_empty());
+}

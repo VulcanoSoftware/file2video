@@ -2,23 +2,30 @@
 
 use super::job::{Job, Outcome};
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
-use crate::odysee::{self, Visible};
+use crate::odysee;
 use crate::parts::Split;
-use crate::sites::{Link, Site};
+use crate::sites::{Link, Site, Visible};
 use crate::youtube::setup::{self, STEPS};
 use crate::youtube::{self, Privacy, account};
+use crate::{uploads, vk};
+use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// What the window knows about YouTube.
 pub struct Tube {
     pub connected: bool,
-    /// Whether an account at Odysee is connected.
-    pub odysee: bool,
-    /// The address for that, while somebody types it.
+    /// The other websites with an account.
+    pub accounts: BTreeSet<Site>,
+    /// What those need, while somebody types it: an address at Odysee, the
+    /// number of an app at VK, and what VK or Rumble gave.
     pub email: String,
+    pub app: String,
+    pub secret: Zeroizing<String>,
     /// Whether the registration at Google of an earlier time is known.
     pub registered: bool,
     /// The step of the registration that is shown.
@@ -47,8 +54,10 @@ impl Default for Tube {
     fn default() -> Self {
         Self {
             connected: false,
-            odysee: false,
+            accounts: BTreeSet::new(),
             email: String::new(),
+            app: String::new(),
+            secret: Zeroizing::default(),
             registered: false,
             setup: None,
             confirming: false,
@@ -100,14 +109,33 @@ impl Tube {
         self.to = Site::YouTube;
     }
 
-    /// Chooses the same for Odysee.
-    pub fn send_to_odysee(&mut self, videos: Vec<PathBuf>, visible: Option<Visible>) {
+    /// What somebody still has to type before `ConnectTo` can work.
+    pub fn lacks(&self, site: Site) -> Option<&'static str> {
+        match site {
+            Site::Odysee if !self.email.contains('@') => {
+                Some("Type your email address at Odysee first")
+            }
+            Site::Vk if !vk::is_app(&self.app) => Some("Type the number of your VK app first"),
+            Site::Vk if self.secret.trim().is_empty() => {
+                Some("Paste the address of the page of VK first")
+            }
+            Site::Rumble if self.secret.trim().is_empty() => {
+                Some("Paste your key from Rumble first")
+            }
+            _ => None,
+        }
+    }
+
+    /// Chooses the same for another website.
+    pub fn send_to(&mut self, site: Site, videos: Vec<PathBuf>, visible: Option<Visible>) {
         let privacy = match visible.unwrap_or_default() {
+            // Rumble has nothing else, and the window said so.
+            _ if site == Site::Rumble => Privacy::Public,
             Visible::Unlisted => Privacy::Unlisted,
             Visible::Public => Privacy::Public,
         };
         self.sending = (videos, privacy);
-        self.to = Site::Odysee;
+        self.to = site;
     }
 
     /// The result was seen.
@@ -121,11 +149,18 @@ impl Tube {
         let action = match task {
             Task::Connect => "connect",
             Task::Disconnect => "disconnect",
-            Task::ConnectOdysee => {
-                let email = format!("--email={}", self.email.trim());
-                return Some(vec!["odysee".into(), "connect".into(), email.into()]);
+            Task::ConnectTo(site) => {
+                let mut arguments = vec![site.to_string().into(), "connect".into()];
+                match site {
+                    Site::Odysee => arguments.push(format!("--email={}", self.email.trim()).into()),
+                    Site::Vk => arguments.push(format!("--app={}", self.app.trim()).into()),
+                    _ => {}
+                }
+                return Some(arguments);
             }
-            Task::DisconnectOdysee => return Some(vec!["odysee".into(), "disconnect".into()]),
+            Task::DisconnectFrom(site) => {
+                return Some(vec![site.to_string().into(), "disconnect".into()]);
+            }
             Task::Upload => {
                 let (videos, privacy) = &self.sending;
                 let mut arguments = vec!["upload".into()];
@@ -164,6 +199,9 @@ pub fn cure(message: &str) -> Option<(&'static str, String)> {
     if message.contains(odysee::NO_ACCOUNT) {
         return Some(("Make an account", odysee::SIGN_UP.to_owned()));
     }
+    if message.contains(vk::NO_RIGHT) {
+        return Some(("Show my apps at VK", vk::APPS.to_owned()));
+    }
     if message.contains(youtube::NO_CHANNEL) {
         return Some(("Make a channel", setup::CHANNEL.to_owned()));
     }
@@ -177,7 +215,9 @@ pub fn cure(message: &str) -> Option<(&'static str, String)> {
 pub fn is_stuck(message: &str) -> bool {
     cure(message).is_some()
         || message.contains(account::NOT_CONNECTED)
-        || message.contains(odysee::NOT_CONNECTED)
+        || Site::value_variants()
+            .iter()
+            .any(|&site| message.contains(&uploads::not_connected(site)))
 }
 
 /// The links that somebody typed or pasted.
@@ -190,18 +230,25 @@ impl App {
     pub fn look_for_account(&mut self) {
         self.tube.connected = account::is_connected();
         self.tube.registered = account::has_client();
-        self.tube.odysee = odysee::account::is_connected();
+        let sites = Site::value_variants().iter().copied();
+        self.tube.accounts = sites.filter(|&site| uploads::is_connected(site)).collect();
     }
 
     /// Handles the end of connecting or disconnecting.
     pub fn account_changed(&mut self, outcome: &Outcome) {
-        if matches!(self.task, Task::ConnectOdysee | Task::DisconnectOdysee) {
-            // An account without a channel is there too.
+        if let Task::ConnectTo(site) | Task::DisconnectFrom(site) = self.task {
             let done = matches!(outcome, Outcome::Done { .. });
-            self.tube.odysee = match self.task {
-                Task::ConnectOdysee if done => true,
-                _ => odysee::account::is_connected(),
+            // An Odysee account without a channel is there too.
+            let there = match self.task {
+                Task::ConnectTo(_) if done => true,
+                _ => uploads::is_connected(site),
             };
+            if there {
+                self.tube.accounts.insert(site);
+                self.tube.secret = Zeroizing::default();
+            } else {
+                self.tube.accounts.remove(&site);
+            }
             return;
         }
         let earlier = self.tube.connected;
@@ -243,19 +290,24 @@ impl App {
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
-        let odysee = message.contains(odysee::NOT_CONNECTED);
-        if odysee {
-            self.tube.odysee = false;
-        }
+        let known = self.tube.accounts.len();
+        self.tube
+            .accounts
+            .retain(|&site| !message.contains(&uploads::not_connected(site)));
+        let other = self.tube.accounts.len() < known;
         let youtube = message.contains(account::NOT_CONNECTED);
-        let lost = youtube || odysee;
+        let lost = youtube || other;
         if youtube {
             // The account is there, but does not work any more.
             self.tube.connected = false;
             self.forget_phone();
         }
         // Without an account, chosen videos do not even start.
-        let made = message.contains(youtube::NOT_THERE) || message.contains(odysee::NOT_THERE);
+        let sites = Site::value_variants();
+        let made = message.contains(youtube::NOT_THERE)
+            || sites
+                .iter()
+                .any(|&site| message.contains(&uploads::not_there(site)));
         if made || lost && self.task == Task::Upload {
             self.tube.to = self.uploads_to();
             let videos = match self.task {
@@ -498,8 +550,8 @@ impl App {
         }
         let (site, name) = (self.tube.to, self.tube.to.name());
         let connected = match site {
-            Site::Odysee => self.tube.odysee,
-            _ => self.tube.connected,
+            Site::YouTube => self.tube.connected,
+            site => self.tube.accounts.contains(&site),
         };
         card(ui, &format!("Not on {name} yet"), |ui| {
             for path in &videos {
@@ -509,19 +561,17 @@ impl App {
                 let text = format!("Upload to {name}");
                 if ui.add(primary(ui, &text)).clicked() {
                     match site {
-                        Site::Odysee => self.tube.send_to_odysee(videos, self.create.odysee),
-                        _ => self.tube.send(videos, self.create.upload),
+                        Site::YouTube => self.tube.send(videos, self.create.upload),
+                        site => self.tube.send_to(site, videos, self.create.send),
                     }
                     self.tube.next = Some(Task::Upload);
                 }
                 hint(ui, "The video does not have to be made again.");
-            } else if site == Site::Odysee {
-                if self.tube.email.contains('@') {
-                    if ui.add(primary(ui, "Connect Odysee")).clicked() {
-                        self.tube.next = Some(Task::ConnectOdysee);
-                    }
-                } else {
-                    hint(ui, "Go back and connect Odysee again first.");
+            } else if site != Site::YouTube {
+                if self.tube.lacks(site).is_some() {
+                    hint(ui, &format!("Go back and connect {name} again first."));
+                } else if ui.add(primary(ui, &format!("Connect {name}"))).clicked() {
+                    self.tube.next = Some(Task::ConnectTo(site));
                 }
             } else if ui.add(primary(ui, "Connect YouTube")).clicked() {
                 self.tube.next = Some(Task::Connect);
