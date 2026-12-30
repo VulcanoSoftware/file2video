@@ -53,9 +53,27 @@ struct End {
     broken: bool,
 }
 
+/// A file that only one job uses. Closing it is not enough to unlock it: a
+/// process that starts at the same moment has a copy of it for a short time.
+struct Locked(File);
+
+impl std::ops::Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Journal {
     path: PathBuf,
-    file: File,
+    file: Locked,
     header: [u8; CRYPTO_SIZE],
     /// The pictures of the earlier job.
     records: Vec<Record>,
@@ -84,7 +102,8 @@ impl Journal {
             "another file2video is making {} at this moment",
             output.display()
         );
-        let mut reader = BufReader::with_capacity(1 << 20, &file);
+        let file = Locked(file);
+        let mut reader = BufReader::with_capacity(1 << 20, &*file);
         let Some(header) = read_start(&mut reader, about)? else {
             bail!(
                 "an earlier job for this video was stopped halfway, but had other settings; use the same ones to continue, or delete {} to start again",
@@ -152,6 +171,7 @@ impl Journal {
                 .create_new(true)
                 .open(&path)?;
             let _ = file.try_lock();
+            let file = Locked(file);
             let mut start = MAGIC.to_vec();
             start.extend_from_slice(&(about.len() as u32).to_le_bytes());
             start.extend_from_slice(about.as_bytes());
@@ -323,6 +343,9 @@ mod tests {
             journal.put(number, data, 3, false);
         }
         assert!(Journal::find(&output, "same").is_err(), "it is busy");
+        // Like the copy that a process has that starts at this moment.
+        #[cfg(unix)]
+        let _copy = journal.file.try_clone()?;
         drop(journal);
         assert!(Journal::find(&output, "other").is_err());
 
