@@ -4032,7 +4032,8 @@ exit 1"#;
         let worker = r#"step() { while [ ! -e "$1" ]; do sleep 0.01; done; }
 printf '@phase\tmake\n@live\tFrames\t1 of 9\tSpeed now\t5 fps\n@tube\t9\t5\t10\tPieces\t1 of 2\n' >&2
 step a; printf '@phase\tcheck\n@live\tFrames\t2 of 9\n' >&2
-step b; printf '@phase\tupload\n@tube\t9\t7\t10\tPieces\t2 of 2\n' >&2
+step b; printf '@item\t2\t2\t/b.mp4\n@phase\tmake\n@live\tFrames\t3 of 9\n' >&2
+step c; printf '@phase\tcheck\n@live\tFrames\t4 of 9\n@phase\tupload\n@tube\t9\t7\t10\tPieces\t2 of 2\n' >&2
 read -r wait; exit 1"#;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -4064,7 +4065,11 @@ read -r wait; exit 1"#;
         let now = [check, "2 of 9", ON_YOUTUBE, "The video is made", "1 of 9"];
         shows(&mut app, &now, &[make, "5 fps"]);
         fs::write(dir.join("b"), "").unwrap();
-        let now = [ON_YOUTUBE, "2 of 2", "The video was read back", "2 of 9"];
+        // Nothing is left of the video before this one.
+        let gone = [check, "The video was read back", "2 of 9", "1 of 9"];
+        shows(&mut app, &[make, "3 of 9"], &gone);
+        fs::write(dir.join("c"), "").unwrap();
+        let now = [ON_YOUTUBE, "2 of 2", "The video was read back", "4 of 9"];
         shows(&mut app, &now, &[make, check, "1 of 2"]);
         app.job.as_mut().unwrap().cancel();
         frames_until(&mut app, &ctx, |app| app.job.is_none());

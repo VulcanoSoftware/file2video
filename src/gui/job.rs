@@ -574,6 +574,11 @@ impl Job {
                 }
                 _ if self.cancelled.is_some() => {}
                 Event::Item(item) => {
+                    // What is known is about the video before this one.
+                    for work in [&mut self.main, &mut self.check] {
+                        work.rows.clear();
+                        work.graph.next();
+                    }
                     // The next video takes its own time.
                     self.first_frame = None;
                     self.stage = Stage::Preparing("Preparing".to_owned());

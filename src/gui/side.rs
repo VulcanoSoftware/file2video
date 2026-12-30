@@ -291,11 +291,12 @@ impl App {
                 hint(ui, &format!("{doing}{text}"));
                 ui.push_id(name, |ui| {
                     ui.collapsing("All numbers", |ui| {
-                        let work = match side.job.phase() {
-                            Phase::Check => side.job.check(),
-                            _ => side.job.main(),
+                        let (work, over) = match side.job.phase() {
+                            Phase::Make => (side.job.main(), false),
+                            Phase::Check => (side.job.check(), false),
+                            Phase::Upload => (side.job.main(), true),
                         };
-                        numbers(ui, work, false);
+                        numbers(ui, work, over);
                         if let Some(tube) = side.job.tube() {
                             ui.strong(ON_YOUTUBE);
                             numbers(ui, &tube.work, false);
