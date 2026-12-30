@@ -9,6 +9,7 @@ use super::{Create, Style};
 use crate::format::{CRYPTO_SIZE, Layout, META_SIZE, video_dimension};
 use crate::parts::Split;
 use crate::payload::Source;
+use crate::sites::Site;
 use crate::video::{human_duration, size_text};
 use crate::{bundle, direct, download, lattice, online, package, payload, scenery, stealth, video};
 use anyhow::Result;
@@ -274,11 +275,13 @@ impl Forecast {
     }
 }
 
-/// The largest part of a file that fits in a video that YouTube accepts.
-fn youtube_room(plain: bool, (width, height): (usize, usize)) -> Option<u64> {
+/// The largest part of a file that fits in a video that a website accepts.
+fn room(site: Site, create: &Create, (width, height): (usize, usize)) -> Option<u64> {
+    let plain = create.style == Style::Compact;
     let mut header = online::Header::usual(1, plain).ok()?;
     (header.width, header.height) = (width, height);
-    Some(header.room(online::FPS, true, online::LONGEST - 600)).filter(|&room| room > 0)
+    let side = Some(site.about().side);
+    Some(header.room_on(site, online::FPS, side, create.h264)).filter(|&room| room > 0)
 }
 
 /// The expectation for one file of `size` bytes, of which `part` is left after
@@ -295,7 +298,8 @@ fn expect(
     });
     let each = match create.split {
         Some(Split::Size(each)) => each,
-        Some(Split::YouTube) if create.online => youtube_room(plain, picture)?,
+        Some(Split::Site(site)) if !create.online => site.about().largest * 5 / 7,
+        Some(Split::Site(site)) => room(site, create, picture)?,
         _ => u64::MAX,
     };
     let videos = size.div_ceil(each).max(1);
@@ -307,7 +311,10 @@ fn expect(
         let mut header = online::Header::usual(stored, plain).ok()?;
         if !plain {
             (header.width, header.height) = picture;
-            header.shorten(online::FPS);
+            let site = create
+                .site
+                .map_or(online::LARGEST, |site| site.about().side);
+            header.shorten(online::FPS, site);
         }
         let factor = if plain { 2.4 } else { 4.0 } * twice;
         ((stored as f64 * factor) as u64, header.frames())
@@ -372,7 +379,7 @@ mod tests {
         let robust = expect(&create, size, 1.0, Some((1920, 1080))).unwrap();
         assert!(robust.seconds > dense.seconds && robust.bytes > dense.bytes);
         create.online = true;
-        create.split = Some(Split::YouTube);
+        create.split = Some(Split::Site(Site::YouTube));
         let online = expect(&create, size, 1.0, Some((1920, 1080))).unwrap();
         assert!(online.videos > 1 || online.seconds <= online::LONGEST);
         assert!(online.seconds / online.videos <= online::LONGEST);

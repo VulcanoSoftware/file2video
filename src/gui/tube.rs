@@ -1,8 +1,10 @@
-//! The parts of the window about YouTube.
+//! The parts of the window about YouTube, and about links and uploads.
 
 use super::job::{Job, Outcome};
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
+use crate::odysee::{self, Visible};
 use crate::parts::Split;
+use crate::sites::{Link, Site};
 use crate::youtube::setup::{self, STEPS};
 use crate::youtube::{self, Privacy, account};
 use eframe::egui::{self, Align, Layout, RichText};
@@ -11,9 +13,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// What the window knows about YouTube.
-#[derive(Default)]
 pub struct Tube {
     pub connected: bool,
+    /// Whether an account at Odysee is connected.
+    pub odysee: bool,
+    /// The address for that, while somebody types it.
+    pub email: String,
     /// Whether the registration at Google of an earlier time is known.
     pub registered: bool,
     /// The step of the registration that is shown.
@@ -30,10 +35,33 @@ pub struct Tube {
     looked: Option<Instant>,
     /// Videos that are ready, but could not be uploaded.
     left: Vec<PathBuf>,
+    /// The website for those, and for the videos to upload now.
+    pub to: Site,
     /// The videos to upload now, and for whom.
     sending: (Vec<PathBuf>, Privacy),
     /// The videos that were uploaded, and their links.
     pub links: Vec<(PathBuf, String)>,
+}
+
+impl Default for Tube {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            odysee: false,
+            email: String::new(),
+            registered: false,
+            setup: None,
+            confirming: false,
+            client: None,
+            found: None,
+            next: None,
+            looked: None,
+            left: Vec::new(),
+            to: Site::YouTube,
+            sending: Default::default(),
+            links: Vec::new(),
+        }
+    }
 }
 
 impl Tube {
@@ -69,6 +97,17 @@ impl Tube {
     /// Chooses what `Task::Upload` sends.
     pub fn send(&mut self, videos: Vec<PathBuf>, privacy: Option<Privacy>) {
         self.sending = (videos, privacy.unwrap_or_default());
+        self.to = Site::YouTube;
+    }
+
+    /// Chooses the same for Odysee.
+    pub fn send_to_odysee(&mut self, videos: Vec<PathBuf>, visible: Option<Visible>) {
+        let privacy = match visible.unwrap_or_default() {
+            Visible::Unlisted => Privacy::Unlisted,
+            Visible::Public => Privacy::Public,
+        };
+        self.sending = (videos, privacy);
+        self.to = Site::Odysee;
     }
 
     /// The result was seen.
@@ -77,14 +116,22 @@ impl Tube {
         self.left.clear();
     }
 
-    /// The command for the things that only have to do with YouTube.
+    /// The command for accounts, and for videos that are ready.
     pub fn arguments(&self, task: Task) -> Option<Vec<OsString>> {
         let action = match task {
             Task::Connect => "connect",
             Task::Disconnect => "disconnect",
+            Task::ConnectOdysee => {
+                let email = format!("--email={}", self.email.trim());
+                return Some(vec!["odysee".into(), "connect".into(), email.into()]);
+            }
+            Task::DisconnectOdysee => return Some(vec!["odysee".into(), "disconnect".into()]),
             Task::Upload => {
                 let (videos, privacy) = &self.sending;
                 let mut arguments = vec!["upload".into()];
+                if self.to != Site::YouTube {
+                    arguments.push(format!("--to={}", self.to).into());
+                }
                 arguments.push(format!("--privacy={privacy}").into());
                 arguments.extend(videos.iter().map(|path| path.clone().into()));
                 return Some(arguments);
@@ -109,8 +156,14 @@ fn usual_folder() -> Option<PathBuf> {
     setup::downloads().or_else(|| home().map(PathBuf::from).filter(|folder| folder.is_dir()))
 }
 
-/// A page that solves a problem with YouTube, and what is there.
+/// A page that solves a problem with an account, and what is there.
 pub fn cure(message: &str) -> Option<(&'static str, String)> {
+    if message.contains(odysee::NO_CHANNEL) {
+        return Some(("Make a channel", odysee::CHANNEL.to_owned()));
+    }
+    if message.contains(odysee::NO_ACCOUNT) {
+        return Some(("Make an account", odysee::SIGN_UP.to_owned()));
+    }
     if message.contains(youtube::NO_CHANNEL) {
         return Some(("Make a channel", setup::CHANNEL.to_owned()));
     }
@@ -122,7 +175,9 @@ pub fn cure(message: &str) -> Option<(&'static str, String)> {
 /// Whether other videos cannot be uploaded either, before the user does
 /// something.
 pub fn is_stuck(message: &str) -> bool {
-    cure(message).is_some() || message.contains(account::NOT_CONNECTED)
+    cure(message).is_some()
+        || message.contains(account::NOT_CONNECTED)
+        || message.contains(odysee::NOT_CONNECTED)
 }
 
 /// The links that somebody typed or pasted.
@@ -135,10 +190,20 @@ impl App {
     pub fn look_for_account(&mut self) {
         self.tube.connected = account::is_connected();
         self.tube.registered = account::has_client();
+        self.tube.odysee = odysee::account::is_connected();
     }
 
     /// Handles the end of connecting or disconnecting.
     pub fn account_changed(&mut self, outcome: &Outcome) {
+        if matches!(self.task, Task::ConnectOdysee | Task::DisconnectOdysee) {
+            // An account without a channel is there too.
+            let done = matches!(outcome, Outcome::Done { .. });
+            self.tube.odysee = match self.task {
+                Task::ConnectOdysee if done => true,
+                _ => odysee::account::is_connected(),
+            };
+            return;
+        }
         let earlier = self.tube.connected;
         self.look_for_account();
         match (self.task, outcome) {
@@ -178,14 +243,21 @@ impl App {
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
-        let lost = message.contains(account::NOT_CONNECTED);
-        if lost {
+        let odysee = message.contains(odysee::NOT_CONNECTED);
+        if odysee {
+            self.tube.odysee = false;
+        }
+        let youtube = message.contains(account::NOT_CONNECTED);
+        let lost = youtube || odysee;
+        if youtube {
             // The account is there, but does not work any more.
             self.tube.connected = false;
             self.forget_phone();
         }
         // Without an account, chosen videos do not even start.
-        if message.contains(youtube::NOT_THERE) || lost && self.task == Task::Upload {
+        let made = message.contains(youtube::NOT_THERE) || message.contains(odysee::NOT_THERE);
+        if made || lost && self.task == Task::Upload {
+            self.tube.to = self.uploads_to();
             let videos = match self.task {
                 Task::Upload => &self.tube.sending.0,
                 _ => paths,
@@ -207,9 +279,10 @@ impl App {
                 create.upload = wanted.then(Privacy::default);
                 if wanted {
                     // YouTube destroys all others, and refuses long ones.
+                    create.choose_site(None);
                     create.online = true;
                     if create.split.is_none() {
-                        create.split = Some(Split::YouTube);
+                        create.split = Some(Split::Site(Site::YouTube));
                         create.find_output();
                     }
                 }
@@ -313,7 +386,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             if ui.add(primary(ui, "Open the page")).clicked() {
-                youtube::show_page(&page());
+                crate::web::show_page(&page());
             }
             if ui.button("Copy the link to it").clicked() {
                 ui.ctx().copy_text(page());
@@ -423,42 +496,59 @@ impl App {
         if videos.is_empty() {
             return;
         }
-        card(ui, "Not on YouTube yet", |ui| {
+        let (site, name) = (self.tube.to, self.tube.to.name());
+        let connected = match site {
+            Site::Odysee => self.tube.odysee,
+            _ => self.tube.connected,
+        };
+        card(ui, &format!("Not on {name} yet"), |ui| {
             for path in &videos {
                 ui.strong(name_of(path));
             }
-            if self.tube.connected {
-                if ui.add(primary(ui, "Upload to YouTube")).clicked() {
-                    self.tube.send(videos, self.create.upload);
+            if connected {
+                let text = format!("Upload to {name}");
+                if ui.add(primary(ui, &text)).clicked() {
+                    match site {
+                        Site::Odysee => self.tube.send_to_odysee(videos, self.create.odysee),
+                        _ => self.tube.send(videos, self.create.upload),
+                    }
                     self.tube.next = Some(Task::Upload);
                 }
                 hint(ui, "The video does not have to be made again.");
+            } else if site == Site::Odysee {
+                if self.tube.email.contains('@') {
+                    if ui.add(primary(ui, "Connect Odysee")).clicked() {
+                        self.tube.next = Some(Task::ConnectOdysee);
+                    }
+                } else {
+                    hint(ui, "Go back and connect Odysee again first.");
+                }
             } else if ui.add(primary(ui, "Connect YouTube")).clicked() {
                 self.tube.next = Some(Task::Connect);
             }
         });
     }
 
-    /// A place for links to videos on YouTube.
+    /// A place for links to videos on websites.
     pub fn links_card(&mut self, ui: &mut egui::Ui) {
-        let restore = &mut self.restore;
-        card(ui, "Or from YouTube", |ui| {
+        card(ui, "Or from a website", |ui| {
+            let restore = &mut self.restore;
             ui.add(
                 egui::TextEdit::multiline(&mut restore.links)
                     .desired_rows(1)
                     .desired_width(f32::INFINITY)
                     .hint_text("Paste the link here, or the links of all parts"),
             );
-            for link in links(&restore.links) {
-                if let Err(problem) = youtube::video_id(link) {
-                    ui.label(RichText::new(problem.to_string()).color(DANGER));
-                }
+            for problem in self.wrong_links() {
+                ui.label(RichText::new(problem).color(DANGER));
             }
+            self.login_choice(ui);
             hint(
                 ui,
-                "YouTube needs some time for a new video. Wait until its full quality can be chosen there. The first time, file2video downloads yt-dlp and Deno to get videos from YouTube (about 80 MB).",
+                "From YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. A website needs some time for a new video: wait until its full quality can be chosen there. The first time, file2video downloads yt-dlp to get videos, and Deno for YouTube (about 80 MB together).",
             );
         });
+        let restore = &mut self.restore;
         if restore.folder.is_none() && links(&restore.links).next().is_some() {
             restore.folder = usual_folder();
         }
@@ -469,7 +559,9 @@ impl App {
         if self.tube.links.is_empty() {
             return;
         }
-        card(ui, "On YouTube", |ui| {
+        let site = |link: &str| Link::parse(link).map_or(Site::YouTube, |link| link.site);
+        let title = format!("On {}", site(&self.tube.links[0].1).name());
+        card(ui, &title, |ui| {
             for (path, link) in &self.tube.links {
                 ui.strong(name_of(path));
                 ui.horizontal(|ui| {
@@ -478,7 +570,7 @@ impl App {
                         ui.ctx().copy_text(link.clone());
                     }
                     if ui.button("Open").clicked() {
-                        youtube::show_page(link);
+                        crate::web::show_page(link);
                     }
                 });
             }
@@ -488,7 +580,7 @@ impl App {
             }
             hint(
                 ui,
-                "Restore your file from the link once before you delete it: YouTube can refuse or remove a video. It first needs some time to process it.",
+                "Restore your file from the link once before you delete it: a website can refuse or remove a video. It first needs some time to process it.",
             );
         });
     }

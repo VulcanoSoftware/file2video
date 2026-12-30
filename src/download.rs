@@ -342,6 +342,27 @@ fn sources() -> &'static [Source] {
     }
 }
 
+/// Where accounts are remembered: not in the cache, which somebody may
+/// clean up.
+pub fn settings_dir() -> PathBuf {
+    if let Some(folder) = std::env::var_os("FILE2VIDEO_SETTINGS") {
+        return folder.into();
+    }
+    let variable = |name: &str| {
+        let value = std::env::var_os(name).filter(|value| !value.is_empty());
+        value.map(PathBuf::from)
+    };
+    let home = |path: &str| variable("HOME").map(|home| home.join(path));
+    let base = if cfg!(windows) {
+        variable("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home("Library/Application Support")
+    } else {
+        variable("XDG_CONFIG_HOME").or_else(|| home(".config"))
+    };
+    base.map_or_else(cache_dir, |base| base.join("file2video"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cache_dir, executable, sources};

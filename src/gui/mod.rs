@@ -6,6 +6,7 @@ mod finish;
 mod forecast;
 mod graph;
 mod job;
+mod places;
 mod secret;
 mod side;
 mod theme;
@@ -13,9 +14,11 @@ mod tour;
 mod tube;
 mod viewer;
 
+use crate::odysee::{self, Visible};
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
+use crate::sites::{Browser, Site};
 use crate::video::{human_duration, size_text};
 use crate::worker::Phase;
 use crate::youtube::{self, Privacy, account};
@@ -455,7 +458,7 @@ fn swatch(ui: &mut egui::Ui, chosen: &mut Color32, color: Color32, name: &str) {
 fn split_text(split: Option<Split>) -> String {
     match split {
         None => "one video".to_owned(),
-        Some(Split::YouTube) => "videos that YouTube accepts".to_owned(),
+        Some(Split::Site(site)) => format!("videos that {} accepts", site.name()),
         Some(Split::Size(size)) => format!("videos with {} each", size_text(size)),
     }
 }
@@ -557,8 +560,10 @@ fn stage_text(job: &Job) -> (Option<f32>, String) {
     }
 }
 
-/// The title above an upload that runs next to the rest.
-const ON_YOUTUBE: &str = "Uploading to YouTube";
+/// The title above an upload.
+fn uploading(site: Site) -> String {
+    format!("Uploading to {}", site.name())
+}
 
 /// The numbers and the graph of a part of a job. When it is `over`, only what
 /// is still true.
@@ -682,7 +687,10 @@ enum Task {
     /// Log in at YouTube.
     Connect,
     Disconnect,
-    /// Send videos to YouTube that are ready.
+    /// Log in at Odysee.
+    ConnectOdysee,
+    DisconnectOdysee,
+    /// Send videos to YouTube or Odysee that are ready.
     Upload,
 }
 
@@ -731,6 +739,10 @@ struct Create {
     online: bool,
     /// Who can see the video on YouTube, if it goes there.
     upload: Option<Privacy>,
+    /// Another website that the video is for.
+    site: Option<Site>,
+    /// Who can see the video on Odysee, if it goes there.
+    odysee: Option<Visible>,
     /// Leave some frames without data.
     gaps: bool,
     /// Plays on more devices.
@@ -886,6 +898,8 @@ impl Create {
             unfinished: None,
             verify: false,
             upload: None,
+            site: None,
+            odysee: None,
             output: Some(output.to_owned()),
             ..*self
         };
@@ -971,6 +985,10 @@ impl Create {
         }
         if let Some(privacy) = self.upload {
             arguments.push(format!("--youtube={privacy}").into());
+        } else if let Some(visible) = self.odysee {
+            arguments.push(format!("--odysee={visible}").into());
+        } else if let Some(site) = self.site {
+            arguments.push(format!("--site={site}").into());
         }
         if self.h264 && (self.online || self.style == Style::Stealth) {
             arguments.push("--h264".into());
@@ -999,8 +1017,10 @@ struct Restore {
     video: Option<PathBuf>,
     /// More videos: parts of the same file, or of others.
     more: Vec<PathBuf>,
-    /// Links to videos on YouTube.
+    /// Links to videos on websites.
     links: String,
+    /// The browser with a login for those.
+    login: Option<Browser>,
     /// The files to restore, for the next job; empty means all.
     only: Vec<String>,
     /// The files to put in the video, for the next job.
@@ -1038,6 +1058,8 @@ impl Restore {
         if task != Task::Describe {
             arguments.extend(self.more.iter().map(OsString::from));
             arguments.extend(tube::links(&self.links).map(OsString::from));
+            let login = self.login.filter(|_| !self.links.trim().is_empty());
+            arguments.extend(login.map(|browser| format!("--login-from={browser}").into()));
         }
         if arguments.len() == 1 {
             return None;
@@ -1437,6 +1459,8 @@ impl App {
                 robust: false,
                 online: false,
                 upload: None,
+                site: None,
+                odysee: None,
                 gaps: false,
                 h264: false,
                 sound: true,
@@ -1456,6 +1480,7 @@ impl App {
                 video: None,
                 more: Vec::new(),
                 links: String::new(),
+                login: None,
                 only: Vec::new(),
                 extra: Vec::new(),
                 background: None,
@@ -1744,7 +1769,7 @@ impl App {
                 (false, _) => "Something did not work. Open the window to see what.",
                 (true, Task::Create | Task::Add) => "Your video is ready.",
                 (true, Task::Check) => "The video is healthy.",
-                (true, Task::Upload) => "Your video is on YouTube.",
+                (true, Task::Upload) => "Your video is uploaded.",
                 (true, _) => "Your file is restored.",
             });
         }
@@ -1756,7 +1781,10 @@ impl App {
 
     /// Handles the end of a job, and starts with the next file of the queue.
     fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
-        if matches!(self.task, Task::Connect | Task::Disconnect) {
+        if matches!(
+            self.task,
+            Task::Connect | Task::Disconnect | Task::ConnectOdysee | Task::DisconnectOdysee
+        ) {
             self.account_changed(&outcome);
             if let Outcome::Failed { .. } = outcome {
                 self.settle(outcome, ctx);
@@ -2009,7 +2037,7 @@ impl App {
                 }
             }
             ui.add_enabled(
-                create.upload.is_none(),
+                create.upload.is_none() && create.site.is_none(),
                 egui::Checkbox::new(
                     &mut create.online,
                     "Survives YouTube and other sites that compress videos",
@@ -2060,6 +2088,7 @@ impl App {
         if self.create.upload.is_some() {
             self.phone_card(ui);
         }
+        let task = task.or(self.sites_card(ui));
         open = open.or(client);
         let create = &mut self.create;
         // The other videos are always both the smallest and the fastest.
@@ -2146,7 +2175,9 @@ impl App {
                 "Check the video afterwards, by reading it back",
             )
             .on_hover_text("After that you can delete the file safely. It takes extra time.");
-            if create.split == Some(Split::YouTube) && !create.online {
+            let own = create.site.unwrap_or(Site::YouTube);
+            if matches!(create.split, Some(Split::Site(site)) if site != own || !create.online && !site.keeps())
+            {
                 create.split = None;
             }
             let before = create.split;
@@ -2158,7 +2189,7 @@ impl App {
                     .show_ui(ui, |ui| {
                         let sizes = [500 << 20, 1 << 30, 2 << 30, 4 << 30, 10 << 30];
                         let options = std::iter::once(None)
-                            .chain(create.online.then_some(Some(Split::YouTube)))
+                            .chain((create.online || own.keeps()).then_some(Some(Split::Site(own))))
                             .chain(sizes.map(|size| Some(Split::Size(size))));
                         for option in options {
                             ui.selectable_value(&mut create.split, option, split_text(option));
@@ -2300,6 +2331,7 @@ impl App {
     }
 
     fn progress(&mut self, ui: &mut egui::Ui) {
+        let on_site = self.uploads_to();
         let Some(job) = &mut self.job else { return };
         if let Some(path) = job.open().map(Path::to_owned) {
             card(ui, "Your video is open", |ui| {
@@ -2319,6 +2351,7 @@ impl App {
             });
             return;
         }
+        let on_site = uploading(on_site);
         let mut title = match self.task {
             Task::Create => "Creating your video",
             Task::Restore => "Restoring your file",
@@ -2328,7 +2361,9 @@ impl App {
             Task::Describe => "Looking into your video",
             Task::Connect => "Connecting YouTube",
             Task::Disconnect => "Disconnecting YouTube",
-            Task::Upload => "Uploading to YouTube",
+            Task::ConnectOdysee => "Connecting Odysee",
+            Task::DisconnectOdysee => "Disconnecting Odysee",
+            Task::Upload => &on_site,
         }
         .to_owned();
         let waiting = match self.create.together {
@@ -2348,9 +2383,9 @@ impl App {
         match phase {
             Phase::Make => {}
             Phase::Check if files > 1 => title = format!("Reading back your video. {title}"),
-            Phase::Upload if files > 1 => title = format!("{ON_YOUTUBE}. {title}"),
+            Phase::Upload if files > 1 => title = format!("{on_site}. {title}"),
             Phase::Check => "Reading back your video".clone_into(&mut title),
-            Phase::Upload => ON_YOUTUBE.clone_into(&mut title),
+            Phase::Upload => title.clone_from(&on_site),
         }
         card(ui, &title, |ui| {
             if phase == Phase::Check {
@@ -2421,7 +2456,12 @@ impl App {
             });
             if !matches!(
                 self.task,
-                Task::Describe | Task::Open | Task::Connect | Task::Disconnect
+                Task::Describe
+                    | Task::Open
+                    | Task::Connect
+                    | Task::Disconnect
+                    | Task::ConnectOdysee
+                    | Task::DisconnectOdysee
             ) {
                 ui.checkbox(
                     &mut self.shut_down,
@@ -2434,7 +2474,7 @@ impl App {
         });
         if let Some(job) = &self.job {
             if let Some(tube) = job.tube().filter(|_| phase != Phase::Upload) {
-                card(ui, ON_YOUTUBE, |ui| {
+                card(ui, &on_site, |ui| {
                     if let Some(fraction) = tube.fraction {
                         ui.add_space(4.0);
                         ui.add(
@@ -2492,6 +2532,7 @@ impl App {
                 }
             });
         }
+        let there = format!("Your video is on {}", self.uploads_to().name());
         match outcome {
             Outcome::Done { paths, .. } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
@@ -2501,8 +2542,11 @@ impl App {
                         Task::Open => "The video was open",
                         Task::Describe => "Inside this video",
                         // These end without this page.
-                        Task::Connect | Task::Disconnect => "Ready",
-                        Task::Upload => "Your video is on YouTube",
+                        Task::Connect
+                        | Task::Disconnect
+                        | Task::ConnectOdysee
+                        | Task::DisconnectOdysee => "Ready",
+                        Task::Upload => &there,
                     };
                     ui.label(RichText::new(title).heading().color(SUCCESS));
                     for path in paths {
@@ -2553,7 +2597,7 @@ impl App {
                     if let Some((label, page)) = tube::cure(message)
                         && ui.add(primary(ui, label)).clicked()
                     {
-                        youtube::show_page(&page);
+                        crate::web::show_page(&page);
                     }
                     if !paths.is_empty() {
                         ui.label("These are ready:");
@@ -2573,6 +2617,9 @@ impl App {
                     close = ui.add(primary(ui, "Back")).clicked();
                 });
             }
+        }
+        if let Some(Outcome::Done { paths, .. }) = &self.outcome {
+            self.yourself_card(ui, paths);
         }
         self.uploaded_card(ui);
         self.left_card(ui);
@@ -2775,6 +2822,36 @@ fn explain(message: &str) -> (&'static str, String) {
             "This video was not made with file2video, or a site or app compressed it again and destroyed the data.".to_owned(),
         );
     }
+    if let Some((_, reason)) = message.split_once(odysee::NOT_THERE) {
+        let reason = reason.trim_start_matches(": ");
+        let reason = reason
+            .split_once(". Upload it later")
+            .map_or(reason, |cut| cut.0);
+        return (
+            "Your video is ready, but not on Odysee yet",
+            format!("The video is safe on your computer. Odysee did not take it: {reason}."),
+        );
+    }
+    if message.contains(odysee::NO_CHANNEL) {
+        return (
+            "Your Odysee account has no channel yet",
+            "Every video on Odysee belongs to a channel. Press the button and make one; it is free, and any name is good. Then try again here.".to_owned(),
+        );
+    }
+    if message.contains(odysee::NO_ACCOUNT) {
+        return (
+            "Odysee does not know this email address",
+            "Press the button to make an account, which is free. Or go back and check the address."
+                .to_owned(),
+        );
+    }
+    if message.contains(odysee::NOT_CONNECTED) {
+        return (
+            "Odysee is not connected",
+            "Your login is not there, or not any more. Go back and press \"Connect Odysee\"."
+                .to_owned(),
+        );
+    }
     if let Some((_, reason)) = message.split_once(youtube::NOT_THERE) {
         let (_, reason) = if tube::is_stuck(message) {
             explain(reason)
@@ -2963,7 +3040,13 @@ impl eframe::App for App {
                 if self.tab == Tab::Create {
                     self.create.ask_about_lost(ui);
                 }
-                let first = self.tube.first().filter(|_| self.create.upload.is_some());
+                let odysee = self.create.odysee.is_some() && !self.tube.odysee;
+                let first = if odysee {
+                    Some(("Connect Odysee", Some(Task::ConnectOdysee)))
+                } else {
+                    self.tube.first().filter(|_| self.create.upload.is_some())
+                };
+                let nobody = odysee && !self.tube.email.contains('@');
                 let (label, missing) = match self.tab {
                     Tab::Create => (
                         if let Some((label, _)) = first {
@@ -2975,7 +3058,9 @@ impl eframe::App for App {
                         } else {
                             "Create video"
                         },
-                        self.create.missing(),
+                        self.create
+                            .missing()
+                            .or(nobody.then_some("Type your email address at Odysee first")),
                     ),
                     Tab::Restore => (
                         if self.restore.more.is_empty()
@@ -3073,7 +3158,7 @@ impl eframe::App for App {
             task = Some(next);
         }
         if let Some(task) = task {
-            if task != Task::Connect {
+            if !matches!(task, Task::Connect | Task::ConnectOdysee) {
                 self.finished.clear();
             }
             if task == Task::Create {
@@ -3100,6 +3185,9 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    const ON_YOUTUBE: &str = "Uploading to YouTube";
 
     #[test]
     fn the_window_warns_before_making_a_very_long_video() {
@@ -3180,7 +3268,7 @@ mod tests {
                     crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
                     if online {
                         app.create.upload = Some(Privacy::Private);
-                        app.create.split = Some(Split::YouTube);
+                        app.create.split = Some(Split::Site(Site::YouTube));
                         let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
                         assert!(arguments.contains(&"--youtube=private".into()));
                         let program = std::iter::once("file2video".into());
@@ -3272,7 +3360,7 @@ mod tests {
             "Upload it to YouTube while it is being made",
         );
         assert_eq!(app.create.upload, Some(Privacy::Unlisted));
-        assert!(app.create.online && app.create.split == Some(Split::YouTube));
+        assert!(app.create.online && app.create.split == Some(Split::Site(Site::YouTube)));
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Set up YouTube");
         app.tube.registered = true;
@@ -3281,6 +3369,121 @@ mod tests {
         app.tube.connected = true;
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Create video");
+    }
+
+    #[test]
+    fn a_video_can_be_for_another_website() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        app.create.choose_site(Some(Site::Rumble));
+        assert!(app.create.online);
+        assert_eq!(app.create.split, Some(Split::Site(Site::Rumble)));
+        let calibration = temp.path().join("calibration");
+        let has = |app: &App, text: &str| {
+            let arguments = app.create.arguments(&calibration).unwrap();
+            arguments.iter().any(|argument| argument == text)
+        };
+        assert!(has(&app, "--site=rumble") && has(&app, "--online"));
+        let ctx = egui::Context::default();
+        // The card is far down.
+        frame_of(&mut app, &ctx, 3000.0, Vec::new());
+        find(
+            &frame_of(&mut app, &ctx, 3000.0, Vec::new()),
+            Site::Rumble.about().note,
+        );
+        // The page to upload it yourself comes when it is ready.
+        app.task = Task::Create;
+        app.outcome = Some(Outcome::Done {
+            paths: vec![temp.path().join("notes.mp4")],
+            details: Vec::new(),
+            files: Vec::new(),
+        });
+        frame(&mut app, &ctx, Vec::new());
+        find(&frame(&mut app, &ctx, Vec::new()), "Open Rumble");
+        app.outcome = None;
+
+        // Odysee keeps the video, so the smallest kind is good.
+        app.create.choose_site(Some(Site::Odysee));
+        assert!(!app.create.online);
+        assert!(has(&app, "--odysee=unlisted") && !has(&app, "--online"));
+        frame(&mut app, &ctx, Vec::new());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Type your email address at Odysee first");
+        assert_eq!(app.create.split, Some(Split::Site(Site::Odysee)));
+        app.tube.email = "me@example.com ".to_owned();
+        assert_eq!(
+            app.tube.arguments(Task::ConnectOdysee).unwrap(),
+            ["odysee", "connect", "--email=me@example.com"]
+        );
+        app.tube.odysee = true;
+        find(&frame(&mut app, &ctx, Vec::new()), "Create video");
+        app.create.odysee = None;
+        assert!(has(&app, "--site=odysee"));
+
+        // A size that somebody chose stays, and YouTube takes over.
+        app.create.split = Some(Split::Site(Site::Odysee));
+        app.create.choose_site(None);
+        assert_eq!(app.create.split, None);
+    }
+
+    #[test]
+    fn a_login_is_only_used_where_it_helps() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.tab = Tab::Restore;
+        app.restore.links = "https://www.bilibili.com/video/BV13x41117TL".to_owned();
+        app.restore.login = Some(Browser::Firefox);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Vec::new());
+        find(&frame(&mut app, &ctx, Vec::new()), "Use my login in");
+        let arguments = app.restore.arguments(Task::Restore).unwrap();
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument == "--login-from=firefox")
+        );
+        app.restore.links = "https://youtu.be/abcdefghijk".to_owned();
+        frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.restore.login, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_odysee_refuses_can_be_sent_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let video = temp.path().join("a.mp4");
+        fs::write(&video, "x").unwrap();
+        let script = format!(
+            "echo 'Error: the video {} {}: too short. Upload it later' >&2; exit 1",
+            video.display(),
+            odysee::NOT_THERE
+        );
+        let mut app = with_worker(temp.path(), &script, &[]);
+        app.tube.odysee = true;
+        app.create.choose_site(Some(Site::Odysee));
+        app.create.odysee = Some(Visible::Public);
+        app.tube
+            .send_to_odysee(vec![video.clone()], app.create.odysee);
+        let ctx = egui::Context::default();
+        app.start(Task::Upload, &ctx);
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert_eq!(app.tube.left(), std::slice::from_ref(&video));
+        frame(&mut app, &ctx, Vec::new());
+        find(
+            &frame(&mut app, &ctx, Vec::new()),
+            "Your video is ready, but not on Odysee yet",
+        );
+        find(&frame(&mut app, &ctx, Vec::new()), "Upload to Odysee");
+        let arguments = app.tube.arguments(Task::Upload).unwrap();
+        assert_eq!(arguments[1..3], ["--to=odysee", "--privacy=public"]);
+        for (problem, button) in [
+            (odysee::NO_CHANNEL, "Make a channel"),
+            (odysee::NO_ACCOUNT, "Make an account"),
+        ] {
+            assert!(tube::is_stuck(problem) && tube::cure(problem).unwrap().0 == button);
+            assert!(!explain(problem).0.is_empty());
+        }
     }
 
     #[test]
@@ -3460,10 +3663,20 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<egui::epaint::ClippedShape> {
+        frame_of(app, ctx, 760.0, events)
+    }
+
+    /// A frame in a window of another height.
+    fn frame_of(
+        app: &mut App,
+        ctx: &egui::Context,
+        height: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Default::default(),
-                egui::vec2(620.0, 760.0),
+                egui::vec2(620.0, height),
             )),
             events,
             ..Default::default()

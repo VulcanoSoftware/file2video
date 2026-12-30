@@ -24,6 +24,7 @@ mod download;
 mod driver;
 mod ecc;
 mod extend;
+mod fetch;
 mod format;
 mod gentle;
 mod gui;
@@ -35,6 +36,7 @@ mod linux;
 mod log;
 mod look;
 mod mp4;
+mod odysee;
 mod online;
 mod overlay;
 mod package;
@@ -47,11 +49,13 @@ mod report;
 mod rights;
 mod scenery;
 mod sections;
+mod sites;
 mod space;
 mod stealth;
 mod turn;
 mod video;
 mod vp9;
+mod web;
 mod worker;
 mod youtube;
 
@@ -68,6 +72,7 @@ use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video
 use parts::Split;
 use payload::{Effort, Original, Payload, Restorer, Source, Target as Destination, file_size};
 use sha2::{Digest, Sha256};
+use sites::Site;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -147,7 +152,7 @@ struct Cli {
 enum Operation {
     /// Turn a file into an error-corrected H.264/MP4 video
     /// (password-encrypted by default; see --no-password).
-    #[command(group(ArgGroup::new("several").args(["split", "youtube"]).multiple(true)))]
+    #[command(group(ArgGroup::new("several").args(["split", "youtube", "odysee", "site"]).multiple(true)))]
     Encode {
         /// The file, or a folder, or several files and folders that go into
         /// one video together.
@@ -200,9 +205,9 @@ enum Operation {
         #[arg(long)]
         stealth_no_audio: bool,
         /// Spread the file over several videos, each with at most this much of
-        /// it: a size such as 500MB or 4GB, or "youtube" for the 12 hours that
-        /// YouTube accepts (with --online). Give the same command again to
-        /// continue after an interruption.
+        /// it: a size such as 500MB or 4GB, or a website such as "youtube" for
+        /// the longest and largest video that it accepts (see --site). Give the
+        /// same command again to continue after an interruption.
         #[arg(long, value_name = "SIZE")]
         split: Option<Split>,
         /// When a job with --split continues and videos that it made earlier
@@ -234,6 +239,25 @@ enum Operation {
             conflicts_with_all = ["add", "preview", "stealth_block", "stealth_dense", "stealth_gaps", "chroma", "intra"]
         )]
         youtube: Option<youtube::Privacy>,
+        /// Upload the video to Odysee when it is ready, and give the link.
+        /// Odysee does not compress it again, so any kind of video is good.
+        /// Connect your account once with "file2video odysee connect". Without
+        /// a choice, only people with the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview", "youtube"]
+        )]
+        odysee: Option<odysee::Visible>,
+        /// Make videos that this website accepts, which you upload yourself.
+        /// This turns on --online (not for odysee, which does not compress
+        /// videos) and spreads a large file over several videos.
+        #[arg(long, value_enum, value_name = "WEBSITE", conflicts_with_all = ["add", "preview", "youtube", "odysee"])]
+        site: Option<Site>,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
         #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
@@ -241,7 +265,8 @@ enum Operation {
     },
     /// Recover and authenticate an original file from an MP4 video.
     Decode {
-        /// The video, or a link to it on YouTube. For a file in several
+        /// The video, or a link to it on YouTube, Odysee, Rumble, VK Video,
+        /// Rutube, Bilibili or Niconico. For a file in several
         /// videos: one of them when they are in the same folder and kept their
         /// names, or all of them in any order, or a folder with videos.
         #[arg(required = true, value_name = "INPUT")]
@@ -256,6 +281,11 @@ enum Operation {
         /// Restore the original filename in the specified directory (or the output's parent).
         #[arg(long)]
         restore_name: bool,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
         /// Override resolution detection (requires --height).
         #[arg(long, requires = "height")]
         width: Option<usize>,
@@ -270,16 +300,21 @@ enum Operation {
     /// they get a drive letter, elsewhere a folder. They are unpacked in the
     /// cache folder in the meantime, and removed afterwards.
     Open {
-        /// The video or its link on YouTube, or all videos of a file in
+        /// The video or its link on a website, or all videos of a file in
         /// several videos.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         #[command(flatten)]
         password: Password,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
     },
     /// Check that a video can be restored, without writing the file.
     Verify {
-        /// The video or its link on YouTube, or several.
+        /// The video or its link on a website, or several.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         /// Also compare every byte with this file or folder.
@@ -287,6 +322,11 @@ enum Operation {
         original: Option<PathBuf>,
         #[command(flatten)]
         password: Password,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
     },
     /// Show what a video contains, and whether it has a password.
     Info {
@@ -332,12 +372,21 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
-    /// Upload videos that are ready to YouTube, and give their links. Only
-    /// videos made with --online survive that.
+    /// Upload videos that are ready to YouTube or Odysee, and give their links.
+    /// Only videos made with --online survive YouTube.
     Upload {
         #[arg(required = true, value_name = "VIDEO")]
         videos: Vec<PathBuf>,
-        /// Who can see them.
+        /// Where they go: youtube or odysee.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WEBSITE",
+            default_value = "youtube",
+            hide_possible_values = true
+        )]
+        to: Site,
+        /// Who can see them. Odysee has no private videos.
         #[arg(long, value_enum, value_name = "WHO", default_value_t)]
         privacy: youtube::Privacy,
     },
@@ -345,6 +394,11 @@ enum Operation {
     Youtube {
         #[command(subcommand)]
         action: Account,
+    },
+    /// Connect your Odysee account, which --odysee and upload --to odysee need.
+    Odysee {
+        #[command(subcommand)]
+        action: OdyseeAccount,
     },
     /// Check whether every GPU can encode, and offer to install the driver it needs.
     Drivers,
@@ -374,6 +428,25 @@ enum Account {
     /// Forget the account, here and at Google.
     Disconnect,
     /// Tell whether an account is connected and still works.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum OdyseeAccount {
+    /// Log in with a link that Odysee sends you by email. file2video never
+    /// sees your password.
+    Connect {
+        /// The email address of your account; otherwise file2video asks.
+        #[arg(long, value_name = "ADDRESS")]
+        email: Option<String>,
+        /// The channel for your videos, when you have several. Without
+        /// --email, this changes it for the account that is connected.
+        #[arg(long, value_name = "NAME")]
+        channel: Option<String>,
+    },
+    /// Forget the account, here and at Odysee.
+    Disconnect,
+    /// Tell whether an account is connected, and which channel gets the videos.
     Status,
 }
 
@@ -476,6 +549,9 @@ struct Encoding {
     block_size: Option<usize>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=60))]
     fps: Option<u8>,
+    /// The website that the video is for, when that is known.
+    #[arg(skip)]
+    site: Option<Site>,
     /// Use a smaller-output profile (can reduce recovery margin).
     #[arg(long, value_enum)]
     compress: Option<Profile>,
@@ -538,9 +614,11 @@ impl Encoding {
         self.photos.or(config.photos).unwrap_or(true)
     }
 
-    /// Whether nobody chose a size for the video.
-    fn any_size(&self, config: &Config) -> bool {
-        self.width.or(config.width).is_none() && self.height.or(config.height).is_none()
+    /// The shortest side of the largest pictures that a long video for
+    /// websites may get. `None` when somebody chose a size.
+    fn largest(&self, config: &Config) -> Option<usize> {
+        let free = self.width.or(config.width).is_none() && self.height.or(config.height).is_none();
+        free.then(|| self.site.map_or(online::LARGEST, |site| site.about().side))
     }
 
     /// What to optimise for: an explicit flag wins over the config file.
@@ -1165,8 +1243,8 @@ fn encode_online(
     let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
     header.words = layout.words;
-    if options.any_size(config) {
-        header.shorten(fps);
+    if let Some(side) = options.largest(config) {
+        header.shorten(fps, side);
     }
     header.check()?;
     let (width, height) = (header.width, header.height);
@@ -1223,9 +1301,13 @@ fn encode_online(
             video::human_duration(frames.div_ceil(u64::from(fps)))
         );
     }
-    if frames.div_ceil(u64::from(fps)) > online::LONGEST {
+    let site = options.site.unwrap_or(Site::YouTube);
+    let longest = site.about().longest;
+    if frames.div_ceil(u64::from(fps)) > longest {
         eprintln!(
-            "Warning: YouTube accepts videos of at most 12 hours. Use --split youtube, or leave out --online if no website has to compress this video: that is far smaller and faster."
+            "Warning: {} accepts videos of at most {}. Use --split {site}, or leave out --online if no website has to compress this video: that is far smaller and faster.",
+            site.name(),
+            video::human_duration(longest)
         );
     }
     show_output(
@@ -3429,11 +3511,14 @@ fn files(cli: &Cli) -> Vec<&Path> {
             password,
             ..
         } => (inputs, Some(output), None, Some(password)),
-        Operation::Open { inputs, password } => (inputs, None, None, Some(password)),
+        Operation::Open {
+            inputs, password, ..
+        } => (inputs, None, None, Some(password)),
         Operation::Verify {
             inputs,
             original,
             password,
+            ..
         } => (inputs, None, original.as_ref(), Some(password)),
         Operation::Info { input, password }
         | Operation::View {
@@ -3450,7 +3535,7 @@ fn files(cli: &Cli) -> Vec<&Path> {
             Account::Connect { client } => (client.as_slice(), None, None, None),
             _ => (&[], None, None, None),
         },
-        Operation::Drivers => (&[], None, None, None),
+        Operation::Odysee { .. } | Operation::Drivers => (&[], None, None, None),
     };
     [
         output,
@@ -3590,16 +3675,58 @@ fn run(mut cli: Cli) -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
     match &mut cli.command {
         Operation::Encode {
-            youtube: Some(_),
+            youtube,
+            odysee,
+            site,
             online,
             split,
+            settings,
+            stealth_block,
+            stealth_dense,
+            stealth_gaps,
             ..
         } => {
-            // YouTube destroys all others, and refuses long ones.
-            *online = true;
-            split.get_or_insert(Split::YouTube);
+            let chosen = if youtube.is_some() {
+                Some(Site::YouTube)
+            } else {
+                odysee.map(|_| Site::Odysee).or(*site)
+            };
+            if let Some(site) = chosen {
+                // Most websites destroy all others, and all refuse long or
+                // large ones.
+                if !site.keeps() {
+                    ensure!(
+                        stealth_block.is_none()
+                            && !*stealth_dense
+                            && !*stealth_gaps
+                            && settings.chroma != Some(true)
+                            && settings.intra != Some(true),
+                        "{} compresses every video again, and only --online survives that; leave out --stealth-block, --stealth-dense, --stealth-gaps, --chroma and --intra",
+                        site.name()
+                    );
+                    *online = true;
+                }
+                split.get_or_insert(Split::Site(site));
+            }
+            settings.site = chosen.or(match split {
+                Some(Split::Site(site)) => Some(*site),
+                _ => None,
+            });
         }
-        Operation::Upload { videos, privacy } => return upload(videos, *privacy),
+        Operation::Upload {
+            videos,
+            to,
+            privacy,
+        } => return upload(videos, *to, *privacy),
+        Operation::Odysee { action } => {
+            return match action {
+                OdyseeAccount::Connect { email, channel } => {
+                    odysee::account::connect(email.as_deref(), channel.as_deref())
+                }
+                OdyseeAccount::Disconnect => odysee::account::disconnect(),
+                OdyseeAccount::Status => odysee::account::status(),
+            };
+        }
         Operation::Youtube { action } => {
             return match action {
                 Account::Connect { client } => youtube::account::connect(client.as_deref()),
@@ -3621,7 +3748,31 @@ fn run(mut cli: Cli) -> Result<()> {
 }
 
 /// Uploads videos that are ready.
-fn upload(videos: &[PathBuf], privacy: youtube::Privacy) -> Result<()> {
+fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()> {
+    if to == Site::Odysee {
+        let visible = match privacy {
+            youtube::Privacy::Unlisted => odysee::Visible::Unlisted,
+            youtube::Privacy::Public => odysee::Visible::Public,
+            youtube::Privacy::Private => {
+                bail!("Odysee has no private videos; choose unlisted, and use a password")
+            }
+        };
+        for video in videos {
+            file_size(video)?;
+        }
+        let paths: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
+        odysee::upload(&paths, visible)?;
+        for video in videos {
+            worker::send("done", &[&video.display()]);
+        }
+        return Ok(());
+    }
+    ensure!(
+        to == Site::YouTube,
+        "file2video cannot upload to {} by itself; do that at {}",
+        to.name(),
+        to.about().page
+    );
     for video in videos {
         file_size(video)?;
         ensure!(
@@ -3641,20 +3792,30 @@ fn upload(videos: &[PathBuf], privacy: youtube::Privacy) -> Result<()> {
     Ok(())
 }
 
-/// Gets the videos on YouTube that somebody gave the link of.
-fn download_links(cli: &mut Cli) -> Result<Option<youtube::fetch::Downloads>> {
-    let is_link = |input: &PathBuf| input.to_str().is_some_and(youtube::is_address);
-    let (inputs, folder) = match &mut cli.command {
+/// Gets the videos that somebody gave the link of.
+fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
+    let is_link = |input: &PathBuf| input.to_str().is_some_and(sites::is_address);
+    let (inputs, folder, login) = match &mut cli.command {
         // On the disk with room for what comes out of it.
-        Operation::Decode { inputs, output, .. } => {
+        Operation::Decode {
+            inputs,
+            output,
+            login_from,
+            ..
+        } => {
             let folder = if output.is_dir() {
                 output.as_path()
             } else {
                 parent(output)
             };
-            (inputs, Some(folder.to_owned()))
+            (inputs, Some(folder.to_owned()), *login_from)
         }
-        Operation::Open { inputs, .. } | Operation::Verify { inputs, .. } => (inputs, None),
+        Operation::Open {
+            inputs, login_from, ..
+        }
+        | Operation::Verify {
+            inputs, login_from, ..
+        } => (inputs, None, *login_from),
         _ => return Ok(None),
     };
     if !inputs.iter().any(is_link) {
@@ -3662,9 +3823,9 @@ fn download_links(cli: &mut Cli) -> Result<Option<youtube::fetch::Downloads>> {
     }
     let folder = match folder {
         Some(folder) => folder,
-        None => youtube::fetch::waiting_room()?,
+        None => fetch::waiting_room()?,
     };
-    youtube::fetch::Downloads::get(inputs, &folder, !cli.no_download)
+    fetch::Downloads::get(inputs, &folder, !cli.no_download, login)
 }
 
 /// Does what somebody asked.
@@ -3732,9 +3893,14 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             verify,
             add,
             youtube,
+            odysee,
+            site,
             preview,
         } => {
             // Before work that would be for nothing.
+            if odysee.is_some() {
+                odysee::check()?;
+            }
             let uploads = youtube.map(youtube::Uploads::start).transpose()?;
             let stealth = stealth
                 .map(|path| scenery::background(&tools, path))
@@ -3775,7 +3941,13 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                         video::size_text(package.size)
                     );
                 }
-                job.all(source, &output, split, missing, verify, uploads)?;
+                let videos = job.all(source, &output, split, missing, verify, uploads)?;
+                if let Some(visible) = odysee {
+                    let paths: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
+                    odysee::upload(&paths, visible)?;
+                } else if let Some(site) = site {
+                    explain_upload(site, &videos);
+                }
             }
         }
         Operation::Decode {
@@ -3787,6 +3959,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             width,
             height,
             block_size,
+            login_from: _,
         } => {
             let job = Restoring {
                 password: &password,
@@ -3805,7 +3978,9 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job, true)?;
         }
-        Operation::Open { inputs, password } => {
+        Operation::Open {
+            inputs, password, ..
+        } => {
             ensure!(
                 !report::active(),
                 "--json does not go together with open, which waits until you close it"
@@ -3837,6 +4012,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             inputs,
             original,
             password,
+            login_from: _,
         } => {
             let package = original
                 .as_ref()
@@ -3974,7 +4150,10 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             play::play(&tools, &input, &video, from, wide)?;
             worker::send("done", &[&input.display()]);
         }
-        Operation::Drivers | Operation::Upload { .. } | Operation::Youtube { .. } => {
+        Operation::Drivers
+        | Operation::Upload { .. }
+        | Operation::Youtube { .. }
+        | Operation::Odysee { .. } => {
             unreachable!("handled above")
         }
         Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,
@@ -3985,6 +4164,24 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
         } => benchmark(&tools, input, size, settings, &ctx)?,
     }
     Ok(())
+}
+
+/// Says where somebody uploads the videos that are ready.
+fn explain_upload(site: Site, videos: &[PathBuf]) {
+    let about = site.about();
+    for video in videos {
+        let size = fs::metadata(video).map_or(0, |file| file.len());
+        if size > about.largest {
+            eprintln!(
+                "Warning: {} has {}, and {} accepts {}. Give a smaller size with --split.",
+                video.display(),
+                video::size_text(size),
+                about.name,
+                video::size_text(about.largest)
+            );
+        }
+    }
+    eprintln!("Upload to {}: {}\n{}", about.name, about.page, about.note);
 }
 
 /// How to make the videos of a file.
@@ -4020,26 +4217,35 @@ impl Making<'_> {
 
     /// The largest part of a file that may go into one video.
     fn part_size(&self, split: Split) -> Result<u64> {
-        // A little less than YouTube accepts.
-        const SECONDS: u64 = online::LONGEST - 600;
-        match split {
-            Split::Size(size) => Ok(size),
-            Split::YouTube => {
-                ensure!(
-                    self.online,
-                    "--split youtube only works with --online; YouTube destroys the data in other videos"
-                );
-                let config = self.ctx.config;
-                let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
-                header.check()?;
-                let room = header.room(fps, self.settings.any_size(config), SECONDS);
-                ensure!(room > 0, "nothing fits in a video with these settings");
-                Ok(room)
-            }
+        let site = match split {
+            Split::Size(size) => return Ok(size),
+            Split::Site(site) => site,
+        };
+        let about = site.about();
+        ensure!(
+            self.online || site.keeps(),
+            "--split {site} only works with --online; {} destroys the data in other videos",
+            about.name
+        );
+        let config = self.ctx.config;
+        if !self.online {
+            let growth = match self.layer {
+                None => 1.1,
+                Some(layer) if layer.dense => 1.4,
+                Some(_) => 5.0,
+            };
+            return Ok((about.largest as f64 / growth) as u64);
         }
+        let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
+        header.check()?;
+        let h264 = self.settings.h264.or(config.h264) == Some(true);
+        let room = header.room_on(site, fps, self.settings.largest(config), h264);
+        ensure!(room > 0, "nothing fits in a video with these settings");
+        Ok(room)
     }
 
-    /// Makes all videos of a file. Videos that an earlier job finished stay.
+    /// Makes all videos of a file, and tells which ones are here. Videos that an
+    /// earlier job finished stay.
     fn all(
         &self,
         source: Source,
@@ -4048,7 +4254,7 @@ impl Making<'_> {
         missing: Option<parts::Missing>,
         verify: bool,
         uploads: Option<youtube::Uploads>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         report::set("input", source.total()?);
         let split = split
             .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
@@ -4198,7 +4404,10 @@ impl Making<'_> {
             gone.join(", ")
         );
         worker::check()?;
-        plan.finish()
+        let videos = (0..count).map(|index| plan.path(index));
+        let videos = videos.filter(|path| path.exists()).collect();
+        plan.finish()?;
+        Ok(videos)
     }
 
     /// Adds a video to the JSON answer.

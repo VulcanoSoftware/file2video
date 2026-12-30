@@ -8,8 +8,10 @@
 use crate::crypto::{self, Kdf};
 use crate::format::{MAX_PARTS, Part};
 use crate::payload::Source;
+use crate::sites::Site;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
@@ -23,8 +25,8 @@ use tempfile::NamedTempFile;
 /// How much of the file goes into every video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
-    /// As much as YouTube accepts in one video.
-    YouTube,
+    /// As much as this website accepts in one video.
+    Site(Site),
     Size(u64),
 }
 
@@ -151,10 +153,10 @@ impl FromStr for Split {
     type Err = String;
 
     fn from_str(text: &str) -> std::result::Result<Self, String> {
-        let text = text.trim().to_ascii_uppercase();
-        if text == "YOUTUBE" {
-            return Ok(Self::YouTube);
+        if let Ok(site) = Site::from_str(text.trim(), true) {
+            return Ok(Self::Site(site));
         }
+        let text = text.trim().to_ascii_uppercase();
         let digits = text.trim_end_matches(|letter: char| letter.is_ascii_alphabetic());
         let unit = text[digits.len()..].trim_end_matches('B');
         let factor = match unit {
@@ -169,14 +171,18 @@ impl FromStr for Split {
             .and_then(|(factor, number)| number.checked_mul(factor))
             .filter(|&size| size >= 1024)
             .map(Self::Size)
-            .ok_or_else(|| "give a size such as 500MB or 4GB (at least 1KB), or youtube".to_owned())
+            .ok_or_else(|| {
+                "give a size such as 500MB or 4GB (at least 1KB), or a website such as youtube"
+                    .to_owned()
+            })
     }
 }
 
 impl Display for Split {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let Self::Size(size) = self else {
-            return f.write_str("youtube");
+        let size = match self {
+            Self::Site(site) => return site.fmt(f),
+            Self::Size(size) => size,
         };
         match UNITS.iter().find(|(_, unit)| size.is_multiple_of(*unit)) {
             Some((name, unit)) => write!(f, "{}{name}", size / unit),
@@ -1006,7 +1012,8 @@ mod tests {
     #[test]
     fn sizes_are_read_and_written() {
         for (text, split, again) in [
-            ("youtube", Split::YouTube, "youtube"),
+            ("youtube", Split::Site(Site::YouTube), "youtube"),
+            (" Rumble", Split::Site(Site::Rumble), "rumble"),
             ("2GB", Split::Size(2 << 30), "2GB"),
             ("1500 mb", Split::Size(1500 << 20), "1500MB"),
             ("4g", Split::Size(4 << 30), "4GB"),

@@ -6,7 +6,7 @@
 //! those go one by one.
 
 use super::job::{Job, Outcome, Stage};
-use super::{App, Create, Finished, ON_YOUTUBE, Style, Task, accent, card, explain, hint, name_of};
+use super::{App, Create, Finished, Style, Task, accent, card, explain, hint, name_of};
 use super::{numbers, stage_text};
 use crate::worker::Phase;
 use crate::{download, same_file, space};
@@ -265,6 +265,7 @@ impl App {
     }
 
     pub fn show_sides(&self, ui: &mut egui::Ui) {
+        let on_site = super::uploading(self.uploads_to());
         if self.sides.is_empty() {
             return;
         }
@@ -286,7 +287,7 @@ impl App {
                 let doing = match side.job.phase() {
                     Phase::Make => "",
                     Phase::Check => "Reading it back  -  ",
-                    Phase::Upload => "Uploading to YouTube  -  ",
+                    Phase::Upload => &format!("{on_site}  -  "),
                 };
                 hint(ui, &format!("{doing}{text}"));
                 ui.push_id(name, |ui| {
@@ -298,7 +299,7 @@ impl App {
                         };
                         numbers(ui, work, over);
                         if let Some(tube) = side.job.tube() {
-                            ui.strong(ON_YOUTUBE);
+                            ui.strong(&on_site);
                             numbers(ui, &tube.work, false);
                         }
                     });

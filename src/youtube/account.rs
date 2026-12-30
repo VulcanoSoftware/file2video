@@ -90,7 +90,7 @@ pub fn project(path: Option<&Path>) -> Option<String> {
 }
 
 fn file() -> PathBuf {
-    super::folder().join("youtube.json")
+    crate::download::settings_dir().join("youtube.json")
 }
 
 /// Whether an account was connected. It may have expired in the meantime.
@@ -105,7 +105,7 @@ pub fn is_current(connection: Option<&str>) -> bool {
 
 /// Writes down who the program is, and the permission if there is one.
 fn save(client: &Client, account: Option<&Account>) -> Result<()> {
-    let folder = super::folder();
+    let folder = crate::download::settings_dir();
     let save = || -> Result<()> {
         crate::download::make_folder(&folder)?;
         // On Linux and macOS nobody else can read a temporary file, and on
@@ -271,7 +271,7 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
     );
     crate::details::step("Log in with Google, in the browser that opens");
     worker::send("page", &[&address]);
-    let shown = super::show_page(&address);
+    let shown = crate::web::show_page(&address);
     eprintln!(
         "{} this page, on this computer:\n\n{address}\n",
         if shown {

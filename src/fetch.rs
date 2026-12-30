@@ -1,12 +1,12 @@
 //! Getting a video from a link, without an account.
 //!
-//! YouTube has no official way for that. yt-dlp follows every change of
-//! YouTube, so this uses its newest version, and downloads it when it is
-//! needed. It needs Deno, which runs a script of YouTube.
+//! Most websites have no official way for that. yt-dlp follows every change of
+//! all of them, so this uses its newest version, and downloads it when it is
+//! needed. For YouTube it needs Deno, which runs a script of YouTube.
 
-use super::{link, video_id, web};
 use crate::download::{cache_dir, executable, make_folder};
-use crate::{details, worker};
+use crate::sites::{self, Browser, Link, Site};
+use crate::{details, web, worker};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -171,7 +171,7 @@ fn update_yt_dlp(folder: &Path, now: bool) -> Result<PathBuf> {
         std::io::copy(&mut file, &mut sum).is_ok() && hex(sum) == hash
     });
     if !same {
-        eprintln!("Downloading yt-dlp, which gets videos from YouTube...");
+        eprintln!("Downloading yt-dlp, which gets videos from websites...");
         install(
             download(&format!("{YT_DLP}/{name}"), &hash, folder)?,
             &place,
@@ -201,21 +201,23 @@ fn get_deno(folder: &Path) -> Result<PathBuf> {
     Ok(place)
 }
 
-/// The programs that get videos from YouTube.
+/// The programs that get videos.
 struct Tools {
     yt_dlp: PathBuf,
     /// What yt-dlp should use for the script of YouTube.
-    script: String,
+    script: Option<String>,
 }
 
 impl Tools {
-    fn find(may_download: bool, now: bool) -> Result<Self> {
+    /// Only YouTube needs Deno. `now` also looks for a new yt-dlp when it is
+    /// recent.
+    fn find(may_download: bool, now: bool, youtube: bool) -> Result<Self> {
         let folder = tools();
         // One that somebody chose, for example in a test.
         if let Some(yt_dlp) = std::env::var_os("FILE2VIDEO_YT_DLP") {
             return Ok(Self {
                 yt_dlp: yt_dlp.into(),
-                script: "node".into(),
+                script: youtube.then(|| "node".into()),
             });
         }
         let known = |name: &str| {
@@ -226,12 +228,13 @@ impl Tools {
         if !may_download {
             return Ok(Self {
                 yt_dlp: known("yt-dlp").context(
-                    "getting a video from YouTube needs yt-dlp; leave out --no-download, or install it",
+                    "getting a video from a link needs yt-dlp; leave out --no-download, or install it",
                 )?,
-                script: known("deno").map_or("node".into(), |deno| script(&deno)),
+                script: youtube
+                    .then(|| known("deno").map_or("node".into(), |deno| script(&deno))),
             });
         }
-        details::step("Getting yt-dlp, which downloads from YouTube");
+        details::step("Getting yt-dlp, which downloads videos");
         make_folder(&folder)?;
         let yt_dlp = match update_yt_dlp(&folder, now) {
             Ok(path) => path,
@@ -244,6 +247,12 @@ impl Tools {
                 old
             }
         };
+        if !youtube {
+            return Ok(Self {
+                yt_dlp,
+                script: None,
+            });
+        }
         let deno = get_deno(&folder);
         worker::check()?;
         let script = match deno {
@@ -253,7 +262,10 @@ impl Tools {
                 known("deno").map_or("node".into(), |deno| script(&deno))
             }
         };
-        Ok(Self { yt_dlp, script })
+        Ok(Self {
+            yt_dlp,
+            script: Some(script),
+        })
     }
 }
 
@@ -263,19 +275,24 @@ fn script(deno: &Path) -> String {
 
 /// Videos that were downloaded for this job.
 pub struct Downloads {
-    files: Vec<PathBuf>,
+    files: Vec<(Site, PathBuf)>,
 }
 
 impl Downloads {
     /// Replaces every link by a video in `folder`. That video stays when the
     /// job fails, because getting it can take hours.
-    pub fn get(inputs: &mut [PathBuf], folder: &Path, may_download: bool) -> Result<Option<Self>> {
+    pub fn get(
+        inputs: &mut [PathBuf],
+        folder: &Path,
+        may_download: bool,
+        login: Option<Browser>,
+    ) -> Result<Option<Self>> {
         let links = inputs
             .iter_mut()
-            .filter(|input| input.to_str().is_some_and(super::is_address));
+            .filter(|input| input.to_str().is_some_and(sites::is_address));
         // Before the work.
         let mut links = links
-            .map(|input| Ok((video_id(input.to_str().unwrap_or_default())?, input)))
+            .map(|input| Ok((Link::parse(input.to_str().unwrap_or_default())?, input)))
             .collect::<Result<Vec<_>>>()?;
         if links.is_empty() {
             return Ok(None);
@@ -285,33 +302,35 @@ impl Downloads {
             "the folder {} does not exist",
             folder.display()
         );
-        let mut tools = Tools::find(may_download, false)?;
-        let mut files: Vec<PathBuf> = Vec::new();
+        let youtube = links.iter().any(|(link, _)| link.site == Site::YouTube);
+        let mut tools = Tools::find(may_download, false, youtube)?;
+        let mut files: Vec<(Site, PathBuf)> = Vec::new();
         let count = links.len();
-        for (index, (id, input)) in links.iter_mut().enumerate() {
+        for (index, (link, input)) in links.iter_mut().enumerate() {
             let number = match count {
                 1 => String::new(),
                 _ => format!(" {} of {count}", index + 1),
             };
-            details::step(&format!("Downloading video{number} from YouTube"));
-            eprintln!("Downloading video{number} from {}...", link(id));
-            let found = match get(&tools, id, folder) {
+            let site = link.site.name();
+            details::step(&format!("Downloading video{number} from {site}"));
+            eprintln!("Downloading video{number} from {}...", link.address);
+            let found = match get(&tools, link, folder, login) {
                 Ok(found) => found,
                 Err(Failure::Final(error)) => return Err(error),
                 Err(Failure::Other(error)) => {
                     if !may_download {
                         return Err(error);
                     }
-                    // YouTube often changes something, and then there is a new
+                    // Websites often change something, and then there is a new
                     // yt-dlp soon.
                     eprintln!("{error:#}\nTrying again with the newest yt-dlp...");
-                    tools = Tools::find(may_download, true)?;
-                    get(&tools, id, folder).map_err(Failure::into_error)?
+                    tools = Tools::find(may_download, true, youtube)?;
+                    get(&tools, link, folder, login).map_err(Failure::into_error)?
                 }
             };
             **input = found.clone();
-            if !files.contains(&found) {
-                files.push(found);
+            if !files.iter().any(|(_, file)| *file == found) {
+                files.push((link.site, found));
             }
         }
         Ok(Some(Self { files }))
@@ -319,7 +338,7 @@ impl Downloads {
 
     /// Everything worked, so the videos can go.
     pub fn remove(self) {
-        for file in self.files {
+        for (_, file) in self.files {
             if let Err(error) = fs::remove_file(&file) {
                 eprintln!("Warning: could not remove {}: {error}", file.display());
             }
@@ -328,9 +347,24 @@ impl Downloads {
 
     /// Says what somebody can do after a problem.
     pub fn explain(&self) {
-        for file in &self.files {
+        for (site, file) in &self.files {
+            let name = site.name();
+            let advice = if site.keeps() {
+                format!(
+                    "{name} gives back the video as it was, but not always at once: then it is a smaller version, which only a video for websites survives."
+                )
+            } else {
+                format!(
+                    "If {name} is still working on a new video, it only has small versions of it: wait until the quality of the original can be chosen on {name}, and try again.{}",
+                    match site.knows_visitors() {
+                        true =>
+                            " It may also only show the full quality to people who are logged in: see --login-from.",
+                        false => "",
+                    }
+                )
+            };
             eprintln!(
-                "The downloaded video stays in {}, so that another try is quick. If YouTube is still working on a new video, it only has small versions of it: wait until the quality of the original can be chosen on YouTube, and try again.",
+                "The downloaded video stays in {}, so that another try is quick. {advice}",
                 file.display()
             );
         }
@@ -356,7 +390,7 @@ const PROGRESS: &str = "@progress ";
 const READY: &str = "@ready ";
 
 /// What yt-dlp has to do for this video.
-fn arguments(tools: &Tools, id: &str) -> Vec<String> {
+fn arguments(tools: &Tools, link: &Link, login: Option<Browser>) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--ignore-config",
         "--no-playlist",
@@ -368,14 +402,20 @@ fn arguments(tools: &Tools, id: &str) -> Vec<String> {
         "--retries=20",
         "--fragment-retries=20",
         "--concurrent-fragments=4",
-        // Only the pictures matter. A video in VP9 came back from YouTube
+        // What was uploaded, if the website gives that: Odysee does. Otherwise
+        // only the pictures matter. A video in VP9 came back from YouTube
         // without a single error, so that goes before others of the same size.
-        "--format=bv/b",
+        "--format=original/bv/b",
         "--format-sort=res,fps,vcodec:vp9",
     ]
     .map(str::to_owned)
     .into();
-    arguments.push(format!("--js-runtimes={}", tools.script));
+    if let Some(script) = tools.script.as_ref().filter(|_| link.site == Site::YouTube) {
+        arguments.push(format!("--js-runtimes={script}"));
+    }
+    if let Some(browser) = login {
+        arguments.push(format!("--cookies-from-browser={browser}"));
+    }
     arguments.push(format!(
         "--progress-template=download:{PROGRESS}%(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
     ));
@@ -386,7 +426,7 @@ fn arguments(tools: &Tools, id: &str) -> Vec<String> {
     // small one does not use it again.
     arguments.push("--output=file2video-%(id)s-%(height)sp-%(format_id)s.%(ext)s".into());
     arguments.push("--".into());
-    arguments.push(link(id));
+    arguments.push(link.address.clone());
     arguments
 }
 
@@ -409,10 +449,16 @@ fn stop(child: &mut Child) {
 }
 
 /// Downloads one video.
-fn get(tools: &Tools, id: &str, folder: &Path) -> std::result::Result<PathBuf, Failure> {
+fn get(
+    tools: &Tools,
+    link: &Link,
+    folder: &Path,
+    login: Option<Browser>,
+) -> std::result::Result<PathBuf, Failure> {
+    let site = link.site.name();
     let mut command = Command::new(&tools.yt_dlp);
     command
-        .args(arguments(tools, id))
+        .args(arguments(tools, link, login))
         .current_dir(folder)
         // Names can have any letter, also on Windows.
         .env("PYTHONIOENCODING", "utf-8")
@@ -490,11 +536,14 @@ fn get(tools: &Tools, id: &str, folder: &Path) -> std::result::Result<PathBuf, F
     {
         let file = folder.join(file);
         if file.is_file() {
-            eprintln!("YouTube gave a video of {size} ({codec}).");
+            // Not every website tells.
+            let about = format!("{size} ({codec})").replace("NAxNA", "an unknown size");
+            let about = about.replace(" (NA)", "");
+            eprintln!("{site} gave a video of {about}.");
             return Ok(file);
         }
     }
-    Err(problem(&said))
+    Err(problem(&said, link.site))
 }
 
 /// The bytes that are here, and all of them.
@@ -508,7 +557,8 @@ fn progress(line: &str) -> Option<(u64, u64)> {
 }
 
 /// What went wrong, from the messages of yt-dlp.
-fn problem(said: &[String]) -> Failure {
+fn problem(said: &[String], site: Site) -> Failure {
+    let name = site.name();
     let error = said
         .iter()
         .rev()
@@ -518,17 +568,30 @@ fn problem(said: &[String]) -> Failure {
     let has = |text: &str| error.contains(text);
     if has("Private video") {
         return Failure::Final(anyhow::anyhow!(
-            "this video is private, so YouTube only gives it to its owner; make it unlisted in YouTube Studio, or download it there yourself and choose the file"
+            "this video is private, so {name} only gives it to its owner; make it unlisted on {name}, or download it there yourself and choose the file"
         ));
     }
     if has("Video unavailable") || has("has been removed") {
         return Failure::Final(anyhow::anyhow!(
-            "this video is not on YouTube, or not any more ({error})"
+            "this video is not on {name}, or not any more ({error})"
+        ));
+    }
+    if has("cookies from") || has("cookies database") || has("DPAPI") {
+        return Failure::Final(anyhow::anyhow!(
+            "could not use the login of that browser; it works best with Firefox, or close the browser first ({error})"
+        ));
+    }
+    // YouTube also says "Sign in", when it only wants to see no robots.
+    if site.knows_visitors()
+        && (has("logged in") || has("log in") || has("login") || has("authentic"))
+    {
+        return Failure::Final(anyhow::anyhow!(
+            "{name} only gives this video to people who are logged in; log in there with your browser, and choose that browser here (--login-from firefox, for example) ({error})"
         ));
     }
     if has("confirm you") && has("not a bot") {
         return Failure::Other(anyhow::anyhow!(
-            "YouTube wants to be sure that you are a person, and does not give the video to a program now; try again later, or download it yourself and choose the file"
+            "{name} wants to be sure that you are a person, and does not give the video to a program now; try again later, or download it yourself and choose the file"
         ));
     }
     Failure::Other(anyhow::anyhow!("could not download the video: {error}"))
@@ -576,22 +639,47 @@ mod tests {
 
     #[test]
     fn some_problems_need_no_other_version() {
-        let said = |text: &str| problem(&["WARNING: x".into(), text.to_owned()]);
+        let from = |site, text: &str| problem(&["WARNING: x".into(), text.to_owned()], site);
+        let said = |text: &str| from(Site::YouTube, text);
         let private = said("ERROR: [youtube] abc: Private video. Sign in if");
         assert!(matches!(private, Failure::Final(_)));
         let other = said("ERROR: unable to download video data: HTTP Error 403: Forbidden");
         assert!(matches!(other, Failure::Other(_)));
         assert!(other.into_error().to_string().contains("403"));
+        let login = "ERROR: [niconico] sm1: Login is required to access this";
+        let login = "ERROR: Use --cookies for the authentication. ".to_owned() + login;
+        let login = from(Site::Niconico, &login);
+        assert!(matches!(&login, Failure::Final(_)));
+        let text = login.into_error().to_string();
+        assert!(text.contains("Niconico only gives"), "{text}");
     }
 
     #[test]
     fn a_link_cannot_become_an_option() {
         let tools = Tools {
             yt_dlp: "yt-dlp".into(),
-            script: "node".into(),
+            script: Some("node".into()),
         };
-        let arguments = arguments(&tools, "-----------");
+        let link = Link::parse("https://youtu.be/-----------").unwrap();
+        let arguments = arguments(&tools, &link, None);
         assert_eq!(arguments[arguments.len() - 2], "--");
         assert!(arguments[arguments.len() - 1].starts_with("https://"));
+    }
+
+    #[test]
+    fn only_youtube_needs_a_script_and_only_a_choice_uses_a_login() {
+        let tools = Tools {
+            yt_dlp: "yt-dlp".into(),
+            script: Some("node".into()),
+        };
+        let asked = |link: &str, login| {
+            let arguments = arguments(&tools, &Link::parse(link).unwrap(), login);
+            let has = |start: &str| arguments.iter().any(|text| text.starts_with(start));
+            (has("--js-runtimes"), has("--cookies-from-browser=firefox"))
+        };
+        assert_eq!(asked("https://youtu.be/abcdefghijk", None), (true, false));
+        let link = "https://nico.ms/sm9";
+        assert_eq!(asked(link, None), (false, false));
+        assert_eq!(asked(link, Some(Browser::Firefox)), (false, true));
     }
 }

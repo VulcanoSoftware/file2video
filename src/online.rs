@@ -26,6 +26,7 @@ use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, 
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
 use crate::sections::{Ordered, Section, Signals};
+use crate::sites::Site;
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Process, Progress, Take, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
@@ -77,6 +78,8 @@ pub const FPS: u8 = 30;
 /// 2160p. The sound and the background then take fewer bytes as well, but
 /// the largest sizes have to be downloaded in one of those.
 const LONG: [u64; 2] = [600, 3600];
+/// The shortest side of the largest pictures.
+pub const LARGEST: usize = 2160;
 /// The longest video that YouTube accepts, in seconds.
 pub const LONGEST: u64 = 12 * 3600;
 /// The quality of the sound, which websites encode again as well.
@@ -109,6 +112,17 @@ pub fn checksum(data: &[u8]) -> u32 {
             sum >> 1 ^ (0xedb8_8320 & (sum & 1).wrapping_neg())
         })
     })
+}
+
+/// About how much larger a video is than what is in it.
+pub fn growth(plain: bool, h264: bool) -> f64 {
+    match (plain, h264) {
+        (true, false) => 2.4,
+        (true, true) => 4.8,
+        (false, false) => 4.0,
+        // The most that was measured.
+        (false, true) => 28.0,
+    }
 }
 
 impl Header {
@@ -216,10 +230,10 @@ impl Header {
         format::ECC_SIZE as u64 + self.stream_bytes()
     }
 
-    /// Makes the pictures larger until the video is not `LONG`, or they have
-    /// the largest size.
-    pub fn shorten(&mut self, fps: u8) {
-        for side in SIDES {
+    /// Makes the pictures larger until the video is not `LONG`, or their
+    /// shortest side is `largest`.
+    pub fn shorten(&mut self, fps: u8, largest: usize) {
+        for side in SIDES.into_iter().filter(|&side| side <= largest) {
             let long = LONG[usize::from(side > 1080)] * u64::from(fps);
             if self.frames() > long && side > self.width.min(self.height) {
                 (self.width, self.height) = scaled(self.width, self.height, side);
@@ -227,12 +241,22 @@ impl Header {
         }
     }
 
+    /// How many bytes of a file fit in a video that this website accepts.
+    pub fn room_on(self, site: Site, fps: u8, largest: Option<usize>, h264: bool) -> u64 {
+        let about = site.about();
+        // A little less than what is allowed.
+        let seconds = about.longest.min(LONGEST) - 600;
+        let grown = growth(self.plain, h264) * 1.25;
+        let bytes = (about.largest as f64 / grown) as u64;
+        self.room(fps, largest, seconds).min(bytes)
+    }
+
     /// How many bytes of a file certainly fit in a video of `seconds`.
-    pub fn room(mut self, fps: u8, any_size: bool, seconds: u64) -> u64 {
+    pub fn room(mut self, fps: u8, largest: Option<usize>, seconds: u64) -> u64 {
         // A video this long gets the largest pictures.
         self.words = u32::MAX;
-        if any_size {
-            self.shorten(fps);
+        if let Some(largest) = largest {
+            self.shorten(fps, largest);
         }
         let pictures = seconds * u64::from(fps) / u64::from(self.hold);
         let bytes = pictures / GROUP as u64 * self.group_bytes() as u64;
@@ -254,7 +278,7 @@ impl Header {
             parity: PARITY,
             words: layout.words,
         };
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         Ok(header)
     }
 
@@ -2146,10 +2170,10 @@ mod tests {
         assert_eq!(size(1_000_000).0, 1080);
         let mut header = Header::usual(4_000_000, false).unwrap();
         (header.width, header.height) = (1280, 720);
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!(header.height, 720);
         header.words *= 2;
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!(header.height, 1080);
         assert_eq!(size(120_000_000).0, 1440);
         let (height, hours) = size(1 << 30);
@@ -2158,7 +2182,7 @@ mod tests {
         // Upright videos keep their shape.
         let mut header = Header::usual(1 << 30, false).unwrap();
         (header.width, header.height) = (720, 1280);
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!((header.width, header.height), (2160, 3840));
     }
 

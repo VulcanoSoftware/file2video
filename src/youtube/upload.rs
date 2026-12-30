@@ -661,7 +661,7 @@ impl Uploader {
             "Press \"Create channel\" in the browser that opens; file2video then goes on by itself",
         );
         worker::send("page", &[&setup::CHANNEL]);
-        super::show_page(setup::CHANNEL);
+        crate::web::show_page(setup::CHANNEL);
         eprintln!(
             "Your Google account has no YouTube channel yet. Make one at {}, with the same Google account; any name is good. file2video goes on when it is there.",
             setup::CHANNEL
@@ -995,7 +995,7 @@ impl Uploaded {
     const MOST: usize = 1000;
 
     fn file() -> PathBuf {
-        super::folder().join("uploads.json")
+        crate::download::settings_dir().join("uploads.json")
     }
 
     fn load() -> Vec<Value> {
@@ -1041,7 +1041,7 @@ impl Uploaded {
         videos.push(json!({"file": about, "link": link, "privacy": privacy.name(), "connection": connection}));
         videos.drain(..videos.len().saturating_sub(Self::MOST));
         let save = || -> Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(super::folder())?;
+            let mut file = tempfile::NamedTempFile::new_in(crate::download::settings_dir())?;
             serde_json::to_writer(&mut file, &videos)?;
             file.persist(Self::file())?;
             // Disconnecting first removes the account and then this file. When
