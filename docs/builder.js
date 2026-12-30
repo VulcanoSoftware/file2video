@@ -466,6 +466,7 @@
     const online = bOnline();
     const site = bSite();
     const odysee = site.startsWith("odysee");
+    const sends = site.includes("=");
     // A website brings its own --split.
     const own = youtube ? "youtube" : site.split("=")[0];
     const chosen = bVal("b-split") === "youtube" && (!online || site) ? "" : bVal("b-split");
@@ -479,8 +480,10 @@
     }
     parts.push(quoteArg(src), quoteArg(out));
     if (youtube) parts.push("--youtube" + (youtube === "unlisted" ? "" : "=" + youtube));
-    else if (odysee) parts.push("--odysee" + (site === "odysee=unlisted" ? "" : "=public"));
-    else if (site) parts.push("--site " + site);
+    else if (sends) {
+      const everybody = site.endsWith("=public") && own !== "rumble";
+      parts.push("--" + own + (everybody ? "=public" : ""));
+    } else if (site) parts.push("--site " + site);
     if (!youtube && bEl("b-online").checked && (odysee || !site)) parts.push("--online");
     if (bEl("b-h264").checked && (online || bStealth())) parts.push("--h264");
     if (bStealth()) {
@@ -533,7 +536,7 @@
     const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
     // Nobody knows beforehand how many videos a website or a folder needs, so
     // there is no command that works as it is.
-    const decode = (youtube && youtube !== "private") || odysee
+    const decode = (youtube && youtube !== "private") || sends
       ? "# give the links of all videos when encode prints more than one:\nfile2video decode <the link that encode prints> " + quoteArg(src) + password
       : site
       ? "# give the link to the video, or the links of all videos:\nfile2video decode <the link to the video> " + quoteArg(src) + password

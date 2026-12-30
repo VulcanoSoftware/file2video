@@ -63,7 +63,7 @@ Double-click `file2video` (or start it without arguments) to use it without a te
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
 - **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. The first time, the window helps you step by step to connect your account. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
-- **Another website:** choose Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts. file2video can upload to Odysee itself; for the others, a button opens the page where you upload the video. See [Other websites](#other-websites).
+- **Another website:** choose Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts. file2video can upload to Odysee, VK Video and Rumble itself; for the others, a button opens the page where you upload the video. See [Other websites](#other-websites).
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 More that the window can do:
@@ -143,6 +143,8 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
 | `--youtube[=<PRIVACY>]` | off | Upload the video to your YouTube channel while it is being made, as `unlisted` (the default), `private` or `public`. Turns on `--online` and `--split youtube`. See [Straight to and from YouTube](#straight-to-and-from-youtube). |
 | `--odysee[=<WHO>]` | off | Upload the video to Odysee when it is ready, as `unlisted` (the default) or `public`. Works with every kind of video, because Odysee keeps it as it is. Turns on `--split odysee`. See [Other websites](#other-websites). |
+| `--vk[=<WHO>]` | off | Upload the video to VK Video when it is ready, as `unlisted` (the default) or `public`. Turns on `--online` and `--split vk`. See [VK Video](#vk-video). |
+| `--rumble` | off | Upload the video to Rumble when it is ready. **Everybody can see it there**, with the name of the file. Turns on `--online` and `--split rumble`. See [Rumble](#rumble). |
 | `--site <WEBSITE>` | off | Make videos that a website accepts, to upload yourself: `youtube`, `odysee`, `rumble`, `vk`, `rutube`, `bilibili` or `niconico`. Turns on `--online` (not for `odysee`) and `--split <WEBSITE>`. See [Other websites](#other-websites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
@@ -360,22 +362,24 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 ```sh
 ./file2video odysee connect                              # once: logs in with a link in an email
 ./file2video encode notes.zip notes.mp4 --odysee         # makes the video, uploads it and gives the link
-./file2video encode notes.zip notes.mp4 --site rumble    # makes a video for Rumble, which you upload yourself
+./file2video encode notes.zip notes.mp4 --vk             # the same for VK Video, after "vk connect"
+./file2video encode notes.zip notes.mp4 --rumble         # the same for Rumble, after "rumble connect"
+./file2video encode notes.zip notes.mp4 --site rutube    # makes a video for Rutube, which you upload yourself
 ./file2video decode https://rumble.com/v1abcd-notes.html notes.zip
 ```
 
 | | Uploading | Keeps the video as it is | At most, per video | Restoring from a link |
 | --- | --- | --- | --- | --- |
 | [Odysee](https://odysee.com) | by file2video | **yes** | 16 GB | yes |
-| [Rumble](https://rumble.com) | yourself | no | 15 GB, 4 hours | yes |
-| [VK Video](https://vkvideo.ru) | yourself | no | 256 GB, 12 hours | yes, sometimes with your login |
+| [Rumble](https://rumble.com) | by file2video with a key that Rumble gives, or yourself | no | 15 GB, 4 hours | yes |
+| [VK Video](https://vkvideo.ru) | by file2video, or yourself | no | 256 GB, 12 hours | yes, sometimes with your login |
 | [Rutube](https://rutube.ru) | yourself | no | 25 GB, 5 hours | yes, after somebody there approved the video |
 | [Bilibili](https://www.bilibili.com) | yourself | no | 8 GB, 10 hours | with your login, after somebody there approved the video |
 | [Niconico](https://www.nicovideo.jp) | yourself | no | 6 GB, 6 hours | yes, sometimes with your login |
 
 file2video keeps its videos below these limits and spreads a larger file over several. Rumble and VK Video do not write down how long a video can be; the numbers here are careful guesses. Limits change: when a website refuses a video, choose a smaller `--split`, such as `--split 1GB`.
 
-**Not tested with real accounts.** The upload to Odysee was built from the source code of Odysee and tested against an imitation of it. That Odysee keeps the video was checked with a video of somebody else: the download had the SHA-384 that Odysee registered at the upload. Whether the other websites leave enough of a video was only measured with FFmpeg (below). So upload a small file and restore it from its link before you trust a website with something.
+**Not tested with real accounts.** The uploads were built from the source code of Odysee, the description of the API of VK, and what is public about that of Rumble. They were tested against imitations of these websites. That Odysee keeps the video was checked with a video of somebody else: the download had the SHA-384 that Odysee registered at the upload. Whether the other websites leave enough of a video was only measured with FFmpeg (below). So upload a small file and restore it from its link before you trust a website with something.
 
 **Odysee** is the best fit: you get back exactly the video that you uploaded, so the normal small and fast kinds work, compact and `--stealth-dense` too.
 
@@ -384,7 +388,31 @@ file2video keeps its videos below these limits and spreads a larger file over se
 - Odysee takes a tiny deposit from the credits of your account for every video (0.001 LBC). When they run out, file2video says so.
 - After a problem with the connection, the upload goes on where it was. Unlike with YouTube, the upload starts when the video is ready, and an upload that stopped with the program starts again.
 
-**The other websites** have no way to upload for a program like this one: Rumble only gives access to partners, Bilibili only to Chinese companies, and Rutube and Niconico to nobody. VK has one, but it was not clear whether new programs get permission to use it. So file2video makes the right video and shows the page where you upload it. Give the link of the video to `decode` later.
+#### VK Video
+
+VK only takes videos from programs that are registered there. As with Google, everybody makes their own registration, once and for free. The window shows these steps when you choose VK Video:
+
+1. [Make an app](https://dev.vk.com/ru/admin/create-app) of the kind "Standalone". Any name is good. VK shows its number (ID).
+2. Press *Log in at VK* in the window, or run `file2video vk connect --app <NUMBER>`. Your browser shows a page of VK; allow it.
+3. An empty page comes. Copy its whole address, and paste it in file2video. That address is like a password, so do not give it to others.
+
+- It is not certain that VK gives every new app the permission for videos. `vk connect` checks that at once, before you make a video. When VK says no, use `--site vk` and upload the video yourself.
+- `--vk` is for people with the link, and `--vk=public` for everybody. A video for people with the link is called "Video" at VK, without the name of your file.
+- The permission stays on your computer, in a file that only you can read, until `vk disconnect`.
+
+#### Rumble
+
+Rumble has an official way to upload, but gives the key for it by hand, and may refuse.
+
+1. Send an email to `bd@rumble.com` from the address of your Rumble account, and ask for an access token for the [upload API](https://player.rumble.com/developers/Rumble-Upload-API.html).
+2. Paste the key in the window, or run `file2video rumble connect`. When you have several channels, add `--channel <NUMBER>`. Only the first upload shows whether Rumble accepts the key.
+
+- **Everybody can see a video that a program uploads to Rumble.** So use a password. For a video that is only for people with the link, use `--site rumble` and upload it yourself: the website has the choice "Unlisted".
+- file2video chooses the license "not for sale".
+
+Both websites want the whole video at once. When the connection breaks halfway, the upload starts again. When it breaks at the very end, file2video stops, because the video may already be there: look at your videos on the website first.
+
+**The other websites** have no way to upload for a program like this one: Bilibili only gives access to Chinese companies, and Rutube and Niconico to nobody. So file2video makes the right video and shows the page where you upload it. Give the link of the video to `decode` later.
 
 - Choose "unlisted" or "everybody with the link" at the website, not "private".
 - People at Rutube and Bilibili look at every video before others can see it, and they may refuse grey noise. `--stealth` with a real video has a better chance, but nothing is certain.
@@ -535,11 +563,19 @@ Recovers the original file from the video, or from a link to a video on [YouTube
 
 Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, which YouTube would destroy. See [Straight to and from YouTube](#straight-to-and-from-youtube).
 
-With `--to odysee`, they go to your channel on Odysee. That takes every kind of video, but has no `private`. See [Other websites](#other-websites).
+With `--to odysee`, `--to vk` or `--to rumble`, they go to your account there. Odysee takes every kind of video. None of these has `private`, and Rumble needs `--privacy public`. See [Other websites](#other-websites).
 
 ### `odysee connect`, `odysee disconnect` and `odysee status`
 
 Connects file2video to your Odysee account with a link in an email, forgets the login, or says which channel gets the videos. `--email <ADDRESS>` answers the question for the address, and `--channel <NAME>` chooses between several channels. See [Other websites](#other-websites).
+
+### `vk connect`, `vk disconnect` and `vk status`
+
+Connects file2video to your VK account, forgets it on this computer, or says whether it still works. `--app <NUMBER>` is the number of [your own app at VK](#vk-video), only needed the first time.
+
+### `rumble connect`, `rumble disconnect` and `rumble status`
+
+Remembers the [key that Rumble gave you](#rumble), forgets it, or says whether there is one. `--channel <NUMBER>` chooses between several channels.
 
 ### `youtube connect`, `youtube disconnect` and `youtube status`
 
@@ -839,8 +875,10 @@ CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 - [`src/fetch.rs`](src/fetch.rs) gets yt-dlp and downloads videos, the same way for all of them. [`src/web.rs`](src/web.rs) sends the requests.
 - [`src/youtube`](src/youtube): `setup.rs` has the steps to register at Google, `account.rs` logs in, `upload.rs` follows the video while it is made, and `web.rs` has the addresses of Google.
 - [`src/odysee`](src/odysee): `api.rs` has the addresses of Odysee, `account.rs` logs in, and `upload.rs` sends a video and publishes it.
+- [`src/vk.rs`](src/vk.rs) and [`src/rumble.rs`](src/rumble.rs) do the same for VK Video and Rumble.
+- [`src/uploads.rs`](src/uploads.rs) has what those three share, and says what another website needs.
 
-[`tests/youtube.rs`](tests/youtube.rs) and [`tests/odysee.rs`](tests/odysee.rs) run this against imitations of YouTube and Odysee, so the tests need no account and no internet.
+[`tests/youtube.rs`](tests/youtube.rs), [`tests/odysee.rs`](tests/odysee.rs) and [`tests/forms.rs`](tests/forms.rs) run this against imitations of the websites, so the tests need no account and no internet.
 
 ## Releases
 

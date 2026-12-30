@@ -497,16 +497,19 @@ fps = 30
           </select>
         </div>
         <div>
-          <label for="b-site"><b>--odysee</b> / <b>--site</b> &#8212; another website: Odysee keeps the video as it is, and file2video can upload to it (first run <code>file2video odysee connect</code> once); to the others you upload yourself, and they imply --online</label>
+          <label for="b-site"><b>--odysee</b> / <b>--vk</b> / <b>--rumble</b> / <b>--site</b> &#8212; another website, which file2video uploads to (first run <code>file2video odysee connect</code>, <code>vk connect</code> or <code>rumble connect</code> once), or where you upload the video yourself; all except Odysee imply --online</label>
           <select id="b-site">
             <option value="">no other website</option>
             <option value="odysee=unlisted">Odysee: upload, for people with the link</option>
             <option value="odysee=public">Odysee: upload, for everybody</option>
-            <option value="rumble">Rumble</option>
-            <option value="vk">VK Video</option>
-            <option value="rutube">Rutube</option>
-            <option value="bilibili">Bilibili</option>
-            <option value="niconico">Niconico</option>
+            <option value="vk=unlisted">VK Video: upload, for people with the link</option>
+            <option value="vk=public">VK Video: upload, for everybody</option>
+            <option value="rumble=public">Rumble: upload, always for everybody</option>
+            <option value="vk">VK Video: upload it yourself</option>
+            <option value="rumble">Rumble: upload it yourself</option>
+            <option value="rutube">Rutube: upload it yourself</option>
+            <option value="bilibili">Bilibili: upload it yourself</option>
+            <option value="niconico">Niconico: upload it yourself</option>
           </select>
         </div>
         <div class="check">

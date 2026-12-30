@@ -122,6 +122,16 @@ class BuilderTests(unittest.TestCase):
         for implied in ("--online", "--split"):
             self.assertNotIn(implied, rumble)
         self.assertIn("--split 1GB", sizes)
+        vk, everybody, sent = self.commands(
+            {"b-site": "vk=unlisted"}, {"b-site": "vk=public"}, {"b-site": "rumble=public"}
+        )
+        self.assertRegex(vk, r"--vk\s")
+        self.assertIn("--vk=public", everybody)
+        self.assertRegex(sent, r"--rumble\s")
+        for command in (vk, everybody, sent):
+            self.assertIn("decode <the link that encode prints>", command)
+            for implied in ("--online", "--split", "--site"):
+                self.assertNotIn(implied, command)
         self.assertIn("--youtube", both)
         self.assertNotIn("--site", both)
         self.assertIn("--stealth-dense", dense)
