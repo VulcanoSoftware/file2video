@@ -715,6 +715,8 @@ fn an_account_is_connected_and_forgotten() {
 
     let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
     fs::write(server.path("client.json"), client).unwrap();
+    // Left by an earlier account.
+    fs::write(server.path("uploads.json"), "[]").unwrap();
     let mut child = server
         .command(&["youtube", "connect", "--client", "client.json"])
         .stderr(Stdio::piped())
@@ -752,6 +754,7 @@ fn an_account_is_connected_and_forgotten() {
     assert!(server.tube().forms[0].contains("code_verifier="));
     let saved = fs::read_to_string(server.path("youtube.json")).unwrap();
     assert!(saved.contains(r#""connection":""#));
+    assert!(!server.path("uploads.json").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -789,6 +792,22 @@ fn nothing_is_remembered_after_disconnecting() {
     // before the account is looked at, so any moment before that is the same.
     server.tube().disconnects = Some(server.path("youtube.json"));
     server.succeed(&["upload", "a.mp4"]);
+    assert!(!server.path("uploads.json").exists());
+}
+
+#[test]
+fn disconnecting_again_removes_what_was_left() {
+    let server = Server::connected();
+    // This is not a file, so it cannot be removed like one.
+    fs::create_dir(server.path("uploads.json")).unwrap();
+    let said = server.fail(&["youtube", "disconnect"]);
+    assert!(said.contains("uploads.json"), "{said}");
+    let left = fs::read_to_string(server.path("youtube.json")).unwrap();
+    assert!(!left.contains("stays"));
+    fs::remove_dir(server.path("uploads.json")).unwrap();
+    // The same is left when an upload is stopped while it writes this.
+    fs::write(server.path("uploads.json"), "[]").unwrap();
+    server.succeed(&["youtube", "disconnect"]);
     assert!(!server.path("uploads.json").exists());
 }
 

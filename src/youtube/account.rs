@@ -7,7 +7,7 @@
 //! registers their own, with the steps in `setup.rs`, and gives the file that
 //! comes out of that once.
 
-use super::{setup, web};
+use super::{setup, upload, web};
 use crate::worker;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -311,6 +311,10 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
     };
     let result = finish().and_then(|account| {
         save(&account.client, Some(&account))?;
+        // Of an earlier connection; this one does not use it anyway.
+        if let Err(error) = upload::forget_all() {
+            crate::log::note(format_args!("{error:#}"));
+        }
         Ok(account)
     });
     reply(
@@ -425,11 +429,12 @@ fn reply(browser: &mut TcpStream, status: &str, text: &str) {
 pub fn disconnect() -> Result<()> {
     let Some(account) = Account::load() else {
         eprintln!("No YouTube account is connected.");
-        return Ok(());
+        // It can still be there, when removing it failed the last time.
+        return upload::forget_all();
     };
     let answer = web::post(&web::revoke(), &[("token", &account.refresh)]);
     save(&account.client, None)?;
-    super::upload::forget_all()?;
+    let forgotten = upload::forget_all();
     worker::send("done", &[&file().display()]);
     match answer {
         Ok(answer) if answer.status == 200 || answer.reason() == "invalid_token" => {
@@ -439,7 +444,7 @@ pub fn disconnect() -> Result<()> {
             "The account is removed from this computer, but Google could not be told. Take the permission away yourself at https://myaccount.google.com/connections"
         ),
     }
-    Ok(())
+    forgotten
 }
 
 pub fn status() -> Result<()> {
