@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub const CHANNEL: &str = "https://www.youtube.com/create_channel";
+/// Where YouTube confirms a phone number.
+pub const PHONE: &str = "https://www.youtube.com/verify";
+/// Why somebody should do that.
+pub const WHY_PHONE: &str = "Until YouTube knows your phone number, it refuses every video of more than 15 minutes, and most videos of file2video are longer. It is free and takes a minute.";
 /// Where the YouTube Data API is turned on.
 pub const API: &str = "https://console.cloud.google.com/apis/library/youtube.googleapis.com";
 
@@ -24,6 +28,8 @@ pub struct Step {
 /// What everybody should know before the first step.
 pub const ABOUT: &str = "YouTube only takes videos from programs that are registered at Google. You make your own registration once. It is free, needs no credit card and takes a few minutes. Use the Google account of your YouTube channel in every step.";
 
+/// The step about the phone number.
+pub const CONFIRM: usize = 1;
 /// The step that gives the file.
 pub const REGISTER: usize = 2;
 
@@ -39,10 +45,11 @@ pub const STEPS: [Step; 5] = [
     Step {
         title: "Allow long videos",
         lines: &[
-            "Open the page and confirm your phone number.",
-            "Without this, YouTube refuses every video of more than 15 minutes, and most videos of file2video are longer.",
+            "Open the page, and choose your country and how you want to get a code: in a text message or in a call.",
+            "Type your phone number, and then the code of 6 digits that you get.",
+            "Does YouTube say that your number is verified? Then this is ready, also when it says so right away.",
         ],
-        page: Some("https://www.youtube.com/verify"),
+        page: Some(PHONE),
     },
     // Google calls this "Personal mode": one page, only for the person who
     // makes it, without a review and without a login that ends after 7 days.
@@ -120,6 +127,9 @@ pub fn text() -> String {
         for line in step.lines {
             text += &format!("   - {line}\n");
         }
+        if index == CONFIRM {
+            text += &format!("   {WHY_PHONE}\n");
+        }
     }
     text + "\nThen run \"file2video youtube connect\" again, and log in with the same Google account. It looks for the file in your Downloads folder; if it is somewhere else, add --client <FILE>."
 }
@@ -165,6 +175,7 @@ mod tests {
             let known = page_of(page, Some("my project"));
             assert_eq!(known.ends_with("?project=my%20project"), page == API);
         }
+        assert_eq!(STEPS[CONFIRM].page, Some(PHONE));
         assert!(STEPS[REGISTER].page.unwrap().contains("/personal"));
     }
 }

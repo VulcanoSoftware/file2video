@@ -317,7 +317,11 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
     crate::details::step("Checking that YouTube accepts videos");
     super::upload::check(account)?;
     worker::send("done", &[&file().display()]);
-    eprintln!("Connected to YouTube.");
+    eprintln!(
+        "Connected to YouTube.\n\nIs your phone number confirmed at {}? {}",
+        setup::PHONE,
+        setup::WHY_PHONE
+    );
     Ok(())
 }
 

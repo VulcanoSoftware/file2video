@@ -18,6 +18,8 @@ pub struct Tube {
     pub registered: bool,
     /// The step of the registration that is shown.
     pub setup: Option<usize>,
+    /// Whether the help with the phone number is open.
+    confirming: bool,
     /// The file from Google that comes out of that, when somebody chose it.
     pub client: Option<PathBuf>,
     /// The one that is in the folder with downloads.
@@ -140,6 +142,11 @@ impl App {
         let earlier = self.tube.connected;
         self.look_for_account();
         match (self.task, outcome) {
+            // The next account can be another one.
+            (Task::Disconnect, _) if !self.tube.connected => {
+                self.settings.phone = false;
+                self.remember();
+            }
             (Task::Disconnect, _) => {}
             (_, Outcome::Done { .. }) => self.tube.connected = true,
             // The login worked, but something else is still missing.
@@ -259,6 +266,60 @@ impl App {
         (open, task)
     }
 
+    /// Asks to confirm the phone number, until the user did that. Google does
+    /// not tell file2video whether it is, with only the permission to upload.
+    pub fn phone_card(&mut self, ui: &mut egui::Ui) {
+        if self.settings.phone || !self.tube.connected {
+            return;
+        }
+        card(ui, "Is your phone number confirmed at YouTube?", |ui| {
+            ui.label(setup::WHY_PHONE);
+            ui.horizontal(|ui| {
+                if ui.add(primary(ui, "Help me confirm it")).clicked() {
+                    self.tube.confirming = true;
+                }
+                if ui.button("It is confirmed").clicked() {
+                    self.settings.phone = true;
+                    self.remember();
+                }
+            });
+            if self.tube.confirming {
+                self.step(ui, setup::CONFIRM);
+            }
+        });
+    }
+
+    /// What to do in a step, and its page.
+    fn step(&self, ui: &mut egui::Ui, number: usize) {
+        let step = &STEPS[number];
+        for (index, line) in step.lines.iter().enumerate() {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(format!("{}.", index + 1)).strong());
+                ui.add(egui::Label::new(*line).wrap());
+            });
+        }
+        let Some(page) = step.page else { return };
+        // Reads the file only after a click.
+        let page = || {
+            let file = self.tube.file().map(PathBuf::as_path);
+            setup::page_of(page, account::project(file).as_deref())
+        };
+        ui.horizontal(|ui| {
+            if ui.add(primary(ui, "Open the page")).clicked() {
+                youtube::show_page(&page());
+            }
+            if ui.button("Copy the link to it").clicked() {
+                ui.ctx().copy_text(page());
+            }
+        });
+        if number >= setup::REGISTER {
+            hint(
+                ui,
+                "Google can show this page in your own language. The buttons are in the same places.",
+            );
+        }
+    }
+
     /// One step of the registration at Google.
     pub fn setup_page(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
         let (mut open, mut task) = (None, None);
@@ -273,31 +334,16 @@ impl App {
             });
         }
         card(ui, &title, |ui| {
-            for (index, line) in step.lines.iter().enumerate() {
-                ui.horizontal_top(|ui| {
-                    ui.label(RichText::new(format!("{}.", index + 1)).strong());
-                    ui.add(egui::Label::new(*line).wrap());
-                });
+            if number == setup::CONFIRM {
+                ui.label(setup::WHY_PHONE);
             }
-            let Some(page) = step.page else { return };
-            // Reads the file only after a click.
-            let page = || {
-                let file = self.tube.file().map(PathBuf::as_path);
-                setup::page_of(page, account::project(file).as_deref())
-            };
-            ui.horizontal(|ui| {
-                if ui.add(primary(ui, "Open the page")).clicked() {
-                    youtube::show_page(&page());
-                }
-                if ui.button("Copy the link to it").clicked() {
-                    ui.ctx().copy_text(page());
-                }
-            });
-            if number >= setup::REGISTER {
-                hint(
-                    ui,
-                    "Google can show this page in your own language. The buttons are in the same places.",
-                );
+            self.step(ui, number);
+            if number == setup::CONFIRM
+                && ui
+                    .checkbox(&mut self.settings.phone, "My phone number is confirmed")
+                    .changed()
+            {
+                self.remember();
             }
         });
         let last = number + 1 == STEPS.len();

@@ -2006,6 +2006,9 @@ impl App {
             }
         });
         let (client, task) = self.upload_card(ui);
+        if self.create.upload.is_some() {
+            self.phone_card(ui);
+        }
         open = open.or(client);
         let create = &mut self.create;
         // The other videos are always both the smallest and the fastest.
@@ -2512,6 +2515,9 @@ impl App {
         }
         self.uploaded_card(ui);
         self.left_card(ui);
+        if matches!(self.task, Task::Create | Task::Upload) && self.create.upload.is_some() {
+            self.phone_card(ui);
+        }
         let Some(outcome) = &self.outcome else {
             return false;
         };
@@ -3236,6 +3242,40 @@ mod tests {
         find(&shapes, "Connect YouTube");
         click(&mut app, &ctx, "Stop");
         assert!(app.tube.setup.is_none() && app.tube.client.is_none());
+    }
+
+    #[test]
+    fn the_window_helps_to_confirm_a_phone_number() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.settings_folder = Some(temp.path().join("settings"));
+        app.create.upload = Some(Privacy::Unlisted);
+        app.tube.connected = true;
+        // As after an upload, where nothing else is in the way.
+        app.task = Task::Create;
+        app.outcome = Some(Outcome::Done {
+            paths: vec![temp.path().join("game.mp4")],
+            details: Vec::new(),
+            files: Vec::new(),
+        });
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Help me confirm it");
+        frame(&mut app, &ctx, Vec::new());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Open the page");
+        click(&mut app, &ctx, "It is confirmed");
+        assert!(Settings::load(&temp.path().join("settings")).phone);
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        let asks = |clipped: &egui::epaint::ClippedShape| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "It is confirmed");
+        assert!(!shapes.iter().any(asks));
+        // Another account can have another number.
+        app.task = Task::Disconnect;
+        app.account_changed(&Outcome::Cancelled);
+        assert!(!app.settings.phone);
+        app.tube.setup = Some(youtube::setup::CONFIRM);
+        app.outcome = None;
+        click(&mut app, &ctx, "My phone number is confirmed");
+        assert!(app.settings.phone);
     }
 
     #[cfg(unix)]

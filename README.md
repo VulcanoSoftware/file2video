@@ -328,7 +328,7 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 **The first time.** YouTube only takes videos from programs that are registered at Google. Everybody makes their own registration, once: it is free, needs no credit card and takes a few minutes. The window shows these steps one by one (*Set up YouTube*), with a button for every page; `youtube connect` prints them. Use the Google account of your YouTube channel in every step.
 
 1. [Make a YouTube channel](https://www.youtube.com/create_channel), if you do not have one. Any name is good.
-2. [Confirm your phone number](https://www.youtube.com/verify). Without that, YouTube refuses every video of more than 15 minutes.
+2. [Confirm your phone number](https://www.youtube.com/verify). Without that, YouTube refuses every video of more than 15 minutes, and most videos of file2video are longer. You choose a text message or a call, and type the code that you get. The window helps with this, and keeps asking until you say that it is done.
 3. [Register file2video](https://console.cloud.google.com/auth/overview/personal?clientType=desktop): choose *Desktop app*, press *Continue*, and then *Download JSON*. Google only shows that file once.
 4. [Turn on YouTube](https://console.cloud.google.com/apis/library/youtube.googleapis.com): press *Enable*, for the project of step 3.
 5. Press *Connect YouTube* in the window, or run `youtube connect`, and log in with the same account. file2video finds the file in your Downloads folder by itself; otherwise drop it on the window, or use `--client <FILE>`.
