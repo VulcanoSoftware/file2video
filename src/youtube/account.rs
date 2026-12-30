@@ -74,7 +74,7 @@ impl Client {
 
 /// Whether somebody can connect without a file from Google.
 pub fn is_registered() -> bool {
-    Client::built_in().is_some()
+    Client::built_in().is_some() || is_connected()
 }
 
 fn file() -> PathBuf {

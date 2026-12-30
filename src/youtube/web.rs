@@ -83,6 +83,8 @@ fn agent(redirects: u32) -> Agent {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_send_body(Some(Duration::from_secs(600)))
         .timeout_recv_response(Some(Duration::from_secs(120)))
+        // Files can take long, but something has to arrive now and then.
+        .timeout_per_read(Some(Duration::from_secs(120)))
         .build()
         .new_agent()
 }

@@ -29,6 +29,8 @@ enum Trouble {
 struct Video {
     about: String,
     data: Vec<u8>,
+    /// The size of the pieces.
+    piece: Option<usize>,
     /// How many pieces came while the length was still unknown.
     early: usize,
     whole: bool,
@@ -250,6 +252,8 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
         assert_eq!(from, tube.videos[number].data.len(), "a gap in the video");
         if total == "*" {
             assert_eq!(data.len() % (256 << 10), 0, "YouTube refuses this size");
+            let first = *tube.videos[number].piece.get_or_insert(data.len());
+            assert_eq!(data.len(), first, "YouTube wants pieces of one size");
         }
         trouble = tube.trouble.pop();
         match trouble {

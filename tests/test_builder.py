@@ -97,6 +97,7 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn("--youtube", plain)
         self.assertRegex(unlisted, r"--youtube\s")
         self.assertIn("decode <the link", unlisted)
+        self.assertIn("links of all videos", unlisted)
         for implied in ("--online", "--split"):
             self.assertNotIn(implied, unlisted)
         self.assertIn("--youtube=private", private)

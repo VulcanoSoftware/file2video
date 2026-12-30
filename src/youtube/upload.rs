@@ -25,9 +25,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// YouTube wants whole numbers of these.
 const UNIT: usize = 256 << 10;
-/// The size of the first piece. Later ones grow on a fast connection.
-const PIECE: usize = 32 * UNIT;
-const LARGEST: usize = 256 * UNIT;
+/// The size of all pieces but the last, which YouTube wants to be the same.
+const PIECE: usize = 64 * UNIT;
 /// How long the internet may be gone.
 const PATIENCE: Duration = Duration::from_secs(3600);
 /// How often YouTube may lose what it had, before this gives up.
@@ -527,7 +526,6 @@ impl Uploader {
         session: &str,
         before: u64,
     ) -> Result<Sent> {
-        let mut piece = PIECE;
         let mut buffer = Vec::new();
         let mut at = 0u64;
         // What was sent must be what is in the video in the end.
@@ -537,7 +535,7 @@ impl Uploader {
         let mut pause = Duration::from_secs(1);
         loop {
             self.check()?;
-            let total = match feed.wait(turn, at + piece as u64)? {
+            let total = match feed.wait(turn, at + PIECE as u64)? {
                 Next::More => None,
                 Next::Last(length) => Some(length),
                 Next::Again => return Ok(Sent::Again),
@@ -563,9 +561,8 @@ impl Uploader {
                 }
             }
             let left = total.map_or(u64::MAX, |length| length - at);
-            buffer.resize(left.min(piece as u64) as usize, 0);
+            buffer.resize(left.min(PIECE as u64) as usize, 0);
             read_at(&file, &mut buffer, at).context("could not read the video")?;
-            let started = Instant::now();
             let has = match self.piece(session, &buffer, at, total, before)? {
                 Reaction::Done(video) => {
                     ensure!(
@@ -602,9 +599,6 @@ impl Uploader {
             at = has;
             self.counts.sent.store(before + at, Ordering::Relaxed);
             worker::send("uploaded", &[&(before + at)]);
-            if started.elapsed() < Duration::from_secs(4) {
-                piece = (2 * piece).min(LARGEST);
-            }
         }
     }
 

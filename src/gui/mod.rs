@@ -1831,6 +1831,8 @@ impl App {
     }
 
     fn create_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
+        // A job that was cancelled has no result to show them with.
+        self.uploaded_card(ui);
         let create = &mut self.create;
         let mut open = None;
         card(ui, "Files to store", |ui| {
@@ -2714,23 +2716,24 @@ impl eframe::App for App {
                 }
             }
         }
-        if let Some(job) = &mut self.job {
+        if let Some(mut job) = self.job.take() {
             // Also wakes up to stop a worker that ignores a cancellation.
             ctx.request_repaint_after(Duration::from_millis(500));
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
                 self.graph = Some(job.take_graph());
-                self.tube.links.extend(job.take_links());
+                self.heard(&mut job, &outcome);
                 self.contents.single = job
                     .single()
                     .filter(|_| self.task == Task::Describe)
                     .cloned();
-                self.job = None;
                 self.confirm_close = false;
                 self.ended(outcome, took, &ctx);
                 if self.closing {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            } else {
+                self.job = Some(job);
             }
         }
         self.follow_sides(&ctx);
@@ -2868,6 +2871,7 @@ impl eframe::App for App {
                         if self.result(ui) {
                             let done = matches!(self.outcome.take(), Some(Outcome::Done { .. }));
                             self.finished.clear();
+                            self.tube.links.clear();
                             self.shut_down_problem = None;
                             self.facts.forget();
                             if self.tab == Tab::Create && !done {
@@ -2909,7 +2913,9 @@ impl eframe::App for App {
         }
         if let Some(task) = task {
             self.finished.clear();
-            self.tube.links.clear();
+            if task == Task::Create {
+                self.tube.links.clear();
+            }
             self.start(task, &ctx);
         }
         if self.shut_down_at.is_some() {
@@ -3031,6 +3037,12 @@ mod tests {
                     }
                 }
             }
+        }
+        // A job with --youtube has several videos too.
+        for (more, right) in [(None, false), (Some("--youtube"), true)] {
+            let arguments = ["file2video", "encode", "a", "b", "--missing", "moved"];
+            let arguments = arguments.into_iter().chain(more);
+            assert_eq!(crate::Cli::try_parse_from(arguments).is_ok(), right);
         }
         for task in [Task::Connect, Task::Disconnect] {
             let arguments = tube::arguments(task, Some(&dir.join("client.json"))).unwrap();
@@ -3704,6 +3716,34 @@ esac"#;
         assert_eq!(ready, ["1.txt"]);
         assert!(app.finished[0].problem.is_none());
         assert_eq!(app.create.waiting, [dir.join("2.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_stay_after_a_cancel_and_a_lost_permission_can_come_back() {
+        let worker = r#"printf '@link\t/a.part1of2.mp4\thttps://youtu.be/abcdefghijk\n@progress\t1\t9\n' >&2
+read -r wait; exit 1"#;
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), worker, &[10]);
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| {
+            matches!(app.job.as_ref().unwrap().stage(), Stage::Working { .. })
+        });
+        app.job.as_mut().unwrap().cancel();
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(app.outcome.is_none());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "https://youtu.be/abcdefghijk");
+
+        let worker = "echo 'Error: file2video is not connected to YouTube any more' >&2; exit 1";
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), worker, &[10]);
+        app.tube.connected = true;
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(matches!(app.outcome, Some(Outcome::Failed { .. })));
+        assert!(!app.tube.connected);
     }
 
     #[cfg(unix)]

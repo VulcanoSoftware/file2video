@@ -122,7 +122,7 @@ impl App {
                 continue;
             };
             let mut side = self.sides.remove(index);
-            self.tube.links.extend(side.job.take_links());
+            self.heard(&mut side.job, &outcome);
             self.settled(
                 &side,
                 match outcome {
@@ -226,7 +226,12 @@ impl App {
         let mut files = Vec::new();
         for mut side in std::mem::take(&mut self.sides) {
             // It can be ready since the last time that somebody looked.
-            let problem = match side.job.poll() {
+            let outcome = side.job.poll();
+            self.heard(
+                &mut side.job,
+                outcome.as_ref().unwrap_or(&Outcome::Cancelled),
+            );
+            let problem = match outcome {
                 Some(Outcome::Done { .. }) => None,
                 Some(Outcome::Failed { message, .. }) => Some(explain(&message).1),
                 _ if side.job.is_ready() => None,

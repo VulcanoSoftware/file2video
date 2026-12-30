@@ -521,7 +521,7 @@
     // Nobody knows beforehand how many videos YouTube or a folder needs, so
     // there is no command that works as it is.
     const decode = youtube && youtube !== "private"
-      ? "file2video decode <the link that encode prints> " + quoteArg(src) + password
+      ? "# give the links of all videos when encode prints more than one:\nfile2video decode <the link that encode prints> " + quoteArg(src) + password
       : unknown
       ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
         + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password

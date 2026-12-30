@@ -1,5 +1,6 @@
 //! The parts of the window about YouTube.
 
+use super::job::{Job, Outcome};
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
 use crate::parts::Split;
 use crate::youtube::{self, Privacy, account};
@@ -33,6 +34,17 @@ impl App {
     /// Looks again whether there is an account.
     pub fn look_for_account(&mut self) {
         self.tube.connected = account::is_connected();
+    }
+
+    /// Remembers what a worker did on YouTube, however it ended.
+    pub fn heard(&mut self, job: &mut Job, outcome: &Outcome) {
+        self.tube.links.extend(job.take_links());
+        if let Outcome::Failed { message, .. } = outcome
+            && message.contains(account::NOT_CONNECTED)
+        {
+            // The account is there, but does not work any more.
+            self.tube.connected = false;
+        }
     }
 
     /// Choosing to upload the video.

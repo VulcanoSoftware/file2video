@@ -59,7 +59,7 @@ use journal::Journal;
 use video::speed;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use crypto::Kdf;
 use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video_dimension};
 use parts::Split;
@@ -144,6 +144,7 @@ struct Cli {
 enum Operation {
     /// Turn a file into an error-corrected H.264/MP4 video
     /// (password-encrypted by default; see --no-password).
+    #[command(group(ArgGroup::new("several").args(["split", "youtube"]).multiple(true)))]
     Encode {
         /// The file, or a folder, or several files and folders that go into
         /// one video together.
@@ -205,7 +206,7 @@ enum Operation {
         /// are gone: "moved" when you put them somewhere else, or "again" to
         /// make them once more. Without this, the job does not end well. For
         /// some of the parts, give their numbers: moved:1,3-5.
-        #[arg(long, value_name = "WHAT", requires = "split")]
+        #[arg(long, value_name = "WHAT", requires = "several")]
         missing: Option<parts::Missing>,
         /// Read the finished video back and compare it with the file, so that
         /// the file can be deleted safely.
