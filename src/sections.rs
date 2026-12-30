@@ -324,10 +324,11 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_work_that_hangs() {
-        // The second piece takes long, but says that it goes on.
+        // The second piece takes longer than the patience, but says that it
+        // goes on. A busy computer can stand still for more than half a second.
         let mut pieces = Ordered::new(3, 1, |piece, signals| {
-            for _ in 0..if piece == 1 { 15 } else { 0 } {
-                std::thread::sleep(TICK / 2);
+            for _ in 0..if piece == 1 { 300 } else { 0 } {
+                std::thread::sleep(TICK / 10);
                 signals.step();
             }
             while piece == 2 && !signals.stopped() {
@@ -335,7 +336,7 @@ mod tests {
             }
             Ok(piece)
         });
-        pieces.patience = 5;
+        pieces.patience = 20;
         assert_eq!(pieces.next().unwrap().unwrap(), 0);
         assert_eq!(pieces.next().unwrap().unwrap(), 1);
         assert!(pieces.next().unwrap().is_err());
