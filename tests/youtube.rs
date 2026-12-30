@@ -454,6 +454,48 @@ fn a_job_that_stops_leaves_nothing_on_youtube() {
 }
 
 #[test]
+fn the_window_can_follow_everything() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 40_000_000);
+    server.tube().trouble = vec![Trouble::Half];
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password"];
+    let mut child = server
+        .command(&[&arguments[..], &["--verify", "--youtube"]].concat())
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let place = |text: &str| {
+        said.find(text)
+            .unwrap_or_else(|| panic!("no {text}: {said}"))
+    };
+    let (make, check) = (place("@phase\tmake"), place("@phase\tcheck"));
+    assert!(make < check && check < place("@done"), "{said}");
+    // The numbers of reading back come after that starts.
+    assert!(said[check..].contains("@live\tData"), "{said}");
+    let size = server.tube().videos[0].data.len().to_string();
+    let last = said
+        .lines()
+        .rfind(|line| line.starts_with("@tube"))
+        .unwrap();
+    let fields: Vec<&str> = last.split('\t').collect();
+    assert!(fields[1].parse::<u64>().unwrap() > size.parse().unwrap());
+    assert_eq!(fields[2..4], [&size, &size], "{last}");
+    for text in ["Busy with\tready", "100.0%", "sent again", "Who can see it"] {
+        assert!(last.contains(text), "{text}: {last}");
+    }
+    assert!(said.contains("@detail\tYouTube\tUploaded\t"), "{said}");
+    assert!(server.restore(0) == data);
+}
+
+#[test]
 fn parts_are_not_uploaded_twice() {
     let server = Server::connected();
     let data = server.file("data.bin", 300_000);

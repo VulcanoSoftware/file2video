@@ -12,6 +12,7 @@
 
 pub mod account;
 pub mod fetch;
+mod meter;
 pub mod setup;
 mod upload;
 mod web;

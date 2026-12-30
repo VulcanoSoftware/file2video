@@ -7,6 +7,7 @@
 //! on YouTube. A connection that breaks continues where it was.
 
 use super::account::{self, Account};
+use super::meter::{Doing, Meter, Reporter};
 use super::{Privacy, link, setup, web};
 use crate::mp4::read_at;
 use crate::video::size_text;
@@ -89,11 +90,13 @@ struct State {
     /// Goes up when the video starts from the beginning again.
     turn: u32,
     phase: Phase,
+    /// It has its final size, but may still be checked.
+    whole: bool,
 }
 
 /// Tells the thread that uploads about a video that is being made.
-struct Feed {
-    path: PathBuf,
+pub struct Feed {
+    pub path: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -142,6 +145,13 @@ impl Feed {
         }
     }
 
+    /// How large the video is so far, and whether that is all of it.
+    pub fn size(&self) -> Option<(u64, bool)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let length = state.file.as_ref()?.metadata().ok()?.len();
+        Some((length, state.whole || state.phase == Phase::Ready))
+    }
+
     /// The file, and which one it is.
     fn file(&self) -> Option<(Arc<File>, u32)> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -159,6 +169,7 @@ impl Following {
     pub fn made(&self) {
         let mut current = current();
         *current = None;
+        self.0.change(|state| state.whole = true);
         worker::go_on();
     }
 
@@ -208,6 +219,7 @@ struct Counts {
     ready: AtomicU64,
     sent: AtomicU64,
     stop: AtomicBool,
+    meter: Arc<Meter>,
     answer: Mutex<Answer>,
     answered: Condvar,
 }
@@ -270,6 +282,7 @@ pub struct Uploads {
     videos: Option<Sender<Arc<Feed>>>,
     thread: Option<JoinHandle<Vec<(PathBuf, anyhow::Error)>>>,
     counts: Arc<Counts>,
+    reporter: Option<Reporter>,
 }
 
 impl Uploads {
@@ -279,6 +292,7 @@ impl Uploads {
         let connection = account.connection.clone();
         let (videos, waiting) = channel();
         let counts = Arc::new(Counts::default());
+        let reporter = Reporter::start(counts.meter.clone())?;
         let sender = Uploader {
             account,
             privacy,
@@ -294,6 +308,7 @@ impl Uploads {
             videos: Some(videos),
             thread: Some(thread),
             counts,
+            reporter: Some(reporter),
         })
     }
 
@@ -304,6 +319,7 @@ impl Uploads {
                 file: None,
                 turn: 0,
                 phase: Phase::Making,
+                whole: false,
             }),
             changed: Condvar::new(),
         });
@@ -353,6 +369,7 @@ impl Uploads {
             return Ok(());
         };
         if !thread.is_finished() {
+            worker::phase(worker::Phase::Upload);
             details::step("Uploading to YouTube");
             eprintln!("The rest of the upload to YouTube...");
         }
@@ -379,8 +396,10 @@ impl Uploads {
             }
         }
         let problems = thread.join().expect("the upload does not panic");
+        self.reporter = None;
         worker::check()?;
         if problems.is_empty() {
+            self.counts.meter.finish();
             return Ok(());
         }
         let problems = problems
@@ -447,7 +466,10 @@ impl Uploader {
         let mut problems = Vec::new();
         for feed in videos {
             let before = self.counts.sent.load(Ordering::Relaxed);
-            match self.video(&feed) {
+            self.counts.meter.video(&feed, self.privacy.name());
+            let sent = self.video(&feed);
+            self.counts.meter.doing(Doing::Ready);
+            match sent {
                 Ok(None) => {}
                 Ok(Some((link, privacy))) => {
                     let connection = self.account.connection.as_deref();
@@ -501,9 +523,13 @@ impl Uploader {
         let mut lost = 0;
         loop {
             self.counts.sent.store(before, Ordering::Relaxed);
+            self.counts.meter.restart();
             let session = match session.take() {
                 Some(session) => session,
-                None => self.begin(&feed.path)?,
+                None => {
+                    self.counts.meter.doing(Doing::Asking);
+                    self.begin(&feed.path)?
+                }
             };
             let sent = match self.start_of(feed) {
                 Ok(Some((file, turn))) => self.send(feed, file, turn, &session, before),
@@ -528,6 +554,7 @@ impl Uploader {
 
     /// Waits for the first piece of a video. `None` when it does not come.
     fn start_of(&self, feed: &Feed) -> Result<Option<(Arc<File>, u32)>> {
+        self.counts.meter.doing(Doing::Waiting);
         let (file, turn) = loop {
             if let Some(found) = feed.file() {
                 break found;
@@ -556,6 +583,7 @@ impl Uploader {
             .into_iter()
             .find(|privacy| status["privacyStatus"] == privacy.name());
         let privacy = given.unwrap_or(self.privacy);
+        self.counts.meter.visible_for(privacy.name());
         if privacy != self.privacy {
             eprintln!(
                 "Warning: YouTube made this video {privacy} instead of {}. You can try to change that in YouTube Studio.",
@@ -603,6 +631,7 @@ impl Uploader {
                 return Err(problem.context("the connection with YouTube does not come back"));
             }
             crate::log::note(format_args!("Upload: {problem:#}; trying again"));
+            self.counts.meter.trouble(format!("{problem:#}"));
             self.rest(pause)?;
             pause = (2 * pause).min(Duration::from_secs(60));
             if !again() {
@@ -627,6 +656,7 @@ impl Uploader {
         }
         self.helped = true;
         self.counts.tell(Answer::Helping);
+        self.counts.meter.doing(Doing::Channel);
         details::step(
             "Press \"Create channel\" in the browser that opens; file2video then goes on by itself",
         );
@@ -708,6 +738,7 @@ impl Uploader {
         let mut pause = Duration::from_secs(1);
         loop {
             self.check()?;
+            self.counts.meter.doing(Doing::Waiting);
             let total = match feed.wait(turn, at + PIECE as u64)? {
                 Next::More => None,
                 Next::Last(length) => Some(length),
@@ -745,6 +776,7 @@ impl Uploader {
                     self.counts
                         .sent
                         .store(before + total.unwrap_or(0), Ordering::Relaxed);
+                    self.counts.meter.has(total.unwrap_or(0));
                     return Ok(Sent::Done(video));
                 }
                 Reaction::Lost => return Ok(Sent::Lost),
@@ -771,7 +803,7 @@ impl Uploader {
             hash.update(&buffer[..new as usize]);
             at = has;
             self.counts.sent.store(before + at, Ordering::Relaxed);
-            worker::send("uploaded", &[&(before + at)]);
+            self.counts.meter.has(at);
         }
     }
 
@@ -801,6 +833,7 @@ impl Uploader {
                             .header("Content-Range", format!("bytes */{whole}"))
                             .send_empty()
                     } else {
+                        counts.meter.piece(data.len() as u64);
                         let mut body = Body {
                             data,
                             sent: 0,
@@ -891,6 +924,8 @@ impl Read for Body<'_> {
         let count = left.len().min(buffer.len()).min(1 << 16);
         buffer[..count].copy_from_slice(&left[..count]);
         self.sent += count;
+        let whole = self.sent == self.data.len();
+        self.counts.meter.left(count as u64, whole);
         let sent = self.before + self.sent as u64;
         self.counts.sent.store(sent, Ordering::Relaxed);
         Ok(count)

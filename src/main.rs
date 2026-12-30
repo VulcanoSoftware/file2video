@@ -4269,6 +4269,7 @@ impl Making<'_> {
 
     /// Reads a video back and compares it with the file.
     fn verify(&self, source: Source, video: &Path) -> Result<()> {
+        worker::phase(worker::Phase::Check);
         let job = Restoring {
             password: self.password,
             options: DecodeOptions::default(),
@@ -4286,6 +4287,7 @@ impl Making<'_> {
     /// Makes one video and tells about it.
     fn report(&self, source: Source, output: &Path) -> Result<Made> {
         let start = Instant::now();
+        worker::phase(worker::Phase::Make);
         let made = self.one(source, output)?;
         let frames = made.frames;
         let video = describe(self.tools, output).ok();

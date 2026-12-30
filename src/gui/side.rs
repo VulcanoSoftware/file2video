@@ -6,7 +6,9 @@
 //! those go one by one.
 
 use super::job::{Job, Outcome, Stage};
-use super::{App, Create, Finished, Style, Task, accent, card, explain, name_of};
+use super::{App, Create, Finished, ON_YOUTUBE, Style, Task, accent, card, explain, hint, name_of};
+use super::{numbers, stage_text};
+use crate::worker::Phase;
 use crate::{download, same_file, space};
 use eframe::egui::{self, Align, Layout};
 use std::path::{Path, PathBuf};
@@ -269,20 +271,35 @@ impl App {
         card(ui, "At the same time", |ui| {
             for side in &self.sides {
                 let name = side.create.input.as_deref().unwrap_or(Path::new(""));
+                let (fraction, text) = stage_text(&side.job);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let fraction = match side.job.stage() {
-                        Stage::Working { fraction, .. } => *fraction,
-                        Stage::Finishing => 1.0,
-                        _ => 0.0,
-                    };
                     ui.add(
-                        egui::ProgressBar::new(fraction)
+                        egui::ProgressBar::new(fraction.unwrap_or(0.0))
                             .fill(accent(ui))
                             .desired_width(180.0)
                             .desired_height(10.0),
                     );
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(name_of(name)).truncate());
+                    });
+                });
+                let doing = match side.job.phase() {
+                    Phase::Make => "",
+                    Phase::Check => "Reading it back  -  ",
+                    Phase::Upload => "Uploading to YouTube  -  ",
+                };
+                hint(ui, &format!("{doing}{text}"));
+                ui.push_id(name, |ui| {
+                    ui.collapsing("All numbers", |ui| {
+                        let work = match side.job.phase() {
+                            Phase::Check => side.job.check(),
+                            _ => side.job.main(),
+                        };
+                        numbers(ui, work, false);
+                        if let Some(tube) = side.job.tube() {
+                            ui.strong(ON_YOUTUBE);
+                            numbers(ui, &tube.work, false);
+                        }
                     });
                 });
             }

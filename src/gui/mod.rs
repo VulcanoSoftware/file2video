@@ -17,12 +17,13 @@ use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
 use crate::video::{human_duration, size_text};
+use crate::worker::Phase;
 use crate::youtube::{self, Privacy, account};
 use crate::{details, download, journal, preview};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use forecast::Facts;
 use graph::Graph;
-use job::{Detail, Job, Outcome, Stage};
+use job::{Detail, Job, Outcome, Stage, Work};
 use secret::Strength;
 use side::{Computer, Side};
 use std::collections::{BTreeMap, BTreeSet};
@@ -525,6 +526,52 @@ fn groups(details: &[Detail]) -> impl Iterator<Item = (&'static str, Vec<(&str, 
 fn cards(ui: &mut egui::Ui, details: &[Detail]) {
     for (title, rows) in groups(details) {
         card(ui, title, |ui| table(ui, rows.into_iter()));
+    }
+}
+
+/// How far a job is, and what it is doing.
+fn stage_text(job: &Job) -> (Option<f32>, String) {
+    match job.stage() {
+        Stage::Preparing(what) => (None, format!("{what}...")),
+        Stage::Downloading { bytes } => (
+            None,
+            format!(
+                "Downloading FFmpeg, only needed once ({})...",
+                crate::video::size_text(*bytes)
+            ),
+        ),
+        Stage::Measuring { step, steps } => (
+            Some((*step as f32 - 0.5) / (*steps).max(1) as f32),
+            format!("Measuring what works best on this computer ({step} of {steps})..."),
+        ),
+        Stage::Working { fraction, left } => {
+            let left = left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
+            (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
+        }
+        Stage::Installing => (
+            None,
+            "Installing, this can take several minutes...".to_owned(),
+        ),
+        Stage::Finishing => (Some(1.0), "Finishing...".to_owned()),
+        Stage::Cancelling => (None, "Cancelling and cleaning up...".to_owned()),
+    }
+}
+
+/// The title above an upload that runs next to the rest.
+const ON_YOUTUBE: &str = "Uploading to YouTube";
+
+/// The numbers and the graph of a part of a job. When it is `over`, only what
+/// is still true.
+fn numbers(ui: &mut egui::Ui, work: &Work, over: bool) {
+    let rows = work.rows.iter();
+    let rows = rows.filter(|(name, _)| !over || !name.ends_with(details::NOW));
+    table(
+        ui,
+        rows.map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+    if work.graph.is_ready() {
+        ui.add_space(6.0);
+        work.graph.show(ui);
     }
 }
 
@@ -1338,7 +1385,7 @@ struct App {
     task: Task,
     outcome: Option<Outcome>,
     /// The speed of the last job.
-    graph: Option<Graph>,
+    graphs: Vec<(&'static str, Graph)>,
     /// The files from the queue that were handled.
     finished: Vec<Finished>,
     /// The size of what goes into the video that is being made.
@@ -1378,7 +1425,7 @@ impl App {
             tour: None,
             painting: false,
             player: None,
-            graph: None,
+            graphs: Vec::new(),
             tab: Tab::Create,
             create: Create {
                 input: None,
@@ -2297,7 +2344,21 @@ impl App {
                 input.unwrap_or_default()
             );
         }
+        let phase = job.phase();
+        match phase {
+            Phase::Make => {}
+            Phase::Check if files > 1 => title = format!("Reading back your video. {title}"),
+            Phase::Upload if files > 1 => title = format!("{ON_YOUTUBE}. {title}"),
+            Phase::Check => "Reading back your video".clone_into(&mut title),
+            Phase::Upload => ON_YOUTUBE.clone_into(&mut title),
+        }
         card(ui, &title, |ui| {
+            if phase == Phase::Check {
+                hint(
+                    ui,
+                    "Your video is made. This compares every byte in it with your file, so that you know for sure that you get your file back.",
+                );
+            }
             if let Some(item) = job.item() {
                 ui.label(format!(
                     "Video {} of {}: {}",
@@ -2306,31 +2367,7 @@ impl App {
                     name_of(&item.path)
                 ));
             }
-            let (fraction, text) = match job.stage() {
-                Stage::Preparing(what) => (None, format!("{what}...")),
-                Stage::Downloading { bytes } => (
-                    None,
-                    format!(
-                        "Downloading FFmpeg, only needed once ({})...",
-                        crate::video::size_text(*bytes)
-                    ),
-                ),
-                Stage::Measuring { step, steps } => (
-                    Some((*step as f32 - 0.5) / (*steps).max(1) as f32),
-                    format!("Measuring what works best on this computer ({step} of {steps})..."),
-                ),
-                Stage::Working { fraction, left } => {
-                    let left =
-                        left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
-                    (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
-                }
-                Stage::Installing => (
-                    None,
-                    "Installing, this can take several minutes...".to_owned(),
-                ),
-                Stage::Finishing => (Some(1.0), "Finishing...".to_owned()),
-                Stage::Cancelling => (None, "Cancelling and cleaning up...".to_owned()),
-            };
+            let (fraction, text) = stage_text(job);
             ui.add_space(4.0);
             match fraction {
                 Some(fraction) => {
@@ -2351,10 +2388,6 @@ impl App {
             };
             let running = crate::video::human_duration(job.running().as_secs());
             ui.label(format!("{text}  -  running for {running}"));
-            if job.uploaded() > 0 {
-                let uploaded = size_text(job.uploaded());
-                ui.label(format!("On YouTube so far: {uploaded}"));
-            }
             if let Some(page) = job.page() {
                 ui.horizontal(|ui| {
                     hint(ui, "No page in your browser?");
@@ -2363,14 +2396,14 @@ impl App {
                     }
                 });
             }
-            let live = job.live().iter();
-            table(
-                ui,
-                live.map(|(name, value)| (name.as_str(), value.as_str())),
-            );
-            if job.graph().is_ready() {
-                ui.add_space(6.0);
-                job.graph().show(ui);
+            match phase {
+                Phase::Make => numbers(ui, job.main(), false),
+                Phase::Check => numbers(ui, job.check(), false),
+                Phase::Upload => {
+                    if let Some(tube) = job.tube() {
+                        numbers(ui, &tube.work, false);
+                    }
+                }
             }
             ui.add_space(4.0);
             let busy = matches!(job.stage(), Stage::Cancelling | Stage::Installing);
@@ -2399,6 +2432,30 @@ impl App {
                 );
             }
         });
+        if let Some(job) = &self.job {
+            if let Some(tube) = job.tube().filter(|_| phase != Phase::Upload) {
+                card(ui, ON_YOUTUBE, |ui| {
+                    if let Some(fraction) = tube.fraction {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .fill(accent(ui))
+                                .desired_height(14.0),
+                        );
+                    }
+                    numbers(ui, &tube.work, false);
+                });
+            }
+            // What was busy before this.
+            for (own, title, work) in [
+                (Phase::Check, "The video was read back", job.check()),
+                (Phase::Make, "The video is made", job.main()),
+            ] {
+                if own != phase && !work.rows.is_empty() {
+                    card(ui, title, |ui| numbers(ui, work, true));
+                }
+            }
+        }
         self.show_sides(ui);
         if let Some(job) = &self.job {
             cards(ui, job.details());
@@ -2548,8 +2605,8 @@ impl App {
         if let Outcome::Done { details, .. } | Outcome::Failed { details, .. } = outcome
             && !details.is_empty()
         {
-            if let Some(graph) = self.graph.as_ref().filter(|graph| graph.is_ready()) {
-                card(ui, "Speed", |ui| graph.show(ui));
+            for (title, graph) in &self.graphs {
+                card(ui, title, |ui| graph.show(ui));
             }
             cards(ui, details);
             if ui.button("Copy all details").clicked() {
@@ -2798,7 +2855,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(500));
             if let Some(outcome) = job.poll() {
                 let took = job.typical();
-                self.graph = Some(job.take_graph());
+                self.graphs = job.take_graphs();
                 self.heard(&mut job, &outcome);
                 self.contents.single = job
                     .single()
@@ -3966,6 +4023,51 @@ exit 1"#;
         frames_until(&mut app, &ctx, |app| app.leaving.is_empty());
         assert_eq!(app.tube.links.len(), 1);
         assert_eq!(app.create.waiting, [temp.path().join("1.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_window_says_what_it_is_busy_with() {
+        // Every step waits until the window showed the one before.
+        let worker = r#"step() { while [ ! -e "$1" ]; do sleep 0.01; done; }
+printf '@phase\tmake\n@live\tFrames\t1 of 9\tSpeed now\t5 fps\n@tube\t9\t5\t10\tPieces\t1 of 2\n' >&2
+step a; printf '@phase\tcheck\n@live\tFrames\t2 of 9\n' >&2
+step b; printf '@phase\tupload\n@tube\t9\t7\t10\tPieces\t2 of 2\n' >&2
+read -r wait; exit 1"#;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = with_worker(dir, &format!("cd '{}'\n{worker}", dir.display()), &[10]);
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        let shows = |app: &mut App, there: &[&str], gone: &[&str]| {
+            let since = Instant::now();
+            loop {
+                let shapes = frame(app, &ctx, Vec::new());
+                let has = |text: &&str| {
+                    shapes.iter().any(|clipped| match &clipped.shape {
+                        egui::Shape::Text(shape) => shape.galley.text() == *text,
+                        _ => false,
+                    })
+                };
+                if there.iter().all(has) && !gone.iter().any(has) {
+                    break;
+                }
+                assert!(since.elapsed() < Duration::from_secs(60), "{there:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (make, check) = ("Creating your video", "Reading back your video");
+        let now = ["1 of 9", "5 fps", ON_YOUTUBE, "1 of 2"];
+        shows(&mut app, &[&[make], &now[..]].concat(), &[check]);
+        fs::write(dir.join("a"), "").unwrap();
+        // The numbers of what is ready stay, but not its last speed.
+        let now = [check, "2 of 9", ON_YOUTUBE, "The video is made", "1 of 9"];
+        shows(&mut app, &now, &[make, "5 fps"]);
+        fs::write(dir.join("b"), "").unwrap();
+        let now = [ON_YOUTUBE, "2 of 2", "The video was read back", "2 of 9"];
+        shows(&mut app, &now, &[make, check, "1 of 2"]);
+        app.job.as_mut().unwrap().cancel();
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
     }
 
     #[cfg(unix)]

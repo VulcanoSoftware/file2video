@@ -201,6 +201,57 @@ pub fn live(rows: &[(&'static str, String)]) {
     }
 }
 
+/// What a job that makes a video is busy with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Make,
+    /// Reading the new video back.
+    Check,
+    /// Only the upload is not ready yet.
+    Upload,
+}
+
+impl Phase {
+    const ALL: [(Self, &str); 3] = [
+        (Self::Make, "make"),
+        (Self::Check, "check"),
+        (Self::Upload, "upload"),
+    ];
+
+    pub fn named(name: &str) -> Option<Self> {
+        let mut all = Self::ALL.into_iter();
+        all.find_map(|(phase, own)| (own == name).then_some(phase))
+    }
+}
+
+/// Tells that something else starts, which has its own title in the window.
+pub fn phase(phase: Phase) {
+    let name = Phase::ALL.into_iter().find(|(known, _)| *known == phase);
+    send("phase", &[&name.expect("all are there").1]);
+}
+
+/// How far the upload is that runs next to everything else.
+#[derive(Debug, PartialEq)]
+pub struct Sent {
+    /// Everything that went over the internet, also what had to go again.
+    pub traffic: u64,
+    /// Of this video. The size is zero as long as nobody knows it.
+    pub sent: u64,
+    pub size: u64,
+}
+
+pub fn tube(sent: &Sent, rows: &[(&'static str, String)]) {
+    let mut fields: Vec<&dyn std::fmt::Display> = vec![&sent.traffic, &sent.sent, &sent.size];
+    for (name, value) in rows {
+        fields.extend([name as &dyn std::fmt::Display, value]);
+    }
+    send("tube", &fields);
+}
+
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
 /// Marks everything until it is dropped as trial encodes.
 pub struct Measuring;
 
