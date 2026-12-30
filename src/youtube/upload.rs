@@ -7,7 +7,7 @@
 //! on YouTube. A connection that breaks continues where it was.
 
 use super::account::Account;
-use super::{Privacy, link, web};
+use super::{Privacy, link, setup, web};
 use crate::mp4::read_at;
 use crate::video::size_text;
 use crate::{details, report, worker};
@@ -31,6 +31,23 @@ const PIECE: usize = 64 * UNIT;
 const PATIENCE: Duration = Duration::from_secs(3600);
 /// How often YouTube may lose what it had, before this gives up.
 const TRIES: u32 = 3;
+
+/// How long YouTube may be too busy, before that is something else.
+const BUSY: Duration = Duration::from_secs(120);
+/// How long the making of a video waits for the first answer of YouTube.
+const FIRST: Duration = Duration::from_secs(20);
+
+/// The window looks for these. The first two are for the user to solve.
+pub const NO_CHANNEL: &str = "this Google account has no YouTube channel yet";
+pub const API_OFF: &str = "YouTube is not turned on for your project at Google";
+pub const NOT_THERE: &str = "is ready, but is not on YouTube";
+
+/// Whether an upload can only work after somebody does something.
+fn needs_user(problem: &str) -> bool {
+    [NO_CHANNEL, API_OFF, super::account::NOT_CONNECTED]
+        .iter()
+        .any(|text| problem.contains(text))
+}
 
 /// The video that is being made now, if somebody wants to upload it.
 static CURRENT: Mutex<Option<Arc<Feed>>> = Mutex::new(None);
@@ -67,6 +84,8 @@ struct State {
     /// Goes up when the video starts from the beginning again.
     turn: u32,
     phase: Phase,
+    /// YouTube gave its first answer; what the user has to do, if anything.
+    answer: Option<Option<String>>,
 }
 
 /// Tells the thread that uploads about a video that is being made.
@@ -118,6 +137,25 @@ impl Feed {
             let waited = self.changed.wait_timeout(state, wait);
             state = waited.unwrap_or_else(|error| error.into_inner()).0;
         }
+    }
+
+    /// Waits for the first answer of YouTube, but not for long. Fails when
+    /// making a video to upload is useless.
+    fn wait_for_answer(&self) -> Result<()> {
+        let since = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while since.elapsed() < FIRST {
+            worker::check()?;
+            match &state.answer {
+                Some(Some(problem)) => bail!("{problem}"),
+                Some(None) => break,
+                None => {}
+            }
+            let wait = Duration::from_millis(250);
+            let waited = self.changed.wait_timeout(state, wait);
+            state = waited.unwrap_or_else(|error| error.into_inner()).0;
+        }
+        Ok(())
     }
 
     /// The file, and which one it is.
@@ -173,6 +211,8 @@ pub struct Uploads {
     videos: Option<Sender<Arc<Feed>>>,
     thread: Option<JoinHandle<Vec<(PathBuf, anyhow::Error)>>>,
     counts: Arc<Counts>,
+    /// Whether YouTube was asked for permission for a video.
+    asked: AtomicBool,
 }
 
 impl Uploads {
@@ -194,6 +234,7 @@ impl Uploads {
             videos: Some(videos),
             thread: Some(thread),
             counts,
+            asked: AtomicBool::new(false),
         })
     }
 
@@ -204,6 +245,7 @@ impl Uploads {
                 file: None,
                 turn: 0,
                 phase: Phase::Making,
+                answer: None,
             }),
             changed: Condvar::new(),
         });
@@ -214,11 +256,17 @@ impl Uploads {
         feed
     }
 
-    /// Uploads the video that will be made now. It gets this name.
-    pub fn follow(&self, path: &Path) -> Following {
-        let feed = self.add(path);
-        *current() = Some(feed.clone());
-        Following(feed)
+    /// Uploads the video that will be made now. It gets this name. Fails when
+    /// YouTube will not accept it before the user does something.
+    pub fn follow(&self, path: &Path) -> Result<Following> {
+        let following = Following(self.add(path));
+        // Later ones can have to wait for the ones before them.
+        if !self.asked.swap(true, Ordering::Relaxed) {
+            details::step("Asking YouTube");
+            following.0.wait_for_answer()?;
+        }
+        *current() = Some(following.0.clone());
+        Ok(following)
     }
 
     /// Uploads a video that is ready, unless an earlier job did that.
@@ -232,6 +280,7 @@ impl Uploads {
 
     /// Uploads a video that is ready.
     pub fn upload(&self, path: &Path) -> Result<()> {
+        self.asked.store(true, Ordering::Relaxed);
         Following(self.add(path)).ready()?;
         Ok(())
     }
@@ -273,12 +322,9 @@ impl Uploads {
         if problems.is_empty() {
             return Ok(());
         }
-        let problems = problems.iter().map(|(path, error)| {
-            format!(
-                "{} is ready, but is not on YouTube: {error:#}",
-                path.display()
-            )
-        });
+        let problems = problems
+            .iter()
+            .map(|(path, error)| format!("{} {NOT_THERE}: {error:#}", path.display()));
         bail!(
             "{}. Upload it later with \"file2video upload\"",
             problems.collect::<Vec<_>>().join("; ")
@@ -381,26 +427,25 @@ impl Uploader {
     /// Uploads one video, and gives its link. `None` when there was no video.
     fn video(&mut self, feed: &Feed) -> Result<Option<(String, Privacy)>> {
         let before = self.counts.sent.load(Ordering::Relaxed);
+        // First, because the user may have to do something before this works.
+        let first = self.begin(&feed.path);
+        let problem = first.as_ref().err().map(|error| format!("{error:#}"));
+        feed.change(|state| state.answer = Some(problem.filter(|text| needs_user(text))));
+        let mut session = Some(first?);
         let mut lost = 0;
         loop {
             self.counts.sent.store(before, Ordering::Relaxed);
-            let (file, turn) = loop {
-                if let Some(found) = feed.file() {
-                    break found;
-                }
-                if let Next::Gone = feed.wait(0, 0)? {
-                    return Ok(None);
-                }
-                self.check()?;
+            let session = match session.take() {
+                Some(session) => session,
+                None => self.begin(&feed.path)?,
             };
-            if let Next::Gone = feed.wait(turn, PIECE as u64)? {
-                return Ok(None);
-            }
-            let session = self.begin(&feed.path)?;
-            let sent = self.send(feed, file, turn, &session, before);
-            // Tells YouTube that the rest does not come.
+            let sent = match self.start_of(feed) {
+                Ok(Some((file, turn))) => self.send(feed, file, turn, &session, before),
+                Ok(None) => Ok(Sent::Gone),
+                Err(error) => Err(error),
+            };
             if !matches!(sent, Ok(Sent::Done(_) | Sent::Lost)) {
-                let _ = web::api().delete(&session).call();
+                forget(&session);
             }
             match sent? {
                 Sent::Done(video) => return self.done(&video).map(Some),
@@ -413,6 +458,21 @@ impl Uploader {
                 }
             }
         }
+    }
+
+    /// Waits for the first piece of a video. `None` when it does not come.
+    fn start_of(&self, feed: &Feed) -> Result<Option<(Arc<File>, u32)>> {
+        let (file, turn) = loop {
+            if let Some(found) = feed.file() {
+                break found;
+            }
+            if let Next::Gone = feed.wait(0, 0)? {
+                return Ok(None);
+            }
+            self.check()?;
+        };
+        let next = feed.wait(turn, PIECE as u64)?;
+        Ok((!matches!(next, Next::Gone)).then_some((file, turn)))
     }
 
     fn done(&self, video: &Value) -> Result<(String, Privacy)> {
@@ -459,6 +519,10 @@ impl Uploader {
                     continue;
                 }
                 Ok(answer) if answer.status < 500 && !matches!(answer.status, 408 | 429) => {
+                    return Ok(Some(answer));
+                }
+                // Google also says this when the limit of the day is reached.
+                Ok(answer) if answer.status == 429 && started.elapsed() > BUSY => {
                     return Ok(Some(answer));
                 }
                 Ok(answer) => anyhow::anyhow!(answer.problem()),
@@ -665,6 +729,31 @@ impl Uploader {
     }
 }
 
+/// Tells YouTube that the rest does not come.
+fn forget(session: &str) {
+    let _ = web::api().delete(session).call();
+}
+
+/// Checks right after connecting that this account can upload, instead of when
+/// somebody made a video. Sends no video.
+pub fn check(account: Account) -> Result<()> {
+    let mut sender = Uploader {
+        account,
+        privacy: Privacy::Private,
+        counts: Arc::default(),
+    };
+    match sender.begin(Path::new("file2video.mp4")) {
+        Ok(session) => forget(&session),
+        Err(error) if needs_user(&format!("{error:#}")) => return Err(error),
+        // The limit of today, for example, says nothing about tomorrow.
+        Err(error) => {
+            worker::check()?;
+            eprintln!("Warning: YouTube did not accept a video now: {error:#}");
+        }
+    }
+    Ok(())
+}
+
 /// How an upload ended.
 enum Sent {
     Done(Value),
@@ -726,18 +815,17 @@ fn title(path: &Path) -> String {
 /// Why YouTube refuses a video, for people.
 fn refusal(answer: &web::Answer) -> String {
     let advice = match answer.reason().as_str() {
-        "quotaExceeded" | "dailyLimitExceeded" | "rateLimitExceeded" => {
-            "file2video uploaded as many videos today as Google allows for all its users together; try again tomorrow, or upload the video yourself at https://www.youtube.com/upload"
+        "quotaExceeded" | "dailyLimitExceeded" | "rateLimitExceeded" | "RESOURCE_EXHAUSTED" => {
+            "you uploaded as many videos today as Google allows for your project; try again tomorrow, or upload the video yourself at https://www.youtube.com/upload".to_owned()
         }
         "uploadLimitExceeded" => {
-            "you uploaded as many videos as YouTube allows for your account today; try again tomorrow"
+            "you uploaded as many videos as YouTube allows for your channel today; try again tomorrow".to_owned()
         }
-        "youtubeSignupRequired" => {
-            "this Google account has no YouTube channel yet; make one at https://www.youtube.com/create_channel"
-        }
-        "accessNotConfigured" => {
-            "the YouTube Data API is not turned on for this client in the Google Cloud Console"
-        }
+        "youtubeSignupRequired" => format!("{NO_CHANNEL}; make one at {}", setup::CHANNEL),
+        "accessNotConfigured" => format!(
+            "{API_OFF}; press \"Enable\" at {} and wait a few minutes",
+            setup::page_of(setup::API, super::account::project(None).as_deref())
+        ),
         _ => return format!("YouTube refused the video: {}", answer.problem()),
     };
     format!("{advice} ({})", answer.problem())

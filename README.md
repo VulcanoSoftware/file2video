@@ -62,7 +62,7 @@ Double-click `file2video` (or start it without arguments) to use it without a te
 
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
-- **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. Connect your account once, in your own browser. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
+- **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. The first time, the window helps you step by step to connect your account. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 More that the window can do:
@@ -320,18 +320,30 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 ### Straight to and from YouTube
 
 ```sh
-./file2video youtube connect                                     # once: log in, in your browser
+./file2video youtube connect                                     # once: shows the steps, and logs in
 ./file2video encode notes.zip notes.mp4 --youtube                # uploads while it makes the video
 ./file2video decode "https://youtu.be/<id>" notes.zip            # downloads and restores
 ```
 
+**The first time.** YouTube only takes videos from programs that are registered at Google. Everybody makes their own registration, once: it is free, needs no credit card and takes a few minutes. The window shows these steps one by one (*Set up YouTube*), with a button for every page; `youtube connect` prints them. Use the Google account of your YouTube channel in every step.
+
+1. [Make a YouTube channel](https://www.youtube.com/create_channel), if you do not have one. Any name is good.
+2. [Confirm your phone number](https://www.youtube.com/verify). Without that, YouTube refuses every video of more than 15 minutes.
+3. [Register file2video](https://console.cloud.google.com/auth/overview/personal?clientType=desktop): choose *Desktop app*, press *Continue*, and then *Download JSON*. Google only shows that file once.
+4. [Turn on YouTube](https://console.cloud.google.com/apis/library/youtube.googleapis.com): press *Enable*, for the project of step 3.
+5. Press *Connect YouTube* in the window, or run `youtube connect`, and log in with the same account. file2video finds the file in your Downloads folder by itself; otherwise drop it on the window, or use `--client <FILE>`.
+
+file2video then checks at once whether YouTube accepts videos from you, and says what is missing. Step 3 uses the "Personal mode" of Google: only you can use the registration, and nobody has to review it. You can also make a normal *Desktop app* client in the [Google Cloud Console](https://console.cloud.google.com/auth/clients), for example in a project that you already have. Then press *Publish app* under *Audience*, because Google otherwise ends the login after 7 days, and go on with *Advanced* when Google says that it has not verified the app.
+
+Google allows about 100 uploads per day for your registration, and YouTube has its own daily limit for a channel. A video counts as one upload, however large it is. When a limit is reached, the video is still made and stays on your computer: send it later with the button *Upload to YouTube*, or with [`upload`](#upload-video).
+
 **Uploading.** `--youtube` works for grey videos and with `--stealth`, and turns on `--online` and `--split youtube`. The upload runs next to the making of the video, so together they take about as long as the slower of the two. The end of the video is only sent after the whole video is ready (and checked, with `--verify`): when something fails before that, or when you stop, no video appears on YouTube. The video also stays on your computer.
 
 - Who can see it: `--youtube` (or `--youtube=unlisted`) for people with the link, `--youtube=private` for only you, `--youtube=public` for everybody. A private video cannot be restored from its link. When YouTube itself chooses something else, file2video says so.
-- file2video only asks for permission to upload videos. It cannot see or remove what is on your channel. The permission stays on your computer, in a file that only you can read (on Windows, in your own `AppData`); `youtube disconnect` takes it back. Your password never comes near file2video, because you log in at Google.
+- file2video only asks for permission to upload videos. It cannot see or remove what is on your channel. The permission stays on your computer, in a file that only you can read (on Windows, in your own `AppData`); `youtube disconnect` takes it back, and only keeps your registration for the next time. Your password never comes near file2video, because you log in at Google.
 - After a problem with the connection, the upload goes on where it was. Run the same command again to continue a file in several videos: what is on YouTube already is not uploaded twice.
 - [`upload`](#upload-video) sends a video that you made before.
-- YouTube only accepts videos of more than 15 minutes from accounts with a [verified phone number](https://www.youtube.com/verify).
+- When your account cannot upload yet, for example without a channel, file2video says so before it makes the video.
 
 **Restoring.** Give the link instead of a video to `decode`, `verify` or `open`; give the links of all videos when the file was spread over several. YouTube first shows a new video in low quality, which is not enough. Wait until 1080p or higher (the size of your video) can be chosen; for a long video that takes hours.
 
@@ -339,8 +351,6 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 - The downloaded video is put next to the result, and removed when the file is back. After a wrong password or another failure it stays, so that the next try needs no download.
 
 **Before you rely on it:** YouTube's terms do not allow downloading in other ways than its own buttons, and it can refuse or remove videos like these. Restore a file from its link once before you delete the original, and do not let YouTube be the only place.
-
-This program contains the registration at Google when it was built with one, like the [releases](#uploading-to-youtube) can be. Otherwise `youtube connect` needs the file of [your own registration](#uploading-to-youtube): `youtube connect --client client_secret.json`.
 
 **Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.07x with `--stealth-dense`, and is ready many times sooner.
 
@@ -476,7 +486,7 @@ Puts videos on your YouTube channel that `encode --online` made before, and prin
 
 ### `youtube connect`, `youtube disconnect` and `youtube status`
 
-Connects file2video to your YouTube account, takes that permission back, or says whether there is one. `connect --client <FILE>` uses [your own registration](#uploading-to-youtube) at Google.
+Connects file2video to your YouTube account, takes that permission back, or says whether there is one. The first time, `connect` shows [how to register at Google](#straight-to-and-from-youtube), and takes the file that comes out of that from your Downloads folder or from `--client <FILE>`.
 
 ### `open <INPUT>...`
 
@@ -766,19 +776,9 @@ cargo test --release --locked ecc_throughput -- --ignored --nocapture
 
 CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 
-### Uploading to YouTube
+### The code for YouTube
 
-Everybody who uploads needs a program that is registered at Google. You do that once, for free, and then it works for all your users:
-
-1. Make a project in the [Google Cloud Console](https://console.cloud.google.com/) and turn on the *YouTube Data API v3* for it.
-2. Fill in the consent screen (*Google Auth Platform*): the name of the app, your email address, *External*, and the scope `https://www.googleapis.com/auth/youtube.upload`.
-3. Under *Audience*, choose *Publish app*. While the app is in *Testing*, only the people that you list there can log in, and they have to do it again every 7 days. Google shows "Google hasn't verified this app" until it has checked the app; users can go on with *Advanced*. Google limits how many users can do that before the check.
-4. Under *Clients*, create one of the type *Desktop app*, and download its file.
-5. In the settings of the repository, under *Secrets and variables* > *Actions*, add the variable `FILE2VIDEO_YOUTUBE_CLIENT_ID` and the secret `FILE2VIDEO_YOUTUBE_CLIENT_SECRET` with the two values from that file. CI builds them into the programs. For your own build, set them as environment variables.
-
-Google knows that the "secret" of a desktop app can be read from the program, and does not treat it as one. Without these settings everything still builds; users then give their own file with `youtube connect --client`. The project has a daily quota that all users share (by default about 100 uploads); more can be requested from Google. A video counts as one upload, however large it is.
-
-The code is in [`src/youtube`](src/youtube): `account.rs` logs in, `upload.rs` follows the video while it is made, `fetch.rs` gets yt-dlp and downloads, and `web.rs` has the addresses of Google. [`tests/youtube.rs`](tests/youtube.rs) runs all of it against an imitation of YouTube, so the tests need no account and no internet.
+The code is in [`src/youtube`](src/youtube): `setup.rs` has the steps to register at Google, `account.rs` logs in, `upload.rs` follows the video while it is made, `fetch.rs` gets yt-dlp and downloads, and `web.rs` has the addresses of Google. [`tests/youtube.rs`](tests/youtube.rs) runs all of it against an imitation of YouTube, so the tests need no account and no internet.
 
 ## Releases
 

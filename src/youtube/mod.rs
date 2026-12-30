@@ -2,20 +2,21 @@
 //!
 //! - `web.rs`: the addresses of Google, and sending requests to them.
 //! - `account.rs`: connecting a YouTube account, once, in the browser.
+//! - `setup.rs`: the steps to register at Google, which every user does once.
 //! - `upload.rs`: sending a video, also while it is still being made.
 //! - `fetch.rs`: getting a video from a link, with yt-dlp.
 //!
 //! When YouTube changes something, downloading is repaired by a new yt-dlp,
 //! which file2video gets by itself, and uploading uses the official API, which
-//! rarely changes. The README says how to register the program with Google
-//! ("For developers").
+//! rarely changes.
 
 pub mod account;
 pub mod fetch;
+pub mod setup;
 mod upload;
 mod web;
 
-pub use upload::{Uploads, follows};
+pub use upload::{API_OFF, NO_CHANNEL, NOT_THERE, Uploads, follows};
 
 use anyhow::{Result, bail};
 use clap::ValueEnum;

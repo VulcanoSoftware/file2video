@@ -34,7 +34,7 @@ const STEPS: [Step; 8] = [
         tab: Tab::Create,
         card: "YouTube",
         title: "Put it on YouTube",
-        text: "file2video can upload the video while it is being made. Connect your account once, in your browser. Later, the link is enough to get your file back.",
+        text: "file2video can upload the video while it is being made. The first time, it helps you step by step to set that up. Later, the link is enough to get your file back.",
     },
     Step {
         tab: Tab::Create,

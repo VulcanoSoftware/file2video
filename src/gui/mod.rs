@@ -17,7 +17,7 @@ use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
 use crate::video::{human_duration, size_text};
-use crate::youtube::Privacy;
+use crate::youtube::{self, Privacy, account};
 use crate::{details, download, journal, preview};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke, Vec2};
 use forecast::Facts;
@@ -635,6 +635,8 @@ enum Task {
     /// Log in at YouTube.
     Connect,
     Disconnect,
+    /// Send videos to YouTube that are ready.
+    Upload,
 }
 
 /// How a file from the queue ended.
@@ -664,6 +666,8 @@ enum Field {
     Folder,
     /// Who this program is at Google.
     Client,
+    /// Videos to send to YouTube.
+    Upload,
 }
 
 struct Create {
@@ -1458,10 +1462,18 @@ impl App {
             | Field::Background
             | Field::PackBackground
             | Field::Video
-            | Field::Client => path.is_file(),
+            | Field::Client
+            | Field::Upload => path.is_file(),
         };
         if !fits {
             self.notice = Some(format!("\"{}\" is not a file.", name_of(&path)));
+            return;
+        }
+        if field == Field::Client && !account::is_client(&path) {
+            self.notice = Some(format!(
+                "\"{}\" is not the file from Google. Choose \"Desktop app\" there, and download the file again.",
+                name_of(&path)
+            ));
             return;
         }
         match field {
@@ -1512,6 +1524,7 @@ impl App {
             }
             Field::Folder => self.restore.folder = Some(path),
             Field::Client => self.tube.client = Some(path),
+            Field::Upload => self.tube.send(vec![path], self.create.upload),
         }
     }
 
@@ -1538,6 +1551,12 @@ impl App {
     }
 
     fn dropped_all(&mut self, mut paths: Vec<PathBuf>) {
+        if self.tube.setup.is_some() {
+            if !paths.is_empty() {
+                self.choose(Field::Client, paths.remove(0));
+            }
+            return;
+        }
         match paths.len() {
             0 => {}
             1 => self.dropped(paths.remove(0)),
@@ -1584,6 +1603,7 @@ impl App {
                 .background
                 .as_deref()
                 .or(self.create.background.as_deref()),
+            Field::Upload => self.create.output.as_deref(),
             Field::Folder | Field::Client => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
@@ -1628,7 +1648,7 @@ impl App {
                     .add_filter("Videos", &VIDEO_EXTENSIONS)
                     .pick_file()
             ),
-            Field::Video | Field::AddVideo => wait_for!(
+            Field::Video | Field::AddVideo | Field::Upload => wait_for!(
                 dialog
                     .set_title("Choose videos")
                     .add_filter("Videos", &["mp4", "mkv", "webm"])
@@ -1637,7 +1657,7 @@ impl App {
             ),
             Field::Client => wait_for!(
                 dialog
-                    .set_title("Choose the file from the Google Cloud Console")
+                    .set_title("Choose the file from Google")
                     .add_filter("JSON", &["json"])
                     .pick_file()
             ),
@@ -1673,6 +1693,7 @@ impl App {
                 (false, _) => "Something did not work. Open the window to see what.",
                 (true, Task::Create | Task::Add) => "Your video is ready.",
                 (true, Task::Check) => "The video is healthy.",
+                (true, Task::Upload) => "Your video is on YouTube.",
                 (true, _) => "Your file is restored.",
             });
         }
@@ -1685,13 +1706,7 @@ impl App {
     /// Handles the end of a job, and starts with the next file of the queue.
     fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
         if matches!(self.task, Task::Connect | Task::Disconnect) {
-            match (self.task, &outcome) {
-                (Task::Disconnect, _) => self.look_for_account(),
-                (_, Outcome::Done { .. }) => self.tube.connected = true,
-                // An account that stopped working is still there, but
-                // does not work again.
-                _ => {}
-            }
+            self.account_changed(&outcome);
             if let Outcome::Failed { .. } = outcome {
                 self.settle(outcome, ctx);
             }
@@ -1736,7 +1751,10 @@ impl App {
             self.show_side(0);
             return;
         }
-        if create.waiting.is_empty() || create.together {
+        // The other files stay, for when that is solved.
+        let stuck = matches!(&outcome, Outcome::Failed { message, .. } if tube::is_stuck(message));
+        if create.waiting.is_empty() || create.together || stuck {
+            self.stop_sides();
             self.settle(outcome, ctx);
             return;
         }
@@ -1762,7 +1780,7 @@ impl App {
         self.task = task;
         self.contents = Contents::default();
         self.size = self.facts.size(&self.create, ctx);
-        let account = tube::arguments(task, self.tube.client.as_deref());
+        let account = self.tube.arguments(task);
         let nothing = Zeroizing::default();
         let (arguments, password) = match self.tab {
             _ if account.is_some() => (account, &nothing),
@@ -2256,6 +2274,7 @@ impl App {
             Task::Describe => "Looking into your video",
             Task::Connect => "Connecting YouTube",
             Task::Disconnect => "Disconnecting YouTube",
+            Task::Upload => "Uploading to YouTube",
         }
         .to_owned();
         let waiting = match self.create.together {
@@ -2419,6 +2438,7 @@ impl App {
                         Task::Describe => "Inside this video",
                         // These end without this page.
                         Task::Connect | Task::Disconnect => "Ready",
+                        Task::Upload => "Your video is on YouTube",
                     };
                     ui.label(RichText::new(title).heading().color(SUCCESS));
                     for path in paths {
@@ -2466,6 +2486,11 @@ impl App {
                 card(ui, "", |ui| {
                     ui.label(RichText::new(title).heading().color(DANGER));
                     ui.label(text);
+                    if let Some((label, page)) = tube::cure(message)
+                        && ui.add(primary(ui, label)).clicked()
+                    {
+                        youtube::show_page(&page);
+                    }
                     if !paths.is_empty() {
                         ui.label("These are ready:");
                         for path in paths {
@@ -2486,6 +2511,10 @@ impl App {
             }
         }
         self.uploaded_card(ui);
+        self.left_card(ui);
+        let Some(outcome) = &self.outcome else {
+            return false;
+        };
         if let (Outcome::Done { files, details, .. }, Some(video)) = (outcome, &self.restore.video)
         {
             let reading = Reading {
@@ -2679,7 +2708,34 @@ fn explain(message: &str) -> (&'static str, String) {
             "This video was not made with file2video, or a site or app compressed it again and destroyed the data.".to_owned(),
         );
     }
-    if message.contains(crate::youtube::account::NOT_CONNECTED) {
+    if let Some((_, reason)) = message.split_once(youtube::NOT_THERE) {
+        let (_, reason) = if tube::is_stuck(message) {
+            explain(reason)
+        } else {
+            let reason = reason.trim_start_matches(": ");
+            let reason = reason
+                .split_once(". Upload it later")
+                .map_or(reason, |cut| cut.0);
+            ("", format!("YouTube did not take it: {reason}."))
+        };
+        return (
+            "Your video is ready, but not on YouTube yet",
+            format!("The video is safe on your computer. {reason}"),
+        );
+    }
+    if message.contains(youtube::NO_CHANNEL) {
+        return (
+            "Your Google account has no YouTube channel yet",
+            "Without a channel, nobody can upload. Press the button and make one; it is free, and any name is good. Then try again here.".to_owned(),
+        );
+    }
+    if message.contains(youtube::API_OFF) {
+        return (
+            "YouTube is not turned on yet",
+            "Your project at Google may not use YouTube yet. Press the button, and then \"Enable\" on that page. Is it on already? Then wait five minutes. Then try again here.".to_owned(),
+        );
+    }
+    if message.contains(account::NOT_CONNECTED) {
         return (
             "YouTube is not connected",
             "Your permission is not there, or not any more. Go back and press \"Connect YouTube\"."
@@ -2711,7 +2767,12 @@ impl eframe::App for App {
             let field = *field;
             self.dialog = None;
             if let Some(paths) = chosen {
-                self.choose_all(field, paths);
+                if field == Field::Upload {
+                    self.tube.send(paths, self.create.upload);
+                    self.start(Task::Upload, &ctx);
+                } else {
+                    self.choose_all(field, paths);
+                }
             }
             if matches!(field, Field::PackFiles | Field::PackFolder) {
                 if self.notice.is_some() {
@@ -2779,7 +2840,8 @@ impl eframe::App for App {
                     ui.heading("file2video");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.painting |= ui.button("Colours").clicked();
-                        if idle && self.tour.is_none() && ui.button("Tour").clicked() {
+                        let free = idle && self.tour.is_none() && self.tube.setup.is_none();
+                        if free && ui.button("Tour").clicked() {
                             self.tour = Some(Tour::default());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2789,7 +2851,7 @@ impl eframe::App for App {
                     });
                 });
                 let before = self.tab;
-                ui.add_enabled_ui(idle, |ui| {
+                ui.add_enabled_ui(idle && self.tube.setup.is_none(), |ui| {
                     choices(
                         ui,
                         &mut self.tab,
@@ -2813,6 +2875,10 @@ impl eframe::App for App {
                 self.settings.toured = true;
                 self.remember();
             }
+        } else if idle && self.tube.setup.is_some() {
+            egui::Panel::bottom("steps")
+                .frame(panel)
+                .show(ui, |ui| self.setup_buttons(ui));
         } else if idle {
             egui::Panel::bottom("action").frame(panel).show(ui, |ui| {
                 if let Some(notice) = &self.notice {
@@ -2830,19 +2896,19 @@ impl eframe::App for App {
                 if self.tab == Tab::Create {
                     self.create.ask_about_lost(ui);
                 }
+                let first = self.tube.first().filter(|_| self.create.upload.is_some());
                 let (label, missing) = match self.tab {
                     Tab::Create => (
-                        if !self.create.waiting.is_empty() && !self.create.together {
+                        if let Some((label, _)) = first {
+                            label
+                        } else if !self.create.waiting.is_empty() && !self.create.together {
                             "Create all videos"
                         } else if self.create.unfinished.is_some() || self.create.partial {
                             "Continue"
                         } else {
                             "Create video"
                         },
-                        self.create
-                            .missing()
-                            .or((self.create.upload.is_some() && !self.tube.connected)
-                                .then_some("Connect YouTube first")),
+                        self.create.missing(),
                     ),
                     Tab::Restore => (
                         if self.restore.more.is_empty()
@@ -2858,10 +2924,12 @@ impl eframe::App for App {
                 };
                 let button = primary(ui, missing.unwrap_or(label));
                 if wide(ui, 46.0, missing.is_none(), button).clicked() {
-                    task = Some(match self.tab {
-                        Tab::Create => Task::Create,
-                        Tab::Restore => Task::Restore,
-                    });
+                    match (self.tab, first) {
+                        (Tab::Create, Some((_, Some(connect)))) => task = Some(connect),
+                        (Tab::Create, Some((_, None))) => self.tube.set_up(),
+                        (Tab::Create, None) => task = Some(Task::Create),
+                        (Tab::Restore, _) => task = Some(Task::Restore),
+                    }
                 }
             });
         }
@@ -2877,13 +2945,16 @@ impl eframe::App for App {
                         if self.result(ui) {
                             let done = matches!(self.outcome.take(), Some(Outcome::Done { .. }));
                             self.finished.clear();
-                            self.tube.links.clear();
+                            let output = self.create.output.as_ref();
+                            let sent = self.task == Task::Upload
+                                && self.tube.links.iter().any(|(path, _)| Some(path) == output);
+                            self.tube.forget();
                             self.shut_down_problem = None;
                             self.facts.forget();
                             if self.tab == Tab::Create && !done {
                                 self.create.find_output();
                             }
-                            if done && matches!(self.task, Task::Create | Task::Restore) {
+                            if done && (sent || matches!(self.task, Task::Create | Task::Restore)) {
                                 match self.tab {
                                     Tab::Create => {
                                         self.create.unfinished = None;
@@ -2902,6 +2973,7 @@ impl eframe::App for App {
                         }
                     } else {
                         let (field, chosen) = match self.tab {
+                            _ if self.tube.setup.is_some() => self.setup_page(ui),
                             Tab::Create => self.create_form(ui),
                             Tab::Restore => self.restore_form(ui),
                         };
@@ -2917,10 +2989,19 @@ impl eframe::App for App {
             self.outcome = None;
             task = Some(Task::Restore);
         }
+        if let Some(next) = self.tube.next.take() {
+            // After connecting, the videos are still there to upload.
+            if next == Task::Upload {
+                self.outcome = None;
+            }
+            task = Some(next);
+        }
         if let Some(task) = task {
-            self.finished.clear();
+            if task != Task::Connect {
+                self.finished.clear();
+            }
             if task == Task::Create {
-                self.tube.links.clear();
+                self.tube.forget();
             }
             self.start(task, &ctx);
         }
@@ -3050,11 +3131,18 @@ mod tests {
             let arguments = arguments.into_iter().chain(more);
             assert_eq!(crate::Cli::try_parse_from(arguments).is_ok(), right);
         }
-        for task in [Task::Connect, Task::Disconnect] {
-            let arguments = tube::arguments(task, Some(&dir.join("client.json"))).unwrap();
+        app.tube.setup = Some(0);
+        app.tube.client = Some(dir.join("client.json"));
+        app.tube
+            .send(vec![dir.join("game.mp4")], Some(Privacy::Private));
+        for task in [Task::Connect, Task::Disconnect, Task::Upload] {
+            let arguments = app.tube.arguments(task).unwrap();
+            let client = arguments.contains(&"--client".into());
+            assert_eq!(client, task == Task::Connect);
             let program = std::iter::once("file2video".into());
             crate::Cli::try_parse_from(program.chain(arguments)).unwrap();
         }
+        app.tube.setup = None;
         app.choose(Field::Video, dir.join("game.mp4"));
         app.choose(Field::PackFiles, dir.join("notes.txt"));
         for background in [None, Some(dir.join("game.mp4"))] {
@@ -3110,10 +3198,79 @@ mod tests {
         assert_eq!(app.create.upload, Some(Privacy::Unlisted));
         assert!(app.create.online && app.create.split == Some(Split::YouTube));
         let shapes = frame(&mut app, &ctx, Vec::new());
-        find(&shapes, "Connect YouTube first");
+        find(&shapes, "Set up YouTube");
+        app.tube.registered = true;
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Connect YouTube");
         app.tube.connected = true;
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Create video");
+    }
+
+    #[test]
+    fn the_window_shows_how_to_register_at_google() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut app = app(dir);
+        app.dropped(dir.join("notes.txt"));
+        app.create.upload = Some(Privacy::Unlisted);
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Set up YouTube");
+        for number in 1..youtube::setup::STEPS.len() {
+            assert_eq!(app.tube.setup, Some(number - 1));
+            let shapes = frame(&mut app, &ctx, Vec::new());
+            let title = youtube::setup::STEPS[number - 1].title;
+            find(&shapes, &format!("Step {number} of 5: {title}"));
+            click(&mut app, &ctx, "Next");
+        }
+        // Something else is not the file.
+        app.dropped_all(vec![dir.join("notes.txt")]);
+        assert!(app.notice.is_some() && app.tube.client.is_none());
+        assert_eq!(app.create.input, Some(dir.join("notes.txt")));
+        let client = r#"{"installed":{"client_id":"a","client_secret":"b"}}"#;
+        fs::write(dir.join("client.json"), client).unwrap();
+        app.dropped_all(vec![dir.join("client.json")]);
+        assert!(app.notice.is_none());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Found: client.json");
+        find(&shapes, "Connect YouTube");
+        click(&mut app, &ctx, "Stop");
+        assert!(app.tube.setup.is_none() && app.tube.client.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_is_ready_is_uploaded_without_making_it_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let problem = format!(
+            "Error: 0.mp4 {}: {}; make one. Upload it later",
+            youtube::NOT_THERE,
+            youtube::NO_CHANNEL
+        );
+        let script = format!("printf '@done\\t0.mp4\\n' >&2; echo '{problem}' >&2; exit 1");
+        let mut app = with_worker(dir, &script, &[10, 20]);
+        app.tube.connected = true;
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.outcome.is_some());
+        // The second file would end in the same way.
+        assert_eq!(app.create.waiting.len(), 1);
+        frame(&mut app, &ctx, Vec::new());
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Your video is ready, but not on YouTube yet");
+        find(&shapes, "Make a channel");
+        let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\t0.mp4\\thttps://youtu.be/a\\n@done\\t0.mp4\\n' >&2";
+        let script = script.replace("asked", &dir.join("asked").display().to_string());
+        fs::write(&app.program, script).unwrap();
+        fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
+        click(&mut app, &ctx, "Upload to YouTube");
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        let asked = fs::read_to_string(dir.join("asked")).unwrap();
+        assert_eq!(asked.trim(), "upload --privacy=unlisted 0.mp4");
+        assert!(matches!(app.outcome, Some(Outcome::Done { .. })));
+        assert!(app.tube.left().is_empty());
     }
 
     #[test]

@@ -44,6 +44,8 @@ struct Tube {
     trouble: Vec<Trouble>,
     /// The number of videos that this account may still upload.
     allowed: Option<usize>,
+    /// Why YouTube refuses every video: the status and the reason.
+    refuses: Option<(&'static str, &'static str)>,
     /// What YouTube makes of the choice who can see a video.
     privacy: Option<&'static str>,
     forms: Vec<String>,
@@ -218,6 +220,10 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     let allowed = field("authorization") == "Bearer now" || method == "DELETE";
     assert!(allowed, "{}", request.line);
     if method == "POST" && path.starts_with("/upload?uploadType=resumable") {
+        if let Some((status, reason)) = tube.refuses {
+            answer(to, status, "", &problem(reason));
+            return true;
+        }
         if tube.allowed == Some(0) {
             answer(to, "403 No", "", &problem("quotaExceeded"));
             return true;
@@ -474,6 +480,49 @@ fn a_video_that_is_ready_can_be_uploaded() {
 }
 
 #[test]
+fn no_video_is_made_when_the_user_has_to_do_something_first() {
+    let server = Server::connected();
+    server.file("data.bin", 1000);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password", "--youtube"];
+    for (status, reason, advice) in [
+        ("401 No", "youtubeSignupRequired", "/create_channel"),
+        ("403 No", "accessNotConfigured", "youtube.googleapis.com"),
+    ] {
+        server.tube().refuses = Some((status, reason));
+        let said = server.fail(&arguments);
+        assert!(said.contains(advice), "{said}");
+        assert!(!server.path("a.mp4").exists(), "{reason}");
+    }
+    // Waiting until tomorrow is not needed to have the video.
+    server.tube().refuses = Some(("403 No", "quotaExceeded"));
+    let said = server.fail(&arguments);
+    assert!(said.contains("is ready, but is not on YouTube"), "{said}");
+    assert!(server.path("a.mp4").exists());
+    server.tube().refuses = None;
+    server.succeed(&["upload", "a.mp4"]);
+}
+
+#[test]
+fn the_command_line_tells_how_to_register_at_google() {
+    let server = Server::start();
+    let home = server.path("home");
+    fs::create_dir_all(home.join("Downloads")).unwrap();
+    let mut command = server.command(&["youtube", "connect"]);
+    command.env("HOME", &home).env("USERPROFILE", &home);
+    let output = command.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "{said}");
+    for text in [
+        "/personal",
+        "youtube.googleapis.com",
+        "Desktop app",
+        "--client",
+    ] {
+        assert!(said.contains(text), "{said}");
+    }
+}
+
+#[test]
 fn an_account_is_connected_and_forgotten() {
     let server = Server::start();
     let said = server.fail(&["youtube", "status"]);
@@ -483,7 +532,7 @@ fn an_account_is_connected_and_forgotten() {
     assert!(said.contains("not connected"), "{said}");
     assert!(!server.path("a.mp4").exists());
 
-    let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s"}}"#;
+    let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
     fs::write(server.path("client.json"), client).unwrap();
     let mut child = server
         .command(&["youtube", "connect", "--client", "client.json"])
@@ -527,8 +576,18 @@ fn an_account_is_connected_and_forgotten() {
         assert_eq!(file.permissions().mode() & 0o777, 0o600);
     }
     server.succeed(&["youtube", "status"]);
+    // Connecting checked at once whether a video is welcome, but sent none.
+    assert!(server.tube().videos[0].dropped && server.tube().videos[0].data.is_empty());
+    // The advice leads to the right project.
+    server.tube().refuses = Some(("403 No", "accessNotConfigured"));
+    let said = server.fail(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"]);
+    assert!(said.contains("googleapis.com?project=mine"), "{said}");
     server.succeed(&["youtube", "disconnect"]);
-    assert!(!server.path("youtube.json").exists());
+    // The registration at Google stays, but the permission does not.
+    let left = fs::read_to_string(server.path("youtube.json")).unwrap();
+    assert!(left.contains("me.apps") && !left.contains("stays"));
+    let said = server.fail(&["youtube", "status"]);
+    assert!(said.contains("not connected"), "{said}");
     assert!(server.tube().forms.last().unwrap().contains("token=stays"));
 }
 

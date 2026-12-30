@@ -167,10 +167,6 @@ jobs:
           cargo "+$RUST_VERSION" clippy --locked --all-targets -- -D warnings
 
       - name: Test and build release CLI
-        env:
-          # Who the program is at Google; see "Uploading to YouTube" in README.md.
-          FILE2VIDEO_YOUTUBE_CLIENT_ID: ${{ vars.FILE2VIDEO_YOUTUBE_CLIENT_ID }}
-          FILE2VIDEO_YOUTUBE_CLIENT_SECRET: ${{ secrets.FILE2VIDEO_YOUTUBE_CLIENT_SECRET }}
         run: |
           cargo "+$RUST_VERSION" test --release --locked
           cargo "+$RUST_VERSION" build --release --locked
@@ -183,9 +179,6 @@ jobs:
           TARGET: ${{ matrix.target }}
           GLIBC: ${{ matrix.glibc }}
           IMAGE: ${{ matrix.image }}
-          # Who the program is at Google; see "Uploading to YouTube" in README.md.
-          FILE2VIDEO_YOUTUBE_CLIENT_ID: ${{ vars.FILE2VIDEO_YOUTUBE_CLIENT_ID }}
-          FILE2VIDEO_YOUTUBE_CLIENT_SECRET: ${{ secrets.FILE2VIDEO_YOUTUBE_CLIENT_SECRET }}
         run: |
           pip install cargo-zigbuild==0.25.1 ziglang==0.17.1
           rustup target add --toolchain "$RUST_VERSION" "$TARGET"

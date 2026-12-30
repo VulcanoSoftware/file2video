@@ -362,8 +362,9 @@ enum Account {
     /// Log in with Google in your browser. file2video only gets permission to
     /// upload videos, and remembers it.
     Connect {
-        /// The file of a "Desktop app" client from the Google Cloud Console,
-        /// only needed for a program that you built yourself.
+        /// The file of your own "Desktop app" client from Google, only needed
+        /// the first time. Without it, file2video looks in your Downloads
+        /// folder, or shows the steps to get it.
         #[arg(long, value_name = "FILE")]
         client: Option<PathBuf>,
     },
@@ -4156,7 +4157,10 @@ impl Making<'_> {
                     continue;
                 }
             }
-            let following = uploads.as_ref().map(|uploads| uploads.follow(&path));
+            let following = uploads
+                .as_ref()
+                .map(|uploads| uploads.follow(&path))
+                .transpose()?;
             let Made { frames, seen } = self.report(source, &path)?;
             let state = if verify {
                 self.read_back(source, &path, seen)?
