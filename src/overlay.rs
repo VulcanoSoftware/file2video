@@ -1080,6 +1080,17 @@ pub(crate) fn lay<T: Send + Sync>(
             drawing.seconds(),
             writing.seconds(),
         ));
+        crate::details::window(
+            crate::details::Group::Result,
+            "Where the time went",
+            &format!(
+                "waiting for the background {:.1} s, waiting for data {:.1} s, drawing {:.1} s, writing {:.1} s (these overlap)",
+                background.seconds(),
+                data.seconds(),
+                drawing.seconds(),
+                writing.seconds(),
+            ),
+        );
         let all = DRAWING.load(Ordering::Relaxed).max(1) as f64;
         crate::log::note(format_args!(
             "Of the drawing, {:.0}% was finding the values of the pattern",
