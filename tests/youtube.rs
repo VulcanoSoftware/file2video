@@ -488,7 +488,16 @@ fn the_window_can_follow_everything() {
     let fields: Vec<&str> = last.split('\t').collect();
     assert!(fields[1].parse::<u64>().unwrap() > size.parse().unwrap());
     assert_eq!(fields[2..4], [&size, &size], "{last}");
-    for text in ["Busy with\tready", "100.0%", "sent again", "Who can see it"] {
+    // One piece came in two parts, and still is one.
+    let count = size.parse::<u64>().unwrap().div_ceil(16 << 20);
+    let pieces = format!("Pieces\t{count} of {count},");
+    for text in [
+        "Busy with\tready",
+        &pieces,
+        "100.0%",
+        "sent again",
+        "Who can see it",
+    ] {
         assert!(last.contains(text), "{text}: {last}");
     }
     assert!(said.contains("@detail\tYouTube\tUploaded\t"), "{said}");

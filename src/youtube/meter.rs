@@ -44,9 +44,8 @@ struct Numbers {
     feed: Option<Arc<Feed>>,
     number: u32,
     at: u64,
-    /// The size of all pieces but the last, and how many YouTube has.
+    /// The size of all pieces but the last.
     piece: u64,
-    pieces: u64,
     /// The bytes that went over the internet, those that YouTube has, and those
     /// of the piece that is on its way.
     traffic: u64,
@@ -58,24 +57,49 @@ struct Numbers {
     /// Since when YouTube has a whole piece, and how long its last answer took.
     asked: Option<Instant>,
     answer: Option<Duration>,
+    /// Until when the time is counted; nothing before the thread that reports
+    /// runs.
+    counted: Option<Instant>,
     /// Without pauses: how long this runs, sends, and waits for the video.
     clock: Duration,
     sending: Duration,
     waiting: Duration,
+    /// How long it was sending when this video began.
+    earlier: Duration,
     /// The traffic at some moments in the last few seconds.
     recent: VecDeque<(Duration, u64)>,
     privacy: &'static str,
 }
 
 impl Numbers {
-    /// Time went by.
-    fn tick(&mut self, time: Duration) {
+    /// Counts the time until now for what it was busy with.
+    fn count(&mut self) {
+        let Some(before) = self.counted else { return };
+        let now = Instant::now();
+        self.counted = Some(now);
+        if !worker::paused() {
+            self.spend(now - before);
+        }
+    }
+
+    /// Something else starts. A piece can take less time than there is between
+    /// two reports.
+    fn turn_to(&mut self, doing: Doing) {
+        self.count();
+        self.doing = doing;
+    }
+
+    fn spend(&mut self, time: Duration) {
         self.clock += time;
         match self.doing {
             Doing::Sending | Doing::Answer | Doing::Trouble => self.sending += time,
             Doing::Waiting => self.waiting += time,
             Doing::Asking | Doing::Channel | Doing::Ready => {}
         }
+    }
+
+    /// Remembers the traffic, for the speed of this moment.
+    fn mark(&mut self) {
         self.recent.push_back((self.clock, self.traffic));
         while self.recent.len() > 2 && self.clock - self.recent[0].0 > RECENT {
             self.recent.pop_front();
@@ -107,6 +131,12 @@ impl Numbers {
     /// that is clear. With `whole` it is ready, or only still being checked.
     fn rows(&self, made: u64, size: Option<u64>, whole: bool) -> Vec<(&'static str, String)> {
         let sent = self.at + self.coming;
+        // YouTube can also take a part of a piece.
+        let pieces = match self.piece {
+            0 => 0,
+            piece if whole && self.at >= made => made.div_ceil(piece),
+            piece => self.at / piece,
+        };
         let mut rows = vec![(
             "Busy with",
             match self.doing {
@@ -116,8 +146,8 @@ impl Numbers {
                     "waiting for the check of the video, before the last piece goes".to_owned()
                 }
                 Doing::Waiting => "waiting for the next piece of the video".to_owned(),
-                Doing::Sending => format!("sending piece {}", self.pieces + 1),
-                Doing::Answer => format!("waiting for the answer to piece {}", self.pieces + 1),
+                Doing::Sending => format!("sending piece {}", pieces + 1),
+                Doing::Answer => format!("waiting for the answer to piece {}", pieces + 1),
                 Doing::Trouble => "trying again after a problem".to_owned(),
                 Doing::Ready => "ready".to_owned(),
             },
@@ -167,7 +197,7 @@ impl Numbers {
                 format!(" of {}{all}", if whole { "" } else { "about " })
             });
             let size = size_text(self.piece);
-            rows.push(("Pieces", format!("{}{all}, up to {size} each", self.pieces)));
+            rows.push(("Pieces", format!("{pieces}{all}, up to {size} each")));
         }
         if let Some(((from, before), (to, now))) = self.recent.front().zip(self.recent.back())
             && *to > *from
@@ -182,7 +212,8 @@ impl Numbers {
             && sent > 0
             && size > sent
         {
-            let left = (size - sent) as f64 / sent as f64 * self.sending.as_secs_f64();
+            let time = self.sending - self.earlier;
+            let left = (size - sent) as f64 / sent as f64 * time.as_secs_f64();
             let left = human_duration(left.ceil() as u64);
             rows.push(("Time left", format!("about {left} at this speed")));
         }
@@ -214,7 +245,7 @@ impl Meter {
     }
 
     pub fn doing(&self, doing: Doing) {
-        self.numbers().doing = doing;
+        self.numbers().turn_to(doing);
     }
 
     /// Another video is next.
@@ -223,8 +254,9 @@ impl Meter {
         numbers.feed = Some(feed.clone());
         numbers.privacy = privacy;
         numbers.number += 1;
-        (numbers.at, numbers.coming, numbers.pieces) = (0, 0, 0);
-        numbers.doing = Doing::Asking;
+        (numbers.at, numbers.coming) = (0, 0);
+        numbers.turn_to(Doing::Asking);
+        numbers.earlier = numbers.sending;
     }
 
     /// What YouTube made of the choice who can see the video.
@@ -235,8 +267,10 @@ impl Meter {
     /// The video starts again: what YouTube has is worth nothing.
     pub fn restart(&self) {
         let mut numbers = self.numbers();
+        numbers.count();
         numbers.confirmed -= numbers.at;
-        (numbers.at, numbers.coming, numbers.pieces) = (0, 0, 0);
+        (numbers.at, numbers.coming) = (0, 0);
+        numbers.earlier = numbers.sending;
     }
 
     /// A piece goes on its way, maybe not for the first time.
@@ -245,7 +279,7 @@ impl Meter {
         numbers.piece = numbers.piece.max(size);
         numbers.coming = 0;
         numbers.asked = None;
-        numbers.doing = Doing::Sending;
+        numbers.turn_to(Doing::Sending);
     }
 
     /// This much of the piece left. With `whole` that was all of it.
@@ -255,7 +289,7 @@ impl Meter {
         numbers.coming += bytes;
         if whole && numbers.doing == Doing::Sending {
             numbers.asked = Some(Instant::now());
-            numbers.doing = Doing::Answer;
+            numbers.turn_to(Doing::Answer);
         }
     }
 
@@ -264,7 +298,6 @@ impl Meter {
         let mut numbers = self.numbers();
         numbers.answer = numbers.asked.take().map(|asked| asked.elapsed());
         numbers.confirmed += at.saturating_sub(numbers.at);
-        numbers.pieces += u64::from(at > numbers.at);
         numbers.at = at;
         numbers.coming = 0;
     }
@@ -276,7 +309,7 @@ impl Meter {
         numbers.coming = 0;
         // Somebody who makes a channel still does that.
         if numbers.doing != Doing::Channel {
-            numbers.doing = Doing::Trouble;
+            numbers.turn_to(Doing::Trouble);
         }
     }
 
@@ -334,14 +367,13 @@ impl Reporter {
         let thread = std::thread::Builder::new()
             .name("upload numbers".into())
             .spawn(move || {
-                let mut last = Instant::now();
+                meter.numbers().counted = Some(Instant::now());
                 loop {
                     let over = stopped.load(Ordering::Relaxed);
-                    let now = Instant::now();
-                    let time = now - std::mem::replace(&mut last, now);
-                    if !worker::paused() {
-                        meter.numbers().tick(time);
-                    }
+                    let mut numbers = meter.numbers();
+                    numbers.count();
+                    numbers.mark();
+                    drop(numbers);
                     if worker::active() {
                         meter.report();
                     }
@@ -385,7 +417,7 @@ mod tests {
         let meter = Meter::default();
         let second = |doing| {
             meter.doing(doing);
-            meter.numbers().tick(Duration::from_secs(1));
+            meter.numbers().spend(Duration::from_secs(1));
         };
         second(Doing::Waiting);
         meter.piece(16 * MB);
@@ -409,7 +441,7 @@ mod tests {
         meter.has(16 * MB);
         second(Doing::Sending);
         let numbers = meter.numbers();
-        assert_eq!((numbers.pieces, numbers.again()), (1, 8 * MB));
+        assert_eq!(numbers.again(), 8 * MB);
         assert_eq!(numbers.traffic, 24 * MB);
         drop(numbers);
         assert_eq!(
@@ -434,5 +466,47 @@ mod tests {
         meter.restart();
         assert_eq!(meter.numbers().again(), 24 * MB);
         assert_eq!(meter.numbers().confirmed, 0);
+        // The time of before says nothing about what is left.
+        meter.left(8 * MB, false);
+        second(Doing::Sending);
+        assert_eq!(
+            row(&meter, "Time left", 1, Some(24 * MB), true),
+            "about 2s at this speed"
+        );
+    }
+
+    #[test]
+    fn the_time_between_two_reports_counts() {
+        let meter = Meter::default();
+        meter.numbers().counted = Some(Instant::now());
+        let wait = Duration::from_millis(20);
+        meter.piece(5);
+        std::thread::sleep(wait);
+        meter.left(5, true);
+        meter.has(5);
+        meter.doing(Doing::Waiting);
+        std::thread::sleep(wait);
+        meter.doing(Doing::Ready);
+        let numbers = meter.numbers();
+        assert!(numbers.sending >= wait && numbers.waiting >= wait);
+        assert!(numbers.clock >= numbers.sending + numbers.waiting);
+    }
+
+    #[test]
+    fn a_piece_that_comes_in_parts_is_one_piece() {
+        const MB: u64 = 1 << 20;
+        let meter = Meter::default();
+        for (from, at, count) in [(0, 8, 0), (8, 24, 1), (24, 32, 2)] {
+            meter.piece(MB * 16.min(32 - from));
+            meter.has(at * MB);
+            assert_eq!(
+                row(&meter, "Pieces", 32 * MB, Some(32 * MB), true),
+                format!("{count} of 2, up to 16.0 MB each")
+            );
+        }
+        // The last piece can be shorter.
+        meter.has(33 * MB);
+        let pieces = row(&meter, "Pieces", 33 * MB, Some(33 * MB), true);
+        assert_eq!(pieces, "3 of 3, up to 16.0 MB each");
     }
 }
