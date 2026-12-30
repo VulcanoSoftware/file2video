@@ -178,12 +178,14 @@ impl App {
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
-        if message.contains(account::NOT_CONNECTED) {
+        let lost = message.contains(account::NOT_CONNECTED);
+        if lost {
             // The account is there, but does not work any more.
             self.tube.connected = false;
             self.forget_phone();
         }
-        if message.contains(youtube::NOT_THERE) {
+        // Without an account, chosen videos do not even start.
+        if message.contains(youtube::NOT_THERE) || lost && self.task == Task::Upload {
             let videos = match self.task {
                 Task::Upload => &self.tube.sending.0,
                 _ => paths,

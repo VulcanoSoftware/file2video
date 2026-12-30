@@ -1329,6 +1329,9 @@ struct App {
     job: Option<Job>,
     /// More videos of the queue that are made at the same time.
     sides: Vec<Side>,
+    /// Jobs that were cancelled next to the main one, until they stop. What
+    /// they uploaded can still come.
+    leaving: Vec<Job>,
     /// Whether the time of the job says nothing, because others worked too.
     crowded: bool,
     computer: Computer,
@@ -1417,6 +1420,7 @@ impl App {
             notice: None,
             job: None,
             sides: Vec::new(),
+            leaving: Vec::new(),
             crowded: false,
             computer: Computer::this(),
             task: Task::Create,
@@ -3941,6 +3945,44 @@ esac"#;
         assert_eq!(ready, ["1.txt"]);
         assert!(app.finished[0].problem.is_none());
         assert_eq!(app.create.waiting, [dir.join("2.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_after_a_cancel_is_not_lost() {
+        let worker = r#"case "$2" in
+*0.txt) printf '@progress\t1\t9\n' >&2; read -r wait;;
+*1.txt) read -r wait; sleep 0.5; printf '@link\t/b.mp4\thttps://youtu.be/abcdefghijk\n' >&2;;
+esac
+exit 1"#;
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), worker, &[10; 2]);
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.sides.len() == 1);
+        app.job.as_mut().unwrap().cancel();
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(app.sides.is_empty() && app.tube.links.is_empty());
+        frames_until(&mut app, &ctx, |app| app.leaving.is_empty());
+        assert_eq!(app.tube.links.len(), 1);
+        assert_eq!(app.create.waiting, [temp.path().join("1.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chosen_videos_wait_until_the_account_works_again() {
+        let problem = youtube::account::NOT_CONNECTED;
+        let script = format!("echo 'Error: {problem} any more' >&2; exit 1");
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), &script, &[]);
+        app.tube.connected = true;
+        let video = temp.path().join("a.mp4");
+        app.tube.send(vec![video.clone()], None);
+        let ctx = egui::Context::default();
+        app.start(Task::Upload, &ctx);
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert!(!app.tube.connected);
+        assert_eq!(app.tube.left(), [video]);
     }
 
     #[cfg(unix)]

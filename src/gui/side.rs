@@ -10,6 +10,7 @@ use super::{App, Create, Finished, Style, Task, accent, card, explain, name_of};
 use crate::{download, same_file, space};
 use eframe::egui::{self, Align, Layout};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// More makes the window hard to follow.
@@ -115,6 +116,14 @@ impl App {
 
     /// Follows the other jobs, and starts more when there is room.
     pub fn follow_sides(&mut self, ctx: &egui::Context) {
+        for mut job in std::mem::take(&mut self.leaving) {
+            // Also wakes up to stop a worker that ignores a cancellation.
+            ctx.request_repaint_after(Duration::from_millis(500));
+            match job.poll() {
+                Some(outcome) => self.heard(&mut job, &outcome),
+                None => self.leaving.push(job),
+            }
+        }
         let mut index = 0;
         while index < self.sides.len() {
             let Some(outcome) = self.sides[index].job.poll() else {
@@ -227,20 +236,28 @@ impl App {
         for mut side in std::mem::take(&mut self.sides) {
             // It can be ready since the last time that somebody looked.
             let outcome = side.job.poll();
+            let ended = outcome.is_some();
             self.heard(
                 &mut side.job,
                 outcome.as_ref().unwrap_or(&Outcome::Cancelled),
             );
+            if !ended {
+                side.job.cancel();
+            }
             let problem = match outcome {
                 Some(Outcome::Done { .. }) => None,
                 Some(Outcome::Failed { message, .. }) => Some(explain(&message).1),
                 _ if side.job.is_ready() => None,
                 _ => {
                     files.extend(side.create.input.take());
+                    self.leaving.push(side.job);
                     continue;
                 }
             };
             self.settled(&side, problem);
+            if !ended {
+                self.leaving.push(side.job);
+            }
         }
         self.create.waiting.splice(0..0, files);
     }
