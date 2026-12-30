@@ -857,10 +857,16 @@ pub(crate) fn start(
     Ok((clean, muxer))
 }
 
-/// The start of a simple file with VP9 frames.
-fn ivf_head((width, height): (usize, usize), fps: u8) -> Result<Vec<u8>> {
+/// The start of a simple file with the frames of a codec (`VP90` or `H264`),
+/// each with its time. FFmpeg needs those to add sound of the right length.
+pub(crate) fn ivf_head(
+    codec: &[u8; 4],
+    (width, height): (usize, usize),
+    fps: u8,
+) -> Result<Vec<u8>> {
     ensure!(width.max(height) < 1 << 16, "the video is too large");
-    let mut head = b"DKIF\0\0\x20\0VP90".to_vec();
+    let mut head = b"DKIF\0\0\x20\0".to_vec();
+    head.extend_from_slice(codec);
     head.extend_from_slice(&(width as u16).to_le_bytes());
     head.extend_from_slice(&(height as u16).to_le_bytes());
     head.extend_from_slice(&u32::from(fps).to_le_bytes());
@@ -915,7 +921,7 @@ impl Muxer {
         let mut process = tools.spawn(cmd)?;
         let pipe = process.child.stdin.take().context("missing FFmpeg stdin")?;
         let mut pipe = io::BufWriter::with_capacity(1 << 20, pipe);
-        pipe.write_all(&ivf_head(size, economy.fps)?)?;
+        pipe.write_all(&ivf_head(b"VP90", size, economy.fps)?)?;
         Ok(Self {
             pipe,
             process,
@@ -1095,7 +1101,7 @@ mod tests {
 
     /// The brightness of a video that FFmpeg reads.
     fn read(packets: &[Vec<u8>], (width, height): (usize, usize)) -> Result<Vec<u8>> {
-        let mut data = ivf_head((width, height), 30).unwrap();
+        let mut data = ivf_head(b"VP90", (width, height), 30).unwrap();
         for (packet, time) in packets.iter().zip(0u64..) {
             data.extend_from_slice(&(packet.len() as u32).to_le_bytes());
             data.extend_from_slice(&time.to_le_bytes());

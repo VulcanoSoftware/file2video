@@ -375,7 +375,8 @@ fn stealth_videos_are_uploaded_too() {
             .output()
             .unwrap();
         assert!(sound.status.success(), "{more:?}");
-        assert!(sound.stdout.len() > 20 * 2 * 44100, "{more:?}");
+        // As long as the pictures: 1008 of them, 30 every second.
+        assert!(sound.stdout.len() > 33 * 2 * 44100, "{more:?}");
     }
 }
 

@@ -1897,7 +1897,7 @@ pub fn encode<R: Read + Send>(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             let mut mux = tools.command();
-            mux.args(["-y", "-f", "h264", "-framerate", &fps, "-i", "pipe:0"]);
+            mux.args(["-y", "-f", "ivf", "-i", "pipe:0"]);
             add_audio(&mut mux);
             mux.args(["-c:v", "copy"]);
             finish(&mut mux);
@@ -1942,7 +1942,9 @@ pub fn encode<R: Read + Send>(
         let repeater = coded.zip(muxed).map(|(mut coded, muxed)| {
             scope.spawn(move || -> Result<()> {
                 let times = u32::from(header.hold);
-                let mut repeater = Repeater::new(BufWriter::new(muxed), width, height, times);
+                let mut muxed = BufWriter::new(muxed);
+                muxed.write_all(&overlay::ivf_head(b"H264", (width, height), settings.fps)?)?;
+                let mut repeater = Repeater::new(muxed, width, height, times);
                 let mut buffer = vec![0; 1 << 16];
                 loop {
                     match coded.read(&mut buffer)? {

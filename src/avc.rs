@@ -509,6 +509,10 @@ pub struct Repeater<W> {
     known: Vec<Option<Vec<u8>>>,
     /// Bytes of a unit that is not complete yet.
     waiting: Vec<u8>,
+    /// What comes before the next frame.
+    before: Vec<u8>,
+    /// How many frames were written.
+    written: u64,
 }
 
 impl<W: Write> Repeater<W> {
@@ -522,12 +526,25 @@ impl<W: Write> Repeater<W> {
             number: 0,
             known: Vec::new(),
             waiting: Vec::new(),
+            before: Vec::new(),
+            written: 0,
         }
     }
 
+    fn keep(&mut self, unit: &[u8]) {
+        self.before.extend_from_slice(&[0, 0, 0, 1]);
+        self.before.extend_from_slice(unit);
+    }
+
+    /// Writes a frame as IVF: its size, its time and what it is.
     fn emit(&mut self, unit: &[u8]) -> Result<()> {
-        self.out.write_all(&[0, 0, 0, 1])?;
-        self.out.write_all(unit)?;
+        self.keep(unit);
+        let size = u32::try_from(self.before.len())?;
+        self.out.write_all(&size.to_le_bytes())?;
+        self.out.write_all(&self.written.to_le_bytes())?;
+        self.out.write_all(&self.before)?;
+        self.before.clear();
+        self.written += 1;
         Ok(())
     }
 
@@ -566,9 +583,13 @@ impl<W: Write> Repeater<W> {
             7 => {
                 self.number_bits = number_bits(&unit).context("unknown kind of x264 stream")?;
                 self.known = vec![None; 1 << self.number_bits];
-                return self.emit(&unit);
+                self.keep(&unit);
+                return Ok(());
             }
-            _ => return self.emit(&unit),
+            _ => {
+                self.keep(&unit);
+                return Ok(());
+            }
         }
         ensure!(kind >> 5 != 0, "x264 made a frame that cannot be repeated");
         if kind & 31 == 5 {
