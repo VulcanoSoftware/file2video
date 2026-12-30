@@ -825,6 +825,21 @@ fn disconnecting_waits_for_an_upload_that_is_being_remembered() {
     assert!(!server.path("uploads.json").exists());
 }
 
+#[test]
+fn nothing_is_remembered_without_the_lock() {
+    let server = Server::connected();
+    server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
+    // Nobody can open this as a file.
+    fs::create_dir(server.path("uploads.lock")).unwrap();
+    server.succeed(&["upload", "a.mp4"]);
+    assert!(!server.path("uploads.json").exists());
+    // Forgetting still works.
+    fs::write(server.path("uploads.json"), "[]").unwrap();
+    server.succeed(&["youtube", "disconnect"]);
+    assert!(!server.path("uploads.json").exists());
+}
+
 /// Makes something that behaves like yt-dlp and gives this video.
 #[cfg(unix)]
 fn imitation(server: &Server, video: &std::path::Path) -> PathBuf {
