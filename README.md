@@ -341,7 +341,7 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 
 - Who can see it: `--youtube` (or `--youtube=unlisted`) for people with the link, `--youtube=private` for only you, `--youtube=public` for everybody. A private video cannot be restored from its link. When YouTube itself chooses something else, file2video says so.
 - file2video only asks for permission to upload videos. It cannot see or remove what is on your channel. The permission stays on your computer, in a file that only you can read (on Windows, in your own `AppData`); `youtube disconnect` takes it back, and only keeps your registration for the next time. Your password never comes near file2video, because you log in at Google.
-- After a problem with the connection, the upload goes on where it was. Run the same command again to continue a file in several videos: what is on YouTube already is not uploaded twice.
+- After a problem with the connection, the upload goes on where it was. Run the same command again to continue a file in several videos: what is on YouTube already is not uploaded twice, unless you connected an account again in the meantime: that can be another one.
 - [`upload`](#upload-video) sends a video that you made before.
 - When your account cannot upload yet, for example without a channel, file2video says so before it makes the video.
 

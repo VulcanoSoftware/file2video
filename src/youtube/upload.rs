@@ -940,6 +940,14 @@ fn refusal(answer: &web::Answer) -> String {
 /// continues does not upload them twice.
 struct Uploaded;
 
+/// Forgets which videos are on YouTube.
+pub fn forget_all() -> io::Result<()> {
+    match fs::remove_file(Uploaded::file()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 impl Uploaded {
     const MOST: usize = 1000;
 

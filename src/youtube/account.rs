@@ -114,6 +114,8 @@ fn save(client: &Client, refresh: Option<&str>) -> Result<()> {
             text["refresh_token"] = refresh.into();
         }
         file.write_all(Zeroizing::new(text.to_string()).as_bytes())?;
+        // The next account can be another one, which has none of them.
+        super::upload::forget_all()?;
         file.persist(self::file())?;
         Ok(())
     };

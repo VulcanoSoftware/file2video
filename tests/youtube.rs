@@ -692,6 +692,8 @@ fn an_account_is_connected_and_forgotten() {
 
     let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
     fs::write(server.path("client.json"), client).unwrap();
+    // What another account uploaded is not there for this one.
+    fs::write(server.path("uploads.json"), "[]").unwrap();
     let mut child = server
         .command(&["youtube", "connect", "--client", "client.json"])
         .stderr(Stdio::piped())
@@ -727,6 +729,7 @@ fn an_account_is_connected_and_forgotten() {
     assert!(page.contains("is connected to YouTube"), "{page}");
     assert!(child.wait().unwrap().success());
     assert!(server.tube().forms[0].contains("code_verifier="));
+    assert!(!server.path("uploads.json").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
