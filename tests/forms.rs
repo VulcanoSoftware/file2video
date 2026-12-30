@@ -262,7 +262,8 @@ fn vk_is_connected_with_the_address_of_a_page() {
     assert!(said.contains("client_id=51234567"), "{said}");
     assert!(said.contains("as Some Body"), "{said}");
     let account = fs::read_to_string(server.path("vk.json")).unwrap();
-    assert!(account.contains(r#""login":"vk1.a.new""#), "{account}");
+    // Without the text, which would show the login.
+    assert!(account.contains(r#""login":"vk1.a.new""#));
     server.run(true, &["vk", "status"], "");
     // The number of the app is known now.
     server.run(true, &["vk", "connect"], &address);
@@ -286,7 +287,7 @@ fn a_video_goes_to_rumble_and_comes_back() {
     ] {
         assert!(
             form.contains(&format!("name=\"{name}\"||{value}|")),
-            "{form}"
+            "{name}"
         );
     }
     // Everybody would see it, so that must be a choice.

@@ -3522,7 +3522,7 @@ mod tests {
         app.start(Task::ConnectTo(Site::Rumble), &ctx);
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         let seen = fs::read_to_string(seen).unwrap();
-        assert!(seen.starts_with("very-secret rumble connect"), "{seen}");
+        assert!(seen.starts_with("very-secret rumble connect"));
         assert_eq!(seen.matches("very-secret").count(), 1);
     }
 
