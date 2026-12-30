@@ -1,5 +1,8 @@
 //! Uploads to and downloads from an imitation of YouTube on this computer.
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -749,7 +752,6 @@ fn an_account_is_connected_and_forgotten() {
 /// Makes something that behaves like yt-dlp and gives this video.
 #[cfg(unix)]
 fn imitation(server: &Server, video: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = server.path("yt-dlp");
     let script = format!(
         r#"#!/bin/sh
@@ -762,8 +764,7 @@ echo "@ready 1920x1080 vp9 file2video-x.mp4"
 "#,
         video.display()
     );
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::make_script(&path, script);
     path
 }
 

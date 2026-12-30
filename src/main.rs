@@ -11,6 +11,9 @@ mod ask;
 mod avc;
 mod bundle;
 mod calibrate;
+#[cfg(all(test, unix))]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod config;
 mod crypto;
 mod details;

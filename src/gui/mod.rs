@@ -3309,7 +3309,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_video_that_is_ready_is_uploaded_without_making_it_again() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let video = dir.join("0.mp4").display().to_string();
@@ -3333,8 +3332,7 @@ mod tests {
         let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\tVIDEO\\thttps://youtu.be/a\\n@done\\tVIDEO\\n' >&2";
         let script = script.replace("VIDEO", &video);
         let script = script.replace("asked", &dir.join("asked").display().to_string());
-        fs::write(&app.program, script).unwrap();
-        fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&app.program, script);
         click(&mut app, &ctx, "Upload to YouTube");
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         let asked = fs::read_to_string(dir.join("asked")).unwrap();
@@ -3686,14 +3684,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_worker_hears_what_happened_to_videos_that_are_gone() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut app = app(dir);
         app.program = dir.join("worker");
         let script = "#!/bin/sh\nread password\necho \"Error: $*\" >&2\nexit 1";
-        fs::write(&app.program, script).unwrap();
-        fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&app.program, script);
         let (input, output) = (dir.join("notes.txt"), dir.join("notes.mp4"));
         fs::write(&input, vec![1; 5000]).unwrap();
         let split = Some((Split::Size(2048), 2048));
@@ -3730,12 +3726,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_job_can_end_well_after_its_videos_moved() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let mut app = app(temp.path());
         app.program = temp.path().join("worker");
-        fs::write(&app.program, "#!/bin/sh\nprintf '@moved\\t/a.mp4\\n' >&2").unwrap();
-        fs::set_permissions(&app.program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&app.program, "#!/bin/sh\nprintf '@moved\\t/a.mp4\\n' >&2");
         app.dropped(temp.path().join("notes.txt"));
         let ctx = egui::Context::default();
         app.start(Task::Create, &ctx);
@@ -3758,7 +3752,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_queue_continues_after_a_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut app = app(dir);
@@ -3767,8 +3760,7 @@ mod tests {
         let script = r#"#!/bin/sh
 case "$2" in *notes.txt) echo "Error: broken" >&2; exit 1;; esac
 printf '@done\t%s\n' "$3" >&2"#;
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&program, script);
         app.program = program;
         let files = ["notes.txt", "game.mp4"].map(|name| dir.join(name));
         app.dropped_all(files.to_vec());
@@ -3807,7 +3799,6 @@ printf '@done\t%s\n' "$3" >&2"#;
     #[cfg(unix)]
     #[test]
     fn several_files_are_done_at_the_same_time() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut app = app(dir);
@@ -3827,8 +3818,7 @@ case "$2" in *3.txt) echo "Error: broken" >&2; echo stop >> log; exit 1;; esac
 echo made > "$3"
 echo stop >> log
 printf '@done\t%s\n' "$3" >&2"#;
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&program, script);
         app.program = program;
         let mut files: Vec<_> = (0..9).map(|n| dir.join(format!("{n}.txt"))).collect();
         // This one would get the same name.
@@ -3876,15 +3866,13 @@ printf '@done\t%s\n' "$3" >&2"#;
     /// An app with a worker that does this, and with files of these sizes.
     #[cfg(unix)]
     fn with_worker(dir: &Path, script: &str, sizes: &[u64]) -> App {
-        use std::os::unix::fs::PermissionsExt;
         let mut app = app(dir);
         app.computer = Computer {
             threads: 4,
             memory: None,
         };
         let program = dir.join("worker");
-        fs::write(&program, format!("#!/bin/sh\nread -r password\n{script}")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&program, format!("#!/bin/sh\nread -r password\n{script}"));
         app.program = program;
         let files = sizes.iter().enumerate().map(|(index, &size)| {
             let path = dir.join(format!("{index}.txt"));
@@ -4006,7 +3994,6 @@ read -r wait; exit 1"#;
     #[cfg(unix)]
     #[test]
     fn a_video_stays_open_until_somebody_closes_it() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::AtomicUsize;
         static SHOWN: AtomicUsize = AtomicUsize::new(0);
         let temp = tempfile::tempdir().unwrap();
@@ -4019,8 +4006,7 @@ read -r wait; exit 1"#;
         let script = r#"#!/bin/sh
 printf '@done\t/temporary\n@open\t/a folder\n' >&2
 while read -r line; do :; done"#;
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&program, script);
         app.program = program;
         app.choose(Field::Video, temp.path().join("game.mp4"));
         let ctx = egui::Context::default();

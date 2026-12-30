@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1394,7 +1397,6 @@ fn long_online_videos_are_read_in_sections() {
     // When the sections cannot be read, reading from start to end still works.
     #[cfg(unix)]
     std::thread::scope(|scope| {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
         // For which arguments a program does something else, what that is, and
         // whether it was tried to read sections.
@@ -1436,8 +1438,7 @@ fn long_online_videos_are_read_in_sections() {
                 let script = format!(
                     "#!/bin/sh\ncase \"$*\" in *{option}*) ;; *) exec {real} \"$@\";; esac\n{script}\n"
                 );
-                fs::write(&path, script).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                common::make_script(&path, script);
                 let program = |program: &str| {
                     let chosen = if program == real {
                         path.to_str().unwrap()

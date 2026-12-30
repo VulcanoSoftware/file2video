@@ -362,12 +362,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn half_an_installation_does_not_count() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let paths = ["ffmpeg", "ffprobe"].map(|name| temp.path().join(name));
         for (path, complete) in paths.iter().zip([false, true]) {
-            std::fs::write(path, "#!/bin/sh\necho version\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::common::make_script(path, "#!/bin/sh\necho version\n");
             assert_eq!(super::is_installed(&paths[0], &paths[1]), complete);
         }
     }
@@ -375,12 +373,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_chosen_ffprobe_counts() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let [ffmpeg, other] = ["ffmpeg", "other"].map(|name| temp.path().join(name));
         for path in [&ffmpeg, &other] {
-            std::fs::write(path, "#!/bin/sh\necho libx264\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::common::make_script(path, "#!/bin/sh\necho libx264\n");
         }
         assert!(super::is_complete(&ffmpeg, Some(&other), false));
         assert!(!super::is_complete(&ffmpeg, None, false));
