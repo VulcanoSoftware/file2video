@@ -154,6 +154,14 @@ impl Feed {
 pub struct Following(Arc<Feed>);
 
 impl Following {
+    /// The video is made, but may still be checked. A refusal of YouTube does
+    /// not stop that any more: the video can be uploaded later.
+    pub fn made(&self) {
+        let mut current = current();
+        *current = None;
+        worker::go_on();
+    }
+
     /// The video is ready, and nothing will change any more.
     pub fn ready(self) -> Result<()> {
         // Another file can only be there when the video did not come from a
@@ -215,7 +223,9 @@ impl Counts {
         if let Answer::Refused(problem) = &answer {
             // Before `current`, because `follow` looks in the other order.
             *self.answer() = answer.clone();
-            if current().is_some() {
+            // Held, so that `made` comes before or after both.
+            let current = current();
+            if current.is_some() {
                 worker::give_up(problem);
             }
         }
@@ -270,6 +280,7 @@ impl Uploads {
             account,
             privacy,
             counts: counts.clone(),
+            helped: false,
         };
         let thread = std::thread::Builder::new()
             .name("upload".into())
@@ -414,6 +425,8 @@ struct Uploader {
     account: Account,
     privacy: Privacy,
     counts: Arc<Counts>,
+    /// Whether the user already got the time to make a channel.
+    helped: bool,
 }
 
 /// How YouTube reacted to a piece.
@@ -601,10 +614,13 @@ impl Uploader {
             error.is_some_and(|error| format!("{error:#}").contains(NO_CHANNEL))
         };
         let mut begun = self.begin(path);
-        // A script has nobody who can do it.
-        if !missing(&begun) || !(worker::active() || io::stderr().is_terminal()) {
+        // A script has nobody who can do it, and nobody wants to be asked again
+        // for every video.
+        let somebody = worker::active() || io::stderr().is_terminal();
+        if !missing(&begun) || !somebody || self.helped {
             return begun;
         }
+        self.helped = true;
         self.counts.tell(Answer::Helping);
         details::step(
             "Press \"Create channel\" in the browser that opens; file2video then goes on by itself",
@@ -615,13 +631,13 @@ impl Uploader {
             "Your Google account has no YouTube channel yet. Make one at {}, with the same Google account; any name is good. file2video goes on when it is there.",
             setup::CHANNEL
         );
-        let pause = if web::is_test() {
-            Duration::from_millis(100)
+        let (time, pause) = if web::is_test() {
+            (CHANNEL_TIME / 100, CHANNEL_PAUSE / 200)
         } else {
-            CHANNEL_PAUSE
+            (CHANNEL_TIME, CHANNEL_PAUSE)
         };
         let started = Instant::now();
-        while missing(&begun) && started.elapsed() < CHANNEL_TIME {
+        while missing(&begun) && started.elapsed() < time {
             self.rest(pause)?;
             begun = self.begin(path);
         }
@@ -829,6 +845,7 @@ pub fn check(account: Account) -> Result<()> {
         account,
         privacy: Privacy::Private,
         counts: Arc::default(),
+        helped: false,
     };
     match sender.begin_with_channel(Path::new("file2video.mp4")) {
         Ok(session) => forget(&session),

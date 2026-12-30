@@ -94,18 +94,32 @@ pub fn cancelled() -> bool {
 }
 
 /// Why the rest of the work is not needed any more.
-static USELESS: OnceLock<String> = OnceLock::new();
+static USELESS: Mutex<Option<String>> = Mutex::new(None);
+/// Whether there is such a reason, because `check` is called very often.
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+fn useless() -> MutexGuard<'static, Option<String>> {
+    USELESS.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 /// Stops the job like a cancellation, but with a problem to show.
 pub fn give_up(problem: &str) {
-    let _ = USELESS.set(problem.to_owned());
+    *useless() = Some(problem.to_owned());
+    GIVEN_UP.store(true, Ordering::Release);
+}
+
+/// The work was ready before it could stop, so the rest goes on.
+pub fn go_on() {
+    GIVEN_UP.store(false, Ordering::Release);
 }
 
 /// Fails once the job is cancelled. Long loops call this, so that the normal
 /// error path stops FFmpeg and removes temporary files. During a pause they
 /// wait here, and FFmpeg waits for them.
 pub fn check() -> io::Result<()> {
-    if let Some(problem) = USELESS.get() {
+    if GIVEN_UP.load(Ordering::Acquire)
+        && let Some(problem) = &*useless()
+    {
         return Err(io::Error::other(problem.as_str()));
     }
     while PAUSED.load(Ordering::Relaxed) {

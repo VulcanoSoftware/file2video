@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,8 @@ struct Tube {
     refuses: Option<(&'static str, &'static str)>,
     /// How long it thinks about that.
     slow: Duration,
+    /// It does not answer before this ends.
+    hold: Option<Receiver<()>>,
     /// What YouTube makes of the choice who can see a video.
     privacy: Option<&'static str>,
     forms: Vec<String>,
@@ -224,6 +227,9 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     if method == "POST" && path.starts_with("/upload?uploadType=resumable") {
         if let Some((status, reason)) = tube.refuses {
             std::thread::sleep(tube.slow);
+            if let Some(hold) = tube.hold.take() {
+                let _ = hold.recv();
+            }
             answer(to, status, "", &problem(reason));
             return true;
         }
@@ -517,6 +523,64 @@ fn a_late_refusal_stops_the_work() {
     assert!(said.contains("no YouTube channel yet"), "{said}");
     assert!(!said.contains("is ready"), "{said}");
     assert!(!server.path("a.mp4").exists());
+}
+
+#[test]
+fn a_video_that_is_made_is_still_checked_after_a_refusal() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 10_000_000);
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    let (release, hold) = channel();
+    server.tube().hold = Some(hold);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password", "--youtube"];
+    let mut child = server
+        .command(&[&arguments[..], &["--verify"]].concat())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut release = Some(release);
+    let mut said = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        said += &line.unwrap();
+        said.push('\n');
+        if said.contains("Wrote ") {
+            // The refusal comes while the video is read back.
+            release = None;
+        }
+    }
+    assert!(release.is_none(), "{said}");
+    assert!(!child.wait().unwrap().success(), "{said}");
+    assert!(said.contains("is ready, but is not on YouTube"), "{said}");
+    assert!(!said.contains("does not give the file back"), "{said}");
+    server.succeed(&["decode", "a.mp4", "restored.bin"]);
+    assert!(fs::read(server.path("restored.bin")).unwrap() == data);
+}
+
+#[test]
+fn the_user_is_asked_once_to_make_a_channel() {
+    let server = Server::connected();
+    server.file("data.bin", 1000);
+    for name in ["a.mp4", "b.mp4"] {
+        server.succeed(&["encode", "data.bin", name, "--no-password", "--online"]);
+    }
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    let mut child = server
+        .command(&["upload", "a.mp4", "b.mp4"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert_eq!(said.matches("@page\thttps").count(), 1, "{said}");
+    for name in ["a.mp4", "b.mp4"] {
+        let left = format!("{name} is ready, but is not on YouTube");
+        assert!(said.contains(&left), "{said}");
+    }
 }
 
 #[test]
