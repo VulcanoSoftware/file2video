@@ -1685,7 +1685,13 @@ impl App {
     /// Handles the end of a job, and starts with the next file of the queue.
     fn ended(&mut self, outcome: Outcome, took: Option<Duration>, ctx: &egui::Context) {
         if matches!(self.task, Task::Connect | Task::Disconnect) {
-            self.look_for_account();
+            match (self.task, &outcome) {
+                (Task::Disconnect, _) => self.look_for_account(),
+                (_, Outcome::Done { .. }) => self.tube.connected = true,
+                // An account that stopped working is still there, but
+                // does not work again.
+                _ => {}
+            }
             if let Outcome::Failed { .. } = outcome {
                 self.settle(outcome, ctx);
             }
@@ -3744,6 +3750,26 @@ read -r wait; exit 1"#;
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         assert!(matches!(app.outcome, Some(Outcome::Failed { .. })));
         assert!(!app.tube.connected);
+
+        // Only connecting that worked changes what the window knows.
+        app.task = Task::Connect;
+        for (outcome, before, after) in [
+            (Outcome::Cancelled, false, false),
+            (Outcome::Cancelled, true, true),
+            (
+                Outcome::Done {
+                    paths: Vec::new(),
+                    details: Vec::new(),
+                    files: Vec::new(),
+                },
+                false,
+                true,
+            ),
+        ] {
+            app.tube.connected = before;
+            app.ended(outcome, None, &ctx);
+            assert_eq!(app.tube.connected, after);
+        }
     }
 
     #[cfg(unix)]
