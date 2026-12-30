@@ -104,6 +104,28 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn("<the link", private)
         self.assertIn("--split 1GB", split)
 
+    def test_other_websites_get_the_video_that_they_need(self):
+        unlisted, public, rumble, sizes, both, dense = self.commands(
+            {"b-site": "odysee=unlisted", "b-youtube": ""},
+            {"b-site": "odysee=public"},
+            {"b-site": "rumble"},
+            {"b-site": "rumble", "b-split": "1GB"},
+            {"b-site": "rumble", "b-split": "", "b-youtube": "unlisted"},
+            {"b-site": "odysee=unlisted", "b-youtube": "", "b-stealth-toggle": "on", "b-stealth-dense": True},
+        )
+        self.assertRegex(unlisted, r"--odysee\s")
+        self.assertNotIn("--online", unlisted)
+        self.assertIn("decode <the link", unlisted)
+        self.assertIn("--odysee=public", public)
+        self.assertIn("--site rumble", rumble)
+        self.assertIn("decode <the link", rumble)
+        for implied in ("--online", "--split"):
+            self.assertNotIn(implied, rumble)
+        self.assertIn("--split 1GB", sizes)
+        self.assertIn("--youtube", both)
+        self.assertNotIn("--site", both)
+        self.assertIn("--stealth-dense", dense)
+
     def test_photos_can_stay_as_they_are(self):
         plain, off = self.commands({"b-photos": False}, {"b-photos": True})
         self.assertNotIn("--photos", plain)

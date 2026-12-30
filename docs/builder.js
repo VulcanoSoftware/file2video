@@ -320,7 +320,7 @@
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600 && !bVal("b-split") && !bVal("b-youtube")) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
+      if (frames / fps > 12 * 3600 && !bVal("b-split") && !bVal("b-youtube") && !bSite()) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);
@@ -437,9 +437,16 @@
     }
   }
 
-  // An upload to YouTube is always a video that survives it.
+  // Another website, unless the video goes to YouTube.
+  function bSite() {
+    return bVal("b-youtube") ? "" : bVal("b-site") || "";
+  }
+
+  // A video for a website is always one that survives it. Only Odysee does not
+  // compress videos.
   function bOnline() {
-    return bEl("b-online").checked || !!bVal("b-youtube");
+    const site = bSite();
+    return bEl("b-online").checked || !!bVal("b-youtube") || (!!site && !site.startsWith("odysee"));
   }
 
   // ---- Command string -----------------------------------------------------------
@@ -457,8 +464,12 @@
   function renderCommand() {
     const youtube = bVal("b-youtube");
     const online = bOnline();
-    // --youtube brings its own --split.
-    const split = bVal("b-split") === "youtube" && !online ? "" : bVal("b-split") || (youtube && "youtube");
+    const site = bSite();
+    const odysee = site.startsWith("odysee");
+    // A website brings its own --split.
+    const own = youtube ? "youtube" : site.split("=")[0];
+    const chosen = bVal("b-split") === "youtube" && (!online || site) ? "" : bVal("b-split");
+    const split = chosen || own;
     const parts = ["file2video", "encode"];
     const src = sourceFile ? sourceFile.name : (bVal("b-source-name") || "input.bin");
     let out = bVal("b-output");
@@ -468,7 +479,9 @@
     }
     parts.push(quoteArg(src), quoteArg(out));
     if (youtube) parts.push("--youtube" + (youtube === "unlisted" ? "" : "=" + youtube));
-    else if (online) parts.push("--online");
+    else if (odysee) parts.push("--odysee" + (site === "odysee=unlisted" ? "" : "=public"));
+    else if (site) parts.push("--site " + site);
+    if (!youtube && bEl("b-online").checked && (odysee || !site)) parts.push("--online");
     if (bEl("b-h264").checked && (online || bStealth())) parts.push("--h264");
     if (bStealth()) {
       parts.push("--stealth", quoteArg(bVal("b-stealth") || "<background.mp4>"));
@@ -491,7 +504,7 @@
     if (bNum("b-crf") !== null) parts.push("--crf " + bNum("b-crf"));
     if (bVal("b-preset")) parts.push("--preset " + bVal("b-preset"));
     if (bNum("b-ecc") !== null) parts.push("--ecc-symbols " + bNum("b-ecc"));
-    if (split && !(youtube && split === "youtube")) parts.push("--split " + split);
+    if (split && split !== own) parts.push("--split " + split);
     if (split && bVal("b-missing")) parts.push("--missing " + bVal("b-missing"));
     if (bEl("b-photos").checked) parts.push("--photos false");
     if (bEl("b-verify").checked) parts.push("--verify");
@@ -511,17 +524,19 @@
     // The other parts are found when they are next to the first one.
     // A name that somebody typed can be a folder. The list of its files counts
     // too, and only the encoder knows how long that is.
-    const unknown = split && (split === "youtube" || !sourceFile);
+    const unknown = split && (split === "youtube" || split === own || !sourceFile);
     const count = split && !unknown ? partCount(split) : 1;
     const dot = out.lastIndexOf(".");
     const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
     const number = "1".padStart(String(count).length, "0");
     const video = count > 1 ? out.slice(0, end) + ".part" + number + "of" + count + out.slice(end) : out;
     const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
-    // Nobody knows beforehand how many videos YouTube or a folder needs, so
+    // Nobody knows beforehand how many videos a website or a folder needs, so
     // there is no command that works as it is.
-    const decode = youtube && youtube !== "private"
+    const decode = (youtube && youtube !== "private") || odysee
       ? "# give the links of all videos when encode prints more than one:\nfile2video decode <the link that encode prints> " + quoteArg(src) + password
+      : site
+      ? "# give the link to the video, or the links of all videos:\nfile2video decode <the link to the video> " + quoteArg(src) + password
       : unknown
       ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
         + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password
@@ -541,7 +556,7 @@
     "b-source-size", "b-source-name", "b-output", "b-width", "b-height", "b-block-size", "b-fps",
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
-    "b-stealth-no-audio", "b-online", "b-youtube", "b-h264", "b-cells",
+    "b-stealth-no-audio", "b-online", "b-youtube", "b-site", "b-h264", "b-cells",
     "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log", "b-gentle",
     "b-split", "b-missing", "b-verify", "b-photos"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],

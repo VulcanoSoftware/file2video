@@ -63,6 +63,7 @@ Double-click `file2video` (or start it without arguments) to use it without a te
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
 - **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. The first time, the window helps you step by step to connect your account. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
+- **Another website:** choose Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts. file2video can upload to Odysee itself; for the others, a button opens the page where you upload the video. See [Other websites](#other-websites).
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 More that the window can do:
@@ -131,7 +132,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
 | `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
-| `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or `youtube` for the longest video that YouTube accepts (with `--online`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
+| `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or a website such as `youtube` or `rumble` for the longest and largest video that it accepts (with `--online`, except for `odysee`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
 | `--missing <WHAT>` | none | When a job with `--split` continues and videos that it made earlier are gone: `moved` when you put them somewhere else, or `again` to make them once more. Without this, the job does not end well. For some of the parts, give their numbers: `moved:1,3-5`. |
 | `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
 | `--add` | off | `OUTPUT` is a video that exists: put the files in it too. See [Adding files to a video](#adding-files-to-a-video). |
@@ -141,6 +142,8 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode with `--h264` it measures the encoders on your own background; the VP9 video of the default is always written in the same way. A regular video needs no encoder, so there it only has an effect with `--cells`. |
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
 | `--youtube[=<PRIVACY>]` | off | Upload the video to your YouTube channel while it is being made, as `unlisted` (the default), `private` or `public`. Turns on `--online` and `--split youtube`. See [Straight to and from YouTube](#straight-to-and-from-youtube). |
+| `--odysee[=<WHO>]` | off | Upload the video to Odysee when it is ready, as `unlisted` (the default) or `public`. Works with every kind of video, because Odysee keeps it as it is. Turns on `--split odysee`. See [Other websites](#other-websites). |
+| `--site <WEBSITE>` | off | Make videos that a website accepts, to upload yourself: `youtube`, `odysee`, `rumble`, `vk`, `rutube`, `bilibili` or `niconico`. Turns on `--online` (not for `odysee`) and `--split <WEBSITE>`. See [Other websites](#other-websites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
@@ -352,6 +355,42 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 
 **Before you rely on it:** YouTube's terms do not allow downloading in other ways than its own buttons, and it can refuse or remove videos like these. Restore a file from its link once before you delete the original, and do not let YouTube be the only place.
 
+### Other websites
+
+```sh
+./file2video odysee connect                              # once: logs in with a link in an email
+./file2video encode notes.zip notes.mp4 --odysee         # makes the video, uploads it and gives the link
+./file2video encode notes.zip notes.mp4 --site rumble    # makes a video for Rumble, which you upload yourself
+./file2video decode https://rumble.com/v1abcd-notes.html notes.zip
+```
+
+| | Uploading | Keeps the video as it is | At most, per video | Restoring from a link |
+| --- | --- | --- | --- | --- |
+| [Odysee](https://odysee.com) | by file2video | **yes** | 16 GB | yes |
+| [Rumble](https://rumble.com) | yourself | no | 15 GB, 4 hours | yes |
+| [VK Video](https://vkvideo.ru) | yourself | no | 256 GB, 12 hours | yes, sometimes with your login |
+| [Rutube](https://rutube.ru) | yourself | no | 25 GB, 5 hours | yes, after somebody there approved the video |
+| [Bilibili](https://www.bilibili.com) | yourself | no | 8 GB, 10 hours | with your login, after somebody there approved the video |
+| [Niconico](https://www.nicovideo.jp) | yourself | no | 6 GB, 6 hours | yes, sometimes with your login |
+
+file2video keeps its videos below these limits and spreads a larger file over several. Rumble and VK Video do not write down how long a video can be; the numbers here are careful guesses. Limits change: when a website refuses a video, choose a smaller `--split`, such as `--split 1GB`.
+
+**Not tested with real accounts.** The upload to Odysee was built from the source code of Odysee and tested against an imitation of it. That Odysee keeps the video was checked with a video of somebody else: the download had the SHA-384 that Odysee registered at the upload. Whether the other websites leave enough of a video was only measured with FFmpeg (below). So upload a small file and restore it from its link before you trust a website with something.
+
+**Odysee** is the best fit: you get back exactly the video that you uploaded, so the normal small and fast kinds work, compact and `--stealth-dense` too.
+
+- You need an account with a channel, both free: [make an account](https://odysee.com/$/signup), then [a channel](https://odysee.com/$/channel/new). `odysee connect` asks for your email address, and Odysee sends you a link to press. file2video never sees your password. The login stays on your computer, in a file that only you can read, until `odysee disconnect`.
+- **An upload cannot be taken back completely.** Odysee writes the name, the size and the hash of every video on a public blockchain, for ever. An unlisted video gets a meaningless name there, but its data can still be found by who looks for it. So use a password for anything private.
+- Odysee takes a tiny deposit from the credits of your account for every video (0.001 LBC). When they run out, file2video says so.
+- After a problem with the connection, the upload goes on where it was. Unlike with YouTube, the upload starts when the video is ready, and an upload that stopped with the program starts again.
+
+**The other websites** have no way to upload for a program like this one: Rumble only gives access to partners, Bilibili only to Chinese companies, and Rutube and Niconico to nobody. VK has one, but it was not clear whether new programs get permission to use it. So file2video makes the right video and shows the page where you upload it. Give the link of the video to `decode` later.
+
+- Choose "unlisted" or "everybody with the link" at the website, not "private".
+- People at Rutube and Bilibili look at every video before others can see it, and they may refuse grey noise. `--stealth` with a real video has a better chance, but nothing is certain.
+- Some websites show the full quality only to people who are logged in. Log in with your browser and name it: `--login-from firefox`. yt-dlp then reads the login from that browser and uses it at that website. On Windows this often fails with Chrome and Edge, which lock their logins; Firefox works.
+- These websites show at most 1080p to most people, so the videos are not made larger than that.
+
 **Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.07x with `--stealth-dense`, and is ready many times sooner.
 
 **What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
@@ -366,7 +405,18 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 | Other frame rates (15, 25 and 60 fps), missing frames | yes |
 | Other brightness and contrast | yes |
 
-At 0.5 Mbit/s for 720p the data is lost. A user also tried it with YouTube itself, in December 2026: 1 GB over a background, 3.7 hours at 3840×2160, came back from YouTube's 4K version (VP9, 14 Mbit/s) without a single wrong bit. Other websites were not tested, and YouTube may change what it does. Cropping, rotating, borders, mirroring and filming a screen destroy the data.
+At 0.5 Mbit/s for 720p the data is lost. A user also tried it with YouTube itself, in December 2026: 1 GB over a background, 3.7 hours at 3840×2160, came back from YouTube's 4K version (VP9, 14 Mbit/s) without a single wrong bit. YouTube may change what it does. For the [other websites](#other-websites), a 1080p video with 1.5 MB of random data was compressed with FFmpeg to H.264 (`veryfast`), as such websites do:
+
+| Compressed again as | Grey | Over a background |
+| --- | --- | --- |
+| 1080p, 4 Mbit/s and 2 Mbit/s | came back | came back |
+| 1080p, 1.2 Mbit/s | lost | came back |
+| 720p, 2 Mbit/s and 1.2 Mbit/s | came back | came back |
+| 720p, 0.8 Mbit/s | lost | came back |
+| 480p, 1 Mbit/s | came back | came back |
+| 480p, 0.6 Mbit/s | lost | came back |
+
+ Cropping, rotating, borders, mirroring and filming a screen destroy the data.
 
 **Restoring** a video of more than half a minute happens in sections of about 15 seconds, several at the same time, when the computer has the threads and the memory for it. A pattern stands still for several frames, so two of them are read first; where these are too damaged, file2video reads all frames. A video with very few keyframes is read from start to end. Measured with 4 threads on 4K videos that were compressed again: 1.4 to 2.1 times as fast as reading every frame in order. Reading fewer frames and working on several sections should help more with more threads, but that was not measured.
 
@@ -465,7 +515,7 @@ Limitations:
 
 ### `decode <INPUT>... <OUTPUT>`
 
-Recovers the original file from the video, or from a [link to a video on YouTube](#straight-to-and-from-youtube). The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
+Recovers the original file from the video, or from a link to a video on [YouTube](#straight-to-and-from-youtube) or [another website](#other-websites). The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
 
 - If `OUTPUT` is an existing directory, the file is restored there under its original name.
 - If `OUTPUT` is a file path, the file is written to that name. With `--restore-name` the original name is used instead, in the directory that contains `OUTPUT`.
@@ -479,10 +529,17 @@ Recovers the original file from the video, or from a [link to a video on YouTube
 | `--restore-name` | Use the stored filename, in the directory that contains `OUTPUT`. |
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
+| `--login-from <BROWSER>` | For a link: use your login in this browser (`firefox`, `chrome`, `edge`, `brave`, `chromium`, `opera`, `safari` or `vivaldi`). See [Other websites](#other-websites). Also for `verify` and `open`. |
 
 ### `upload <VIDEO>...`
 
 Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, which YouTube would destroy. See [Straight to and from YouTube](#straight-to-and-from-youtube).
+
+With `--to odysee`, they go to your channel on Odysee. That takes every kind of video, but has no `private`. See [Other websites](#other-websites).
+
+### `odysee connect`, `odysee disconnect` and `odysee status`
+
+Connects file2video to your Odysee account with a link in an email, forgets the login, or says which channel gets the videos. `--email <ADDRESS>` answers the question for the address, and `--channel <NAME>` chooses between several channels. See [Other websites](#other-websites).
 
 ### `youtube connect`, `youtube disconnect` and `youtube status`
 
@@ -776,9 +833,14 @@ cargo test --release --locked ecc_throughput -- --ignored --nocapture
 
 CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
 
-### The code for YouTube
+### The code for websites
 
-The code is in [`src/youtube`](src/youtube): `setup.rs` has the steps to register at Google, `account.rs` logs in, `upload.rs` follows the video while it is made, `fetch.rs` gets yt-dlp and downloads, and `web.rs` has the addresses of Google. [`tests/youtube.rs`](tests/youtube.rs) runs all of it against an imitation of YouTube, so the tests need no account and no internet.
+- [`src/sites.rs`](src/sites.rs) has one table with everything file2video knows of a website: its name, limits, upload page and links. When a website changes a limit, only that table changes (and the one in this file).
+- [`src/fetch.rs`](src/fetch.rs) gets yt-dlp and downloads videos, the same way for all of them. [`src/web.rs`](src/web.rs) sends the requests.
+- [`src/youtube`](src/youtube): `setup.rs` has the steps to register at Google, `account.rs` logs in, `upload.rs` follows the video while it is made, and `web.rs` has the addresses of Google.
+- [`src/odysee`](src/odysee): `api.rs` has the addresses of Odysee, `account.rs` logs in, and `upload.rs` sends a video and publishes it.
+
+[`tests/youtube.rs`](tests/youtube.rs) and [`tests/odysee.rs`](tests/odysee.rs) run this against imitations of YouTube and Odysee, so the tests need no account and no internet.
 
 ## Releases
 
