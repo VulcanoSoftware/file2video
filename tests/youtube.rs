@@ -785,58 +785,10 @@ fn nothing_is_remembered_after_disconnecting() {
     server.succeed(&["upload", "a.mp4"]);
     assert!(server.path("uploads.json").exists());
     fs::remove_file(server.path("uploads.json")).unwrap();
-    // This upload was not ready yet when somebody disconnected.
+    // Now somebody disconnects before the upload is ready. The list is written
+    // before the account is looked at, so any moment before that is the same.
     server.tube().disconnects = Some(server.path("youtube.json"));
     server.succeed(&["upload", "a.mp4"]);
-    assert!(!server.path("uploads.json").exists());
-}
-
-#[test]
-fn disconnecting_waits_for_an_upload_that_is_being_remembered() {
-    let server = Server::connected();
-    server.file("data.bin", 50_000);
-    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
-    let wait = || std::thread::sleep(Duration::from_millis(500));
-    // Another file2video is just writing down what it uploaded.
-    let lock = fs::File::create(server.path("uploads.lock")).unwrap();
-    lock.lock().unwrap();
-    let mut disconnect = server.command(&["youtube", "disconnect"]).spawn().unwrap();
-    wait();
-    assert!(disconnect.try_wait().unwrap().is_none());
-    fs::write(server.path("uploads.json"), "[]").unwrap();
-    lock.unlock().unwrap();
-    assert!(disconnect.wait().unwrap().success());
-    assert!(!server.path("uploads.json").exists());
-    // And the other way round: this upload has to wait, and looks after that
-    // whether the account is still there.
-    let account = r#"{"client_id":"me","client_secret":"s","refresh_token":"stays"}"#;
-    fs::write(server.path("youtube.json"), account).unwrap();
-    lock.lock().unwrap();
-    let mut upload = server.command(&["upload", "a.mp4"]).spawn().unwrap();
-    while !server.tube().videos.last().is_some_and(|video| video.whole) {
-        assert!(upload.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    wait();
-    let account = r#"{"client_id":"me","client_secret":"s"}"#;
-    fs::write(server.path("youtube.json"), account).unwrap();
-    lock.unlock().unwrap();
-    assert!(upload.wait().unwrap().success());
-    assert!(!server.path("uploads.json").exists());
-}
-
-#[test]
-fn nothing_is_remembered_without_the_lock() {
-    let server = Server::connected();
-    server.file("data.bin", 50_000);
-    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
-    // Nobody can open this as a file.
-    fs::create_dir(server.path("uploads.lock")).unwrap();
-    server.succeed(&["upload", "a.mp4"]);
-    assert!(!server.path("uploads.json").exists());
-    // Forgetting still works.
-    fs::write(server.path("uploads.json"), "[]").unwrap();
-    server.succeed(&["youtube", "disconnect"]);
     assert!(!server.path("uploads.json").exists());
 }
 

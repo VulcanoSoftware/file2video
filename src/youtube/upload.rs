@@ -944,8 +944,6 @@ fn refusal(answer: &web::Answer) -> String {
 /// Forgets which videos are on YouTube.
 pub fn forget_all() -> Result<()> {
     let file = Uploaded::file();
-    // Without the lock this is still right, because nobody writes without it.
-    let _alone = Uploaded::alone();
     match fs::remove_file(&file) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("could not remove {}", file.display()))
@@ -963,13 +961,6 @@ impl Uploaded {
 
     fn file() -> PathBuf {
         super::folder().join("uploads.json")
-    }
-
-    /// Another file2video waits until this is dropped before it changes the file.
-    fn alone() -> io::Result<File> {
-        let lock = File::create(super::folder().join("uploads.lock"))?;
-        lock.lock()?;
-        Ok(lock)
     }
 
     fn load() -> Vec<Value> {
@@ -1004,17 +995,6 @@ impl Uploaded {
 
     /// Only costs another upload when this fails.
     fn remember(path: &Path, link: &str, privacy: Privacy, connection: Option<&str>) {
-        let _alone = match Self::alone() {
-            Ok(lock) => lock,
-            Err(error) => {
-                crate::log::note(format_args!("Could not remember the upload: {error}"));
-                return;
-            }
-        };
-        // Disconnecting forgets everything, also what was still on its way.
-        if !account::is_current(connection) {
-            return;
-        }
         let Some(about) = Self::about(path) else {
             return;
         };
@@ -1025,6 +1005,12 @@ impl Uploaded {
             let mut file = tempfile::NamedTempFile::new_in(super::folder())?;
             serde_json::to_writer(&mut file, &videos)?;
             file.persist(Self::file())?;
+            // Disconnecting first removes the account and then this file. When
+            // the account is still there now, the file is removed later; when
+            // it is not, that may have happened already.
+            if !account::is_current(connection) {
+                forget_all()?;
+            }
             Ok(())
         };
         if let Err(error) = save() {
