@@ -995,6 +995,10 @@ impl Uploaded {
 
     /// Only costs another upload when this fails.
     fn remember(path: &Path, link: &str, privacy: Privacy, connection: Option<&str>) {
+        // The list of the next account is not for this one.
+        if !account::is_current(connection) {
+            return;
+        }
         let Some(about) = Self::about(path) else {
             return;
         };

@@ -56,8 +56,8 @@ struct Tube {
     hold: Option<Receiver<()>>,
     /// What YouTube makes of the choice who can see a video.
     privacy: Option<&'static str>,
-    /// The file with the account, to disconnect when a video is whole.
-    disconnects: Option<PathBuf>,
+    /// What the file with the account becomes when a video is whole.
+    changes: Option<(PathBuf, &'static str)>,
     forms: Vec<String>,
 }
 
@@ -294,7 +294,7 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
             _ => {}
         }
     }
-    let (privacy, disconnects) = (tube.privacy, tube.disconnects.clone());
+    let (privacy, changes) = (tube.privacy, tube.changes.clone());
     let video = &mut tube.videos[number];
     assert!(!video.whole || range == "*", "there is nothing to add");
     video.early += usize::from(range != "*" && total == "*");
@@ -304,8 +304,8 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
         return false;
     }
     if video.whole {
-        if let Some(account) = disconnects {
-            fs::write(account, r#"{"client_id":"me","client_secret":"s"}"#).unwrap();
+        if let Some((file, account)) = changes {
+            fs::write(file, account).unwrap();
         }
         let chosen = ["unlisted", "private", "public"]
             .into_iter()
@@ -781,18 +781,30 @@ fn an_account_is_connected_and_forgotten() {
 }
 
 #[test]
-fn nothing_is_remembered_after_disconnecting() {
+fn nothing_is_remembered_for_an_account_that_is_gone() {
     let server = Server::connected();
     server.file("data.bin", 50_000);
     server.succeed(&["encode", "data.bin", "a.mp4", "--no-password", "--online"]);
     server.succeed(&["upload", "a.mp4"]);
     assert!(server.path("uploads.json").exists());
     fs::remove_file(server.path("uploads.json")).unwrap();
-    // Now somebody disconnects before the upload is ready. The list is written
-    // before the account is looked at, so any moment before that is the same.
-    server.tube().disconnects = Some(server.path("youtube.json"));
+    // Now somebody disconnects before the upload is ready.
+    let file = server.path("youtube.json");
+    let connected = fs::read(&file).unwrap();
+    let account = r#"{"client_id":"me","client_secret":"s"}"#;
+    server.tube().changes = Some((file.clone(), account));
     server.succeed(&["upload", "a.mp4"]);
     assert!(!server.path("uploads.json").exists());
+    // Or connects another account, which has uploaded something already.
+    fs::write(&file, connected).unwrap();
+    let list = r#"[{"connection":"new"}]"#;
+    fs::write(server.path("uploads.json"), list).unwrap();
+    let account =
+        r#"{"client_id":"me","client_secret":"s","refresh_token":"stays","connection":"new"}"#;
+    server.tube().changes = Some((file, account));
+    server.succeed(&["upload", "a.mp4"]);
+    let left = fs::read_to_string(server.path("uploads.json")).unwrap();
+    assert_eq!(left, list);
 }
 
 #[test]
