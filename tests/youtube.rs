@@ -475,6 +475,24 @@ fn parts_are_not_uploaded_twice() {
 }
 
 #[test]
+fn another_account_gets_all_parts() {
+    let server = Server::connected();
+    server.file("data.bin", 300_000);
+    server.tube().allowed = Some(1);
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password"];
+    let arguments = [&arguments[..], &["--split", "200000", "--youtube"]].concat();
+    server.fail(&arguments);
+    server.tube().allowed = None;
+    // The record of the first part stays, as when that upload ended after
+    // somebody connected again.
+    let account = fs::read_to_string(server.path("youtube.json")).unwrap();
+    let account = account.replacen('{', r#"{"connection":"new","#, 1);
+    fs::write(server.path("youtube.json"), account).unwrap();
+    server.succeed(&arguments);
+    assert_eq!(server.tube().videos.len(), 3);
+}
+
+#[test]
 fn a_video_that_is_ready_can_be_uploaded() {
     let server = Server::connected();
     let data = server.file("data.bin", 50_000);
@@ -692,8 +710,6 @@ fn an_account_is_connected_and_forgotten() {
 
     let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
     fs::write(server.path("client.json"), client).unwrap();
-    // What another account uploaded is not there for this one.
-    fs::write(server.path("uploads.json"), "[]").unwrap();
     let mut child = server
         .command(&["youtube", "connect", "--client", "client.json"])
         .stderr(Stdio::piped())
@@ -729,7 +745,8 @@ fn an_account_is_connected_and_forgotten() {
     assert!(page.contains("is connected to YouTube"), "{page}");
     assert!(child.wait().unwrap().success());
     assert!(server.tube().forms[0].contains("code_verifier="));
-    assert!(!server.path("uploads.json").exists());
+    let saved = fs::read_to_string(server.path("youtube.json")).unwrap();
+    assert!(saved.contains(r#""connection":""#));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

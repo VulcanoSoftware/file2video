@@ -265,6 +265,8 @@ impl Counts {
 /// Uploads videos one after the other, on its own thread.
 pub struct Uploads {
     privacy: Privacy,
+    /// Of the account, which is on the thread.
+    connection: Option<String>,
     videos: Option<Sender<Arc<Feed>>>,
     thread: Option<JoinHandle<Vec<(PathBuf, anyhow::Error)>>>,
     counts: Arc<Counts>,
@@ -274,6 +276,7 @@ impl Uploads {
     /// Fails when no account is connected, before any other work is done.
     pub fn start(privacy: Privacy) -> Result<Self> {
         let account = Account::open()?;
+        let connection = account.connection.clone();
         let (videos, waiting) = channel();
         let counts = Arc::new(Counts::default());
         let sender = Uploader {
@@ -287,6 +290,7 @@ impl Uploads {
             .spawn(move || sender.run(waiting))?;
         Ok(Self {
             privacy,
+            connection,
             videos: Some(videos),
             thread: Some(thread),
             counts,
@@ -329,7 +333,7 @@ impl Uploads {
 
     /// Uploads a video that is ready, unless an earlier job did that.
     pub fn catch_up(&self, path: &Path) -> Result<()> {
-        if let Some(link) = Uploaded::find(path, self.privacy) {
+        if let Some(link) = Uploaded::find(path, self.privacy, self.connection.as_deref()) {
             tell(path, &link, self.privacy);
             return Ok(());
         }
@@ -446,7 +450,8 @@ impl Uploader {
             match self.video(&feed) {
                 Ok(None) => {}
                 Ok(Some((link, privacy))) => {
-                    Uploaded::remember(&feed.path, &link, privacy);
+                    let connection = self.account.connection.as_deref();
+                    Uploaded::remember(&feed.path, &link, privacy, connection);
                     tell(&feed.path, &link, privacy);
                 }
                 Err(_) if self.stopped() => break,
@@ -940,14 +945,6 @@ fn refusal(answer: &web::Answer) -> String {
 /// continues does not upload them twice.
 struct Uploaded;
 
-/// Forgets which videos are on YouTube.
-pub fn forget_all() -> io::Result<()> {
-    match fs::remove_file(Uploaded::file()) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 impl Uploaded {
     const MOST: usize = 1000;
 
@@ -972,21 +969,26 @@ impl Uploaded {
         ]))
     }
 
-    fn find(path: &Path, privacy: Privacy) -> Option<String> {
+    /// Only what the same connection uploaded: another account does not have it.
+    fn find(path: &Path, privacy: Privacy, connection: Option<&str>) -> Option<String> {
         let about = Self::about(path)?;
         let videos = Self::load();
-        let same = |video: &&Value| video["file"] == about && video["privacy"] == privacy.name();
+        let same = |video: &&Value| {
+            video["file"] == about
+                && video["privacy"] == privacy.name()
+                && video["connection"].as_str() == connection
+        };
         let video = videos.iter().rfind(same)?;
         Some(video["link"].as_str()?.to_owned())
     }
 
     /// Only costs another upload when this fails.
-    fn remember(path: &Path, link: &str, privacy: Privacy) {
+    fn remember(path: &Path, link: &str, privacy: Privacy, connection: Option<&str>) {
         let Some(about) = Self::about(path) else {
             return;
         };
         let mut videos = Self::load();
-        videos.push(json!({"file": about, "link": link, "privacy": privacy.name()}));
+        videos.push(json!({"file": about, "link": link, "privacy": privacy.name(), "connection": connection}));
         videos.drain(..videos.len().saturating_sub(Self::MOST));
         let save = || -> Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(super::folder())?;

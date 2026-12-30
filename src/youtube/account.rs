@@ -99,7 +99,7 @@ pub fn is_connected() -> bool {
 }
 
 /// Writes down who the program is, and the permission if there is one.
-fn save(client: &Client, refresh: Option<&str>) -> Result<()> {
+fn save(client: &Client, account: Option<&Account>) -> Result<()> {
     let folder = super::folder();
     let save = || -> Result<()> {
         crate::download::make_folder(&folder)?;
@@ -110,12 +110,11 @@ fn save(client: &Client, refresh: Option<&str>) -> Result<()> {
         if let Some(project) = &client.project {
             text["project_id"] = project.as_str().into();
         }
-        if let Some(refresh) = refresh {
-            text["refresh_token"] = refresh.into();
+        if let Some(account) = account {
+            text["refresh_token"] = account.refresh.as_str().into();
+            text["connection"] = account.connection.as_deref().into();
         }
         file.write_all(Zeroizing::new(text.to_string()).as_bytes())?;
-        // The next account can be another one, which has none of them.
-        super::upload::forget_all()?;
         file.persist(self::file())?;
         Ok(())
     };
@@ -126,6 +125,9 @@ fn save(client: &Client, refresh: Option<&str>) -> Result<()> {
 pub struct Account {
     client: Client,
     refresh: Zeroizing<String>,
+    /// Another one every time that somebody connects, because this program may
+    /// not see which account it is.
+    pub connection: Option<String>,
     /// What to send along, and since when.
     login: Option<(Zeroizing<String>, Instant)>,
 }
@@ -137,6 +139,7 @@ impl Account {
         Some(Self {
             client: Client::from(&json)?,
             refresh: Zeroizing::new(json["refresh_token"].as_str()?.to_owned()),
+            connection: json["connection"].as_str().map(str::to_owned),
             login: None,
         })
     }
@@ -297,11 +300,12 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
         Ok(Account {
             client,
             refresh,
+            connection: Some(random()?),
             login: None,
         })
     };
     let result = finish().and_then(|account| {
-        save(&account.client, Some(&account.refresh))?;
+        save(&account.client, Some(&account))?;
         Ok(account)
     });
     reply(
