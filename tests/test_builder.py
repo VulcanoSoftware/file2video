@@ -90,6 +90,19 @@ class BuilderTests(unittest.TestCase):
         self.assertIn("--split 1GB --missing moved", moved)
         self.assertNotIn("--missing", whole)
 
+    def test_an_upload_implies_what_youtube_needs(self):
+        plain, unlisted, private, split = self.commands(
+            {"b-youtube": ""}, {"b-youtube": "unlisted"}, {"b-youtube": "private"}, {"b-split": "1GB"}
+        )
+        self.assertNotIn("--youtube", plain)
+        self.assertRegex(unlisted, r"--youtube\s")
+        self.assertIn("decode <the link", unlisted)
+        for implied in ("--online", "--split"):
+            self.assertNotIn(implied, unlisted)
+        self.assertIn("--youtube=private", private)
+        self.assertNotIn("<the link", private)
+        self.assertIn("--split 1GB", split)
+
     def test_photos_can_stay_as_they_are(self):
         plain, off = self.commands({"b-photos": False}, {"b-photos": True})
         self.assertNotIn("--photos", plain)

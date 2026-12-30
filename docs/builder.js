@@ -290,7 +290,7 @@
     const nameBytes = new TextEncoder().encode(name).length;
     const plain = size + 22 + nameBytes;
     const encrypted = plain + 128; // the crypto (or integrity) header precedes the payload
-    const online = bEl("b-online").checked;
+    const online = bOnline();
     const grid = stealth && !online ? latticeGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
       bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const direct = !online && !stealth && !usesCells();
@@ -320,7 +320,7 @@
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600 && !bVal("b-split")) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
+      if (frames / fps > 12 * 3600 && !bVal("b-split") && !bVal("b-youtube")) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);
@@ -437,6 +437,11 @@
     }
   }
 
+  // An upload to YouTube is always a video that survives it.
+  function bOnline() {
+    return bEl("b-online").checked || !!bVal("b-youtube");
+  }
+
   // ---- Command string -----------------------------------------------------------
   function quoteArg(value) {
     return /\s/.test(value) ? '"' + value.replace(/"/g, '\\"') + '"' : value;
@@ -450,7 +455,10 @@
   }
 
   function renderCommand() {
-    const split = bVal("b-split") === "youtube" && !bEl("b-online").checked ? "" : bVal("b-split");
+    const youtube = bVal("b-youtube");
+    const online = bOnline();
+    // --youtube brings its own --split.
+    const split = bVal("b-split") === "youtube" && !online ? "" : bVal("b-split") || (youtube && "youtube");
     const parts = ["file2video", "encode"];
     const src = sourceFile ? sourceFile.name : (bVal("b-source-name") || "input.bin");
     let out = bVal("b-output");
@@ -459,8 +467,8 @@
       out = (base || "output") + ".mp4";
     }
     parts.push(quoteArg(src), quoteArg(out));
-    const online = bEl("b-online").checked;
-    if (online) parts.push("--online");
+    if (youtube) parts.push("--youtube" + (youtube === "unlisted" ? "" : "=" + youtube));
+    else if (online) parts.push("--online");
     if (bEl("b-h264").checked && (online || bStealth())) parts.push("--h264");
     if (bStealth()) {
       parts.push("--stealth", quoteArg(bVal("b-stealth") || "<background.mp4>"));
@@ -483,7 +491,7 @@
     if (bNum("b-crf") !== null) parts.push("--crf " + bNum("b-crf"));
     if (bVal("b-preset")) parts.push("--preset " + bVal("b-preset"));
     if (bNum("b-ecc") !== null) parts.push("--ecc-symbols " + bNum("b-ecc"));
-    if (split) parts.push("--split " + split);
+    if (split && !(youtube && split === "youtube")) parts.push("--split " + split);
     if (split && bVal("b-missing")) parts.push("--missing " + bVal("b-missing"));
     if (bEl("b-photos").checked) parts.push("--photos false");
     if (bEl("b-verify").checked) parts.push("--verify");
@@ -512,7 +520,9 @@
     const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
     // Nobody knows beforehand how many videos YouTube or a folder needs, so
     // there is no command that works as it is.
-    const decode = unknown
+    const decode = youtube && youtube !== "private"
+      ? "file2video decode <the link that encode prints> " + quoteArg(src) + password
+      : unknown
       ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
         + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password
       : "file2video decode " + quoteArg(video) + " " + quoteArg(src) + password;
@@ -531,7 +541,7 @@
     "b-source-size", "b-source-name", "b-output", "b-width", "b-height", "b-block-size", "b-fps",
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
-    "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
+    "b-stealth-no-audio", "b-online", "b-youtube", "b-h264", "b-cells",
     "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log", "b-gentle",
     "b-split", "b-missing", "b-verify", "b-photos"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
@@ -611,7 +621,7 @@
   // defaults; the command flags built here always win over it).
   bEl("b-to-config").addEventListener("click", () => {
     // Like the command: --online needs both, or picks a size itself.
-    const sized = !bEl("b-online").checked || (bVal("b-width") && bVal("b-height"));
+    const sized = !bOnline() || (bVal("b-width") && bVal("b-height"));
     const share = {
       width: sized ? bVal("b-width") : "", height: sized ? bVal("b-height") : "", block_size: bVal("b-block-size"),
       fps: bVal("b-fps"), chroma: bEl("b-chroma").checked, intra: bEl("b-intra").checked,
@@ -621,7 +631,7 @@
       stealth_intensity: bVal("b-stealth-intensity"), stealth_block: bVal("b-stealth-block"),
       stealth_dense: bEl("b-stealth-dense").checked,
       stealth_gaps: bEl("b-stealth-gaps").checked,
-      h264: bEl("b-h264").checked, online: bEl("b-online").checked,
+      h264: bEl("b-h264").checked, online: bOnline(),
       cells: bEl("b-cells").checked ? "on" : "",
       photos: bEl("b-photos").checked ? "off" : "",
       stealth_no_audio: bEl("b-stealth-no-audio").checked,

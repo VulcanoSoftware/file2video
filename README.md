@@ -62,6 +62,7 @@ Double-click `file2video` (or start it without arguments) to use it without a te
 
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
 - **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
+- **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. Connect your account once, in your own browser. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 More that the window can do:
@@ -139,6 +140,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--no-password` | off | Store the file without encryption: anyone who downloads the video can read it. A SHA-256 integrity check still protects against damaged videos; decoding never asks for a password. |
 | `--optimise <TARGET>` | off | Pick the best measured backend and frame mode for this machine: `smallest`, `fastest` or `balanced`. See [Calibration and automatic optimisation](#calibration-and-automatic-optimisation). In stealth mode with `--h264` it measures the encoders on your own background; the VP9 video of the default is always written in the same way. A regular video needs no encoder, so there it only has an effect with `--cells`. |
 | `--online` | off | Make a video that survives websites which compress it again, such as YouTube. Holds much less per second. Works with and without `--stealth`. See [Videos for YouTube and other sites](#videos-for-youtube-and-other-sites). |
+| `--youtube[=<PRIVACY>]` | off | Upload the video to your YouTube channel while it is being made, as `unlisted` (the default), `private` or `public`. Turns on `--online` and `--split youtube`. See [Straight to and from YouTube](#straight-to-and-from-youtube). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
@@ -315,6 +317,31 @@ Documents and other files that can be compressed take less. The videos are long,
 
 A video that would take more than ten minutes gets pictures of up to 1920×1080, and one that would still take more than an hour up to 3840×2160, which hold four times as much. 1 GB over a background is then about 3.7 hours of video instead of 38 hours at 720p. Download such a video in its original size, 1440p or 1080p; the 720p version has lost the data. YouTube accepts 12 hours of video at most, and `encode` warns when it takes longer.
 
+### Straight to and from YouTube
+
+```sh
+./file2video youtube connect                                     # once: log in, in your browser
+./file2video encode notes.zip notes.mp4 --youtube                # uploads while it makes the video
+./file2video decode "https://youtu.be/<id>" notes.zip            # downloads and restores
+```
+
+**Uploading.** `--youtube` works for grey videos and with `--stealth`, and turns on `--online` and `--split youtube`. The upload runs next to the making of the video, so together they take about as long as the slower of the two. The end of the video is only sent after the whole video is ready (and checked, with `--verify`): when something fails before that, or when you stop, no video appears on YouTube. The video also stays on your computer.
+
+- Who can see it: `--youtube` (or `--youtube=unlisted`) for people with the link, `--youtube=private` for only you, `--youtube=public` for everybody. A private video cannot be restored from its link. When YouTube itself chooses something else, file2video says so.
+- file2video only asks for permission to upload videos. It cannot see or remove what is on your channel. The permission stays on your computer, in a file that only you can read (on Windows, in your own `AppData`); `youtube disconnect` takes it back. Your password never comes near file2video, because you log in at Google.
+- After a problem with the connection, the upload goes on where it was. Run the same command again to continue a file in several videos: what is on YouTube already is not uploaded twice.
+- [`upload`](#upload-video) sends a video that you made before.
+- YouTube only accepts videos of more than 15 minutes from accounts with a [verified phone number](https://www.youtube.com/verify).
+
+**Restoring.** Give the link instead of a video to `decode`, `verify` or `open`; give the links of all videos when the file was spread over several. YouTube first shows a new video in low quality, which is not enough. Wait until 1080p or higher (the size of your video) can be chosen; for a long video that takes hours.
+
+- YouTube has no official way to download. file2video uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), which needs [Deno](https://deno.com). The first time, it gets both from their official releases on GitHub, about 80 MB together, checks their SHA-256, and keeps them in its cache folder. It keeps yt-dlp up to date, because YouTube changes often.
+- The downloaded video is put next to the result, and removed when the file is back. After a wrong password or another failure it stays, so that the next try needs no download.
+
+**Before you rely on it:** YouTube's terms do not allow downloading in other ways than its own buttons, and it can refuse or remove videos like these. Restore a file from its link once before you delete the original, and do not let YouTube be the only place.
+
+This program contains the registration at Google when it was built with one, like the [releases](#uploading-to-youtube) can be. Otherwise `youtube connect` needs the file of [your own registration](#uploading-to-youtube): `youtube connect --client client_secret.json`.
+
 **Do not use `--online` for a video that no website compresses.** Without it, the same file takes 1.02x its size, or about 1.07x with `--stealth-dense`, and is ready many times sooner.
 
 **What it survives.** Tested with FFmpeg on 720p videos, with and without a background. Everything in this table came back without a single wrong byte:
@@ -428,7 +455,7 @@ Limitations:
 
 ### `decode <INPUT>... <OUTPUT>`
 
-Recovers the original file from the video. The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
+Recovers the original file from the video, or from a [link to a video on YouTube](#straight-to-and-from-youtube). The resolution, block size, cell depth and whether data was stored in the color planes are detected automatically. Cells, the [stealth layers](#stealth-mode) and [videos for websites](#videos-for-youtube-and-other-sites) are also detected automatically, one after the other. The video may be an MP4, MOV, MKV or WebM file.
 
 - If `OUTPUT` is an existing directory, the file is restored there under its original name.
 - If `OUTPUT` is a file path, the file is written to that name. With `--restore-name` the original name is used instead, in the directory that contains `OUTPUT`.
@@ -442,6 +469,14 @@ Recovers the original file from the video. The resolution, block size, cell dept
 | `--restore-name` | Use the stored filename, in the directory that contains `OUTPUT`. |
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
+
+### `upload <VIDEO>...`
+
+Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, which YouTube would destroy. See [Straight to and from YouTube](#straight-to-and-from-youtube).
+
+### `youtube connect`, `youtube disconnect` and `youtube status`
+
+Connects file2video to your YouTube account, takes that permission back, or says whether there is one. `connect --client <FILE>` uses [your own registration](#uploading-to-youtube) at Google.
 
 ### `open <INPUT>...`
 
@@ -730,6 +765,20 @@ cargo test --release --locked ecc_throughput -- --ignored --nocapture
 ```
 
 CI builds and tests Windows x64, Linux x64/ARM64 and macOS x64/ARM64.
+
+### Uploading to YouTube
+
+Everybody who uploads needs a program that is registered at Google. You do that once, for free, and then it works for all your users:
+
+1. Make a project in the [Google Cloud Console](https://console.cloud.google.com/) and turn on the *YouTube Data API v3* for it.
+2. Fill in the consent screen (*Google Auth Platform*): the name of the app, your email address, *External*, and the scope `https://www.googleapis.com/auth/youtube.upload`.
+3. Under *Audience*, choose *Publish app*. While the app is in *Testing*, only the people that you list there can log in, and they have to do it again every 7 days. Google shows "Google hasn't verified this app" until it has checked the app; users can go on with *Advanced*. Google limits how many users can do that before the check.
+4. Under *Clients*, create one of the type *Desktop app*, and download its file.
+5. In the settings of the repository, under *Secrets and variables* > *Actions*, add the variable `FILE2VIDEO_YOUTUBE_CLIENT_ID` and the secret `FILE2VIDEO_YOUTUBE_CLIENT_SECRET` with the two values from that file. CI builds them into the programs. For your own build, set them as environment variables.
+
+Google knows that the "secret" of a desktop app can be read from the program, and does not treat it as one. Without these settings everything still builds; users then give their own file with `youtube connect --client`. The project has a daily quota that all users share (by default about 100 uploads); more can be requested from Google. A video counts as one upload, however large it is.
+
+The code is in [`src/youtube`](src/youtube): `account.rs` logs in, `upload.rs` follows the video while it is made, `fetch.rs` gets yt-dlp and downloads, and `web.rs` has the addresses of Google. [`tests/youtube.rs`](tests/youtube.rs) runs all of it against an imitation of YouTube, so the tests need no account and no internet.
 
 ## Releases
 

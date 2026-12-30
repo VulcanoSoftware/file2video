@@ -487,6 +487,15 @@ fps = 30
           <input type="checkbox" id="b-online">
           <span><b>--online</b> &#8212; survives YouTube and other sites that compress videos again; holds much less per second</span>
         </div>
+        <div>
+          <label for="b-youtube"><b>--youtube</b> &#8212; upload the video while it is being made (first run <code>file2video youtube connect</code> once); implies --online</label>
+          <select id="b-youtube">
+            <option value="">do not upload</option>
+            <option value="unlisted">unlisted: people with the link</option>
+            <option value="private">private: only you, cannot be restored from the link</option>
+            <option value="public">public: everybody</option>
+          </select>
+        </div>
         <div class="check">
           <input type="checkbox" id="b-h264">
           <span><b>--h264</b> &#8212; with --online or --stealth: also plays on iPhones and in QuickTime, but about twice as large as the VP9 of the default. --crf, --preset and a GPU imply this</span>
