@@ -80,6 +80,12 @@ enum Event {
     Closed,
 }
 
+/// Understands a line as it was read. Its last field can be empty, so only the
+/// end of the line goes away.
+fn understand(line: &[u8]) -> Event {
+    parse(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']))
+}
+
 fn parse(line: &str) -> Event {
     let known = || {
         let mut fields = line.strip_prefix('@')?.split('\t');
@@ -291,7 +297,7 @@ impl Job {
                 line.clear();
                 let event = match reader.read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => Event::Closed,
-                    Ok(_) => parse(String::from_utf8_lossy(&line).trim_end()),
+                    Ok(_) => understand(&line),
                 };
                 let closed = event == Event::Closed;
                 if sender.send(event).is_err() || closed {
@@ -613,8 +619,16 @@ impl Drop for Job {
 
 #[cfg(test)]
 mod tests {
-    use super::{Detail, Event, Frames, Item, Question, parse};
+    use super::{Detail, Event, Frames, Item, Question, parse, understand};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_line_can_end_with_an_empty_field() {
+        for end in ["\n", "\r\n", ""] {
+            let line = format!("@page\t{end}");
+            assert_eq!(understand(line.as_bytes()), Event::Page(String::new()));
+        }
+    }
 
     #[test]
     fn worker_lines_are_understood() {

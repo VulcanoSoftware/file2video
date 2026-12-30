@@ -3289,6 +3289,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_account_that_stopped_working_takes_its_phone_number_along() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join("settings");
+        let problem = youtube::account::NOT_CONNECTED;
+        let script = format!("echo 'Error: {problem}' >&2; exit 1");
+        let mut app = with_worker(temp.path(), &script, &[10]);
+        app.settings_folder = Some(settings.clone());
+        app.settings.phone = true;
+        app.remember();
+        app.tube.connected = true;
+        let ctx = egui::Context::default();
+        app.start(Task::Create, &ctx);
+        frames_until(&mut app, &ctx, |app| app.outcome.is_some());
+        assert!(!app.tube.connected && !app.settings.phone);
+        assert!(!Settings::load(&settings).phone);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_video_that_is_ready_is_uploaded_without_making_it_again() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();

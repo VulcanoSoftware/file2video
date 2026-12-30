@@ -142,10 +142,8 @@ impl App {
         let earlier = self.tube.connected;
         self.look_for_account();
         match (self.task, outcome) {
-            // The next account can be another one.
             (Task::Disconnect, _) if !self.tube.connected => {
-                self.settings.phone = false;
-                self.remember();
+                self.forget_phone();
             }
             (Task::Disconnect, _) => {}
             (_, Outcome::Done { .. }) => self.tube.connected = true,
@@ -168,6 +166,12 @@ impl App {
         tube.client = tube.client.take().filter(|path| account::is_client(path));
     }
 
+    /// The next account can be another one, with another phone number.
+    fn forget_phone(&mut self) {
+        self.settings.phone = false;
+        self.remember();
+    }
+
     /// Remembers what a worker did on YouTube, however it ended.
     pub fn heard(&mut self, job: &mut Job, outcome: &Outcome) {
         self.tube.links.extend(job.take_links());
@@ -177,6 +181,7 @@ impl App {
         if message.contains(account::NOT_CONNECTED) {
             // The account is there, but does not work any more.
             self.tube.connected = false;
+            self.forget_phone();
         }
         if message.contains(youtube::NOT_THERE) {
             let videos = match self.task {
