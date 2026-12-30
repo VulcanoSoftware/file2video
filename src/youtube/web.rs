@@ -59,7 +59,10 @@ pub fn is_google(address: &str) -> bool {
     host.is_some_and(|host| host.ends_with(".googleapis.com") && !host.contains(['@', ':', '\\']))
 }
 
-fn agent(redirects: u32) -> Agent {
+/// How long a connection may be silent.
+const SILENCE: Duration = Duration::from_secs(120);
+
+fn agent(redirects: u32, silence: Duration) -> Agent {
     // The certificates of the computer, because some companies have their own.
     // Very small Linux systems have none.
     let known = ["/etc/ssl", "/etc/pki", "/system/etc/security"];
@@ -82,22 +85,22 @@ fn agent(redirects: u32) -> Agent {
         .max_redirects_will_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_send_body(Some(Duration::from_secs(600)))
-        .timeout_recv_response(Some(Duration::from_secs(120)))
+        .timeout_recv_response(Some(silence))
         // Files can take long, but something has to arrive now and then.
-        .timeout_per_read(Some(Duration::from_secs(120)))
+        .timeout_per_read(Some(silence))
         .build()
         .new_agent()
 }
 
 /// For Google.
 pub fn api() -> &'static Agent {
-    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(0));
+    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(0, SILENCE));
     &AGENT
 }
 
 /// The start of a file on another website, which may send us to another place.
 pub fn open(address: &str) -> Result<impl Read> {
-    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(10));
+    static AGENT: LazyLock<Agent> = LazyLock::new(|| agent(10, SILENCE));
     let answer = AGENT
         .get(address)
         .call()
@@ -220,6 +223,27 @@ pub fn post(address: &str, fields: &[(&str, &str)]) -> Result<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_connection_ends() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            // The start of an answer, and then nothing.
+            let _ = client.read(&mut [0; 1024]);
+            client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf")
+                .unwrap();
+            let _ = wait.recv();
+        });
+        let answer = agent(0, Duration::from_millis(300)).get(&address).call();
+        assert!(Answer::read(answer.unwrap()).is_err());
+        drop(done);
+        server.join().unwrap();
+    }
 
     #[test]
     fn text_survives_an_address() {

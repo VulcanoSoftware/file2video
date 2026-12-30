@@ -250,7 +250,7 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
         let (from, last): (usize, usize) = (from.parse().unwrap(), last.parse().unwrap());
         assert_eq!(last + 1 - from, data.len());
         assert_eq!(from, tube.videos[number].data.len(), "a gap in the video");
-        if total == "*" {
+        if total.parse() != Ok(last + 1) {
             assert_eq!(data.len() % (256 << 10), 0, "YouTube refuses this size");
             let first = *tube.videos[number].piece.get_or_insert(data.len());
             assert_eq!(data.len(), first, "YouTube wants pieces of one size");
