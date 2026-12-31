@@ -184,6 +184,9 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
+const UNKNOWN: &str =
+    "VK did not say whether it has the video; look at your videos there before you try again";
+
 /// A place at VK for one video.
 struct Spot {
     address: String,
@@ -269,13 +272,12 @@ impl Place for Account {
             let sent = uploads::post_file(&spot.address, &[], "video_file", file, rows);
             let error = match sent {
                 Ok(Sent::Answered(answer)) => match refusal(&answer) {
-                    None => break spot,
+                    None if answer.json().is_object() => break spot,
+                    None => bail!(MayBeThere(UNKNOWN.into())),
                     Some(said) => anyhow::anyhow!("VK did not take the video: {said}"),
                 },
                 Ok(Sent::Unknown(error)) => {
-                    return Err(error.context(MayBeThere(
-                        "VK did not say whether it has the video; look at your videos there before you try again".into(),
-                    )));
+                    return Err(error.context(MayBeThere(UNKNOWN.into())));
                 }
                 Ok(Sent::Broken(error)) => error.context("could not send the video to VK"),
                 Err(error) => return Err(self.remove(&spot, error)?),

@@ -8,8 +8,9 @@ use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 #[derive(Default)]
 struct Site {
@@ -26,6 +27,8 @@ struct Site {
     nowhere: bool,
     /// VK does not say that it removed a video.
     keeps: bool,
+    /// Closing this stops the program while it waits for the next answer.
+    stop: Option<ChildStdin>,
     /// VK gives no permission for videos.
     no_videos: bool,
 }
@@ -138,6 +141,11 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
         let (fields, video) = form(request, field);
         site.forms.push(fields);
         site.videos.push(video);
+        if let Some(stop) = site.stop.take() {
+            drop(stop);
+            // The program needs a moment to see that.
+            std::thread::sleep(Duration::from_millis(500));
+        }
         match site.answers.pop() {
             Some(Reply::Silence) => return false,
             Some(Reply::Text(status, text)) => answer(to, status, "", text),
@@ -232,6 +240,11 @@ fn vk_can_refuse_a_video() {
     assert_eq!(count(&server, "video.delete"), 1);
     assert_eq!(server.site().videos.len(), 3);
 
+    server.site().answers = vec![Reply::Text("200 OK", "")];
+    let said = server.run(false, &upload, "");
+    assert!(said.contains("it is not certain whether"), "{said}");
+    assert_eq!(count(&server, "video.delete"), 1);
+
     // Without a place there is no second try, and nothing stays behind.
     let saved = count(&server, "video.save");
     server.site().nowhere = true;
@@ -258,6 +271,47 @@ fn vk_can_refuse_a_video() {
     assert!(said.contains("look at its settings there"), "{said}");
     assert!(said.contains("is on VK Video, but"), "{said}");
     assert!(!said.contains("Upload it later"), "{said}");
+}
+
+#[test]
+fn a_link_that_came_just_in_time_is_not_lost() {
+    for (site, link) in [
+        ("rumble", "https://rumble.com/v1abc-my-secret.html"),
+        ("vk", "https://vkvideo.ru/video-5_77"),
+    ] {
+        let server = Server::start();
+        server.encode(true, &["--online"]);
+        fs::copy(server.path("my secret.mp4"), server.path("b.mp4")).unwrap();
+        let privacy = if site == "vk" { "unlisted" } else { "public" };
+        // The server waits until it knows how to stop the program.
+        let mut shared = server.site();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+            .args(["upload", "--to", site, "--privacy", privacy])
+            .args(["my secret.mp4", "b.mp4"])
+            .current_dir(server.folder.path())
+            .env("FILE2VIDEO_TEST_VK", server.port.to_string())
+            .env("FILE2VIDEO_TEST_RUMBLE", server.port.to_string())
+            .env("FILE2VIDEO_SETTINGS", server.folder.path())
+            .env("FILE2VIDEO_WORKER", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"\n").unwrap();
+        shared.stop = Some(stdin);
+        drop(shared);
+        let output = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{said}");
+        assert!(
+            said.contains(&format!("@link\tmy secret.mp4\t{link}\n")),
+            "{said}"
+        );
+        assert!(said.contains("cancelled"), "{said}");
+        // The other one stays here.
+        assert_eq!(server.site().videos.len(), 1);
+    }
 }
 
 #[test]

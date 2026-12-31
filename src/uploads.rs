@@ -131,11 +131,6 @@ pub fn why_not(site: Site, message: &str) -> Option<(&str, Fate)> {
     Some((&reason[..end], fate))
 }
 
-/// Whether the message says that this video is on the website.
-pub fn is_there(site: Site, path: &Path, message: &str) -> bool {
-    message.contains(&format!("{} {}", path.display(), Fate::There.text(site)))
-}
-
 const ADVICE: &str = ". Upload it later with ";
 
 pub fn not_connected(site: Site) -> String {
@@ -175,21 +170,24 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
     let mut fates = Vec::new();
     let mut rows = Rows::new(visible, videos.len());
     for path in videos {
+        worker::check()?;
         details::step(&format!("Uploading to {name}"));
         eprintln!("Uploading {} to {name}...", path.display());
         rows.next(path);
         match one(place.as_ref(), site, path, visible, &mut rows) {
             Ok(link) => tell(site, path, &link, visible),
             Err(error) => {
+                // Also when somebody stopped it, because the video is there.
+                match error.downcast_ref() {
+                    Some(IsThere {
+                        link: Some(link), ..
+                    }) => tell(site, path, link, visible),
+                    Some(IsThere { link: None, .. }) => worker::send("there", &[&path.display()]),
+                    None => {}
+                }
                 worker::check()?;
                 let last = is_final(&error);
                 let fate = Fate::of(&error);
-                if let Some(IsThere {
-                    link: Some(link), ..
-                }) = error.downcast_ref()
-                {
-                    tell(site, path, link, visible);
-                }
                 let state = fate.text(site);
                 problems.push(format!("{} {state}: {error:#}", path.display()));
                 fates.push(fate);
@@ -378,10 +376,14 @@ pub fn post_file(
         .content_type(format!("multipart/form-data; boundary={border}"))
         .send(ureq::SendBody::from_reader(&mut body));
     let whole = body.end.is_empty();
-    worker::check()?;
     let answer = answer
         .context("the connection broke")
         .and_then(Answer::read);
+    // An answer counts, also when somebody just stopped it: the video can be
+    // there.
+    if answer.is_err() {
+        worker::check()?;
+    }
     Ok(match answer {
         Ok(answer) => Sent::Answered(answer),
         Err(error) if whole => Sent::Unknown(error),
@@ -401,6 +403,9 @@ struct Form<'a> {
 
 impl Read for Form<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.end.is_empty() {
+            return Ok(0);
+        }
         worker::check()?;
         if !self.start.is_empty() {
             return self.start.read(buffer);
@@ -602,8 +607,6 @@ mod tests {
             assert!(!reason.contains("Upload it later"));
             assert_eq!(why_not(Site::Rumble, &message), None);
         }
-        assert!(is_there(Site::Vk, Path::new("a.mp4"), &there));
-        assert!(!is_there(Site::Vk, Path::new("b.mp4"), &not));
         // More words around it change nothing.
         let error = anyhow::Error::new(MayBeThere("look".into())).context("more");
         assert_eq!(Fate::of(&error), Fate::Unknown);

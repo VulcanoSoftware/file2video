@@ -83,6 +83,8 @@ enum Event {
     Moved,
     /// A video is on YouTube, with this link.
     Link(PathBuf, String),
+    /// A video is on a website, which gave no link.
+    There(PathBuf),
     /// Something else starts.
     Phase(Phase),
     /// How far the upload is, with its numbers.
@@ -169,6 +171,7 @@ fn parse(line: &str) -> Event {
                 PathBuf::from(unescape(fields.next()?)),
                 unescape(fields.next()?),
             ),
+            "there" => Event::There(PathBuf::from(unescape(fields.next()?))),
             "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
             "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
@@ -245,6 +248,8 @@ pub struct Job {
     shown: bool,
     done: Vec<PathBuf>,
     links: Vec<(PathBuf, String)>,
+    /// Videos that are on a website without a link.
+    there: Vec<PathBuf>,
     page: Option<String>,
     moved: bool,
     details: Details,
@@ -354,6 +359,7 @@ impl Job {
             shown: false,
             done: Vec::new(),
             links: Vec::new(),
+            there: Vec::new(),
             page: None,
             moved: false,
             details: Vec::new(),
@@ -427,6 +433,10 @@ impl Job {
     }
 
     /// The videos that are on YouTube.
+    pub fn take_there(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.there)
+    }
+
     pub fn take_links(&mut self) -> Vec<(PathBuf, String)> {
         std::mem::take(&mut self.links)
     }
@@ -537,6 +547,7 @@ impl Job {
                 Event::Done(path) => self.done.push(path),
                 Event::Moved => self.moved = true,
                 Event::Link(path, link) => self.links.push((path, link)),
+                Event::There(path) => self.there.push(path),
                 Event::Tube(sent, rows) => {
                     let at = self.running().as_secs_f64();
                     let tube = self.tube.get_or_insert_with(|| {

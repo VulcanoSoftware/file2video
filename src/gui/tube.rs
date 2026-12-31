@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -300,6 +300,9 @@ impl App {
     /// Remembers what a worker did on YouTube, however it ended.
     pub fn heard(&mut self, job: &mut Job, outcome: &Outcome) {
         self.tube.links.extend(job.take_links());
+        // Nobody should send those again, also after another try.
+        let there = job.take_there();
+        self.tube.left.retain(|path| !there.contains(path));
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
@@ -327,16 +330,10 @@ impl App {
                 Task::Upload => &self.tube.sending.0,
                 _ => paths,
             };
-            let there = |path: &Path| {
-                sites
-                    .iter()
-                    .any(|&site| uploads::is_there(site, path, message))
-            };
-            let new = videos.iter().filter(|path| !self.tube.left.contains(path));
+            let new = videos.iter();
+            let new = new.filter(|path| !self.tube.left.contains(path) && !there.contains(path));
             let new: Vec<PathBuf> = new.cloned().collect();
             self.tube.left.extend(new);
-            // Also after another try, and when the website gave no link.
-            self.tube.left.retain(|path| !there(path));
         }
     }
 

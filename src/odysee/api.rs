@@ -139,8 +139,16 @@ pub fn place(login: &str) -> Result<(String, String)> {
     }
 }
 
+/// Whether Odysee clearly says no.
+fn refuses(answer: &Answer) -> bool {
+    let json = answer.json();
+    (400..500).contains(&answer.status)
+        || answer.status < 400 && (!json["error"].is_null() || json["status"] == "error")
+}
+
 /// Publishes a video that was sent; gives the number of that work, or why
-/// Odysee does not want it. An error says nothing about that.
+/// Odysee does not want it. An error says nothing about that, and neither
+/// does an answer that is not complete.
 pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
     let request = request("stream_create", params);
     let answer = send("/asynqueries/", login, Some(&request))?;
@@ -149,7 +157,7 @@ pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
             Ok(Ok(id.clone()))
         }
         Value::Number(id) => Ok(Ok(id.to_string())),
-        _ if answer.status >= 500 => bail!("{}", problem(&answer)),
+        _ if !refuses(&answer) => bail!("{}", problem(&answer)),
         _ => Ok(Err(anyhow::anyhow!(
             "Odysee refused the video: {}",
             problem(&answer)
@@ -161,7 +169,7 @@ pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
 pub fn published(login: &str, work: &str) -> Result<Option<Result<Value>>> {
     let answer = send(&format!("/asynqueries/{work}"), login, None)?;
     match answer.status {
-        200 => Ok(Some(result(&answer))),
+        200 if refuses(&answer) || !answer.json()["result"].is_null() => Ok(Some(result(&answer))),
         // It can take a moment before Odysee knows its own number.
         202 | 204 | 404 => Ok(None),
         _ => bail!("{}", problem(&answer)),
@@ -186,6 +194,28 @@ mod tests {
             "",
         ] {
             assert!(!is_odysee(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_clear_no_is_a_refusal() {
+        for (status, text, no) in [
+            (201, "{}", false),
+            (200, "<html>", false),
+            (200, r#"{"result":null}"#, false),
+            (502, r#"{"error":"busy"}"#, false),
+            (200, r#"{"error":{"message":"no money"}}"#, true),
+            (200, r#"{"status":"error"}"#, true),
+            (400, "", true),
+        ] {
+            let answer = Answer {
+                status,
+                range: None,
+                location: None,
+                offset: None,
+                text: text.to_owned(),
+            };
+            assert_eq!(refuses(&answer), no, "{status} {text}");
         }
     }
 

@@ -135,15 +135,22 @@ fn link(answer: &Answer) -> Result<String> {
             problem(&json, answer.status)
         );
     }
-    if answer.status >= 500 {
-        let error = anyhow::anyhow!("{}", problem(&json, answer.status));
-        return Err(error.context(MayBeThere(UNKNOWN.into())));
-    }
+    let good = answer.status == 200 && json["success"] == true;
+    let refused = match answer.status {
+        400..500 => true,
+        500.. => false,
+        _ => json["success"] == false || said(&json).is_some(),
+    };
     ensure!(
-        answer.status == 200 && json["success"] == true,
+        good || !refused,
         "Rumble did not take the video: {}",
         problem(&json, answer.status)
     );
+    if !good {
+        // An empty answer, for example.
+        let error = anyhow::anyhow!("{}", problem(&json, answer.status));
+        return Err(error.context(MayBeThere(UNKNOWN.into())));
+    }
     let given = json["url_monetized"].as_str().map(Link::parse);
     if let Some(Ok(link)) = given {
         return Ok(link.address);
@@ -160,17 +167,18 @@ fn link(answer: &Answer) -> Result<String> {
     }
 }
 
-/// What went wrong, in the words of Rumble.
 fn problem(json: &Value, status: u16) -> String {
+    said(json).unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+/// What went wrong, in the words of Rumble.
+fn said(json: &Value) -> Option<String> {
     let mut said = Vec::new();
     collect(&json["errors"], &mut said);
     collect(&json["error"], &mut said);
     collect(&json["message"], &mut said);
     said.dedup();
-    if said.is_empty() {
-        return format!("HTTP {status}");
-    }
-    said.join(", ")
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 fn collect(value: &Value, into: &mut Vec<String>) {
@@ -208,6 +216,10 @@ mod tests {
             link(&answer(200, bare)).unwrap(),
             "https://rumble.com/embed/vttv81/"
         );
+        for (status, text) in [(200, ""), (200, "<html>"), (200, "{}"), (502, "{}")] {
+            let error = link(&answer(status, text)).unwrap_err();
+            assert!(error.downcast_ref::<MayBeThere>().is_some(), "{text}");
+        }
         for (status, text, said) in [
             (403, "", "not connected to Rumble"),
             (
@@ -220,9 +232,11 @@ mod tests {
                 r#"{"success":false,"errors":{"video":["bad"]}}"#,
                 "bad",
             ),
-            (500, "", "HTTP 500"),
+            (400, "", "HTTP 400"),
         ] {
-            let error = format!("{:#}", link(&answer(status, text)).unwrap_err());
+            let error = link(&answer(status, text)).unwrap_err();
+            assert!(error.downcast_ref::<MayBeThere>().is_none(), "{text}");
+            let error = format!("{error:#}");
             assert!(error.contains(said), "{error}");
         }
     }

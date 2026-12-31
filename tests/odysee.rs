@@ -49,6 +49,8 @@ struct Site {
     silent: bool,
     /// The same, but already when it is asked to publish.
     mute: bool,
+    /// It answers something empty when it should publish, or later.
+    empty: (bool, bool),
     /// It makes no link for others.
     secret: bool,
     asked: Vec<String>,
@@ -76,6 +78,7 @@ impl Server {
             refuses: None,
             silent: false,
             mute: false,
+            empty: (false, false),
             secret: false,
             asked: Vec::new(),
         }));
@@ -221,12 +224,17 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
                 if site.mute {
                     return false;
                 }
-                let body = r#"{"status":"query_created","payload":{"query_id":"q7"}}"#;
+                let body = match site.empty.0 {
+                    true => "{}",
+                    false => r#"{"status":"query_created","payload":{"query_id":"q7"}}"#,
+                };
                 answer(to, "201 Made", "", body);
             }
             ("GET", "asynqueries/q7") => {
                 if site.silent {
                     answer(to, "500 Oops", "", "");
+                } else if site.empty.1 {
+                    answer(to, "200 OK", "", "{}");
                 } else if site.busy > 0 {
                     site.busy -= 1;
                     answer(to, "204 Busy", "", "");
@@ -384,8 +392,14 @@ fn nobody_knows_whether_a_silent_website_published() {
     server.site().mute = true;
     doubts(server.fail(&upload));
     assert_eq!(server.site().published.len(), 2);
-    // This one is certainly there, so nobody should send it again.
     server.site().mute = false;
+    // An empty answer is not a no.
+    for empty in [(true, false), (false, true)] {
+        server.site().empty = empty;
+        doubts(server.fail(&upload));
+    }
+    server.site().empty = (false, false);
+    // This one is certainly there, so nobody should send it again.
     server.site().secret = true;
     let said = server.fail(&upload);
     assert!(said.contains("is on Odysee, but"), "{said}");
