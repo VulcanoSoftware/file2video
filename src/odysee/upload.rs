@@ -92,7 +92,7 @@ fn video(
     let work = api::publish(account.login(), &params).context(
         "the video is at Odysee, but was not published; when the connection broke, look at your uploads on Odysee first",
     )?;
-    let made = wait(account, &work)?;
+    let made = wait(account, &work)?.map_err(refused)?;
     let claim = &made["outputs"][0];
     let word = |value: &Value| {
         let text = value.as_str().filter(|text| !text.is_empty());
@@ -151,26 +151,33 @@ fn names(path: &Path, visible: Visible) -> Result<(String, String)> {
 }
 
 /// Waits until the video is published.
-fn wait(account: &Account, work: &str) -> Result<Value> {
+fn wait(account: &Account, work: &str) -> Result<Result<Value>> {
     let started = Instant::now();
     loop {
-        if let Some(result) = again(|| api::published(account.login(), work))? {
-            return result.map_err(|error| {
-                let text = format!("{error:#}");
-                if text.to_lowercase().contains("not enough funds") {
-                    return anyhow::anyhow!(
-                        "Odysee wants a small deposit in its own coin ({DEPOSIT} LBC and a fee), and your account has too little. Upload one video on the website of Odysee, or look at your wallet there ({text})"
-                    );
-                }
-                anyhow::anyhow!("Odysee could not publish the video: {text}")
-            });
+        // Odysee goes on without us.
+        let state = again(|| api::published(account.login(), work)).context(
+            "Odysee has the video, but did not say whether it published it; look at your uploads there before you try again",
+        )?;
+        if let Some(result) = state {
+            return Ok(result);
         }
         ensure!(
             started.elapsed() < PATIENCE,
-            "Odysee is still busy with the video; look at your uploads there later, or at {CHANNEL}"
+            "Odysee is still busy with the video; look at your uploads there before you try again, or at {CHANNEL}"
         );
         rest(Duration::from_secs(3))?;
     }
+}
+
+/// Why Odysee did not publish a video.
+fn refused(error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}");
+    if text.to_lowercase().contains("not enough funds") {
+        return anyhow::anyhow!(
+            "Odysee wants a small deposit in its own coin ({DEPOSIT} LBC and a fee), and your account has too little. Upload one video on the website of Odysee, or look at your wallet there ({text})"
+        );
+    }
+    anyhow::anyhow!("Odysee could not publish the video: {text}")
 }
 
 /// How Odysee reacted to a piece.

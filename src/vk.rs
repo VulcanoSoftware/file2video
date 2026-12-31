@@ -198,6 +198,8 @@ fn word(value: &Value) -> Option<String> {
 }
 
 impl Account {
+    /// Asks for a place, which makes an empty video. When this gives an error,
+    /// that video is gone again, unless the answer with its number got lost.
     fn spot(&self, title: &str, privacy: &str) -> Result<Spot> {
         let made = self.call(
             "video.save",
@@ -209,7 +211,7 @@ impl Account {
         )?;
         let need = |name: &str| word(&made[name]).with_context(|| format!("VK gave no {name}"));
         let spot = Spot {
-            address: need("upload_url")?,
+            address: word(&made["upload_url"]).unwrap_or_default(),
             owner: need("owner_id")?,
             video: need("video_id")?,
             key: word(&made["access_key"]),
@@ -218,7 +220,10 @@ impl Account {
             Some(server) => spot.address.starts_with(&(server + "/")),
             None => spot.address.starts_with("https://"),
         };
-        ensure!(safe, "VK did not say where to send the video");
+        if !safe {
+            self.remove(&spot);
+            bail!("VK did not say where to send the video");
+        }
         Ok(spot)
     }
 
@@ -244,7 +249,8 @@ impl Place for Account {
         let mut tries = 0;
         let spot = loop {
             rows.busy = "asking VK for a place for the video";
-            let spot = again(|| self.spot(&title, privacy))?;
+            // Not again and again: every time can make another video.
+            let spot = self.spot(&title, privacy)?;
             let sent = uploads::post_file(&spot.address, &[], "video_file", file, rows);
             let error = match sent {
                 Ok(Sent::Answered(answer)) => match refusal(&answer) {

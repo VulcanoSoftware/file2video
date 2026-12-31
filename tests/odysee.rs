@@ -45,6 +45,8 @@ struct Site {
     busy: usize,
     /// Why nothing can be published.
     refuses: Option<&'static str>,
+    /// It publishes, but does not say so.
+    silent: bool,
     asked: Vec<String>,
 }
 
@@ -68,6 +70,7 @@ impl Server {
             published: Vec::new(),
             busy: 2,
             refuses: None,
+            silent: false,
             asked: Vec::new(),
         }));
         let shared = site.clone();
@@ -209,7 +212,9 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
                 answer(to, "201 Made", "", body);
             }
             ("GET", "asynqueries/q7") => {
-                if site.busy > 0 {
+                if site.silent {
+                    answer(to, "500 Oops", "", "");
+                } else if site.busy > 0 {
                     site.busy -= 1;
                     answer(to, "204 Busy", "", "");
                 } else if let Some(reason) = site.refuses {
@@ -341,6 +346,22 @@ fn a_public_video_has_a_name() {
     assert!(said.contains("no private videos"), "{said}");
     let said = server.fail(&["upload", "--to", "rutube", "holiday.mp4"]);
     assert!(said.contains("https://studio.rutube.ru/"), "{said}");
+}
+
+#[test]
+fn nobody_knows_whether_a_silent_website_published() {
+    let server = Server::connected();
+    server.file("holiday.bin", 5_000);
+    server.site().silent = true;
+    let encode = ["encode", "holiday.bin", "holiday.mp4", "--no-password"];
+    let said = server.fail(&[&encode[..], &["--odysee"]].concat());
+    assert!(
+        said.contains("it is not certain whether it is on Odysee"),
+        "{said}"
+    );
+    assert!(said.contains("look at your uploads there before"), "{said}");
+    assert!(said.contains("but only when it is not there"), "{said}");
+    assert_eq!(server.site().published.len(), 1);
 }
 
 #[test]

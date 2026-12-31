@@ -22,6 +22,8 @@ struct Site {
     videos: Vec<Vec<u8>>,
     /// An error that VK gives to a question.
     refuses: Option<(&'static str, u32)>,
+    /// VK makes a video, but does not say where it goes.
+    nowhere: bool,
     /// VK gives no permission for videos.
     no_videos: bool,
 }
@@ -160,6 +162,7 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
         "users.get" => r#"[{"first_name":"Some","last_name":"Body"}]"#.to_owned(),
         "account.getAppPermissions" if site.no_videos => "65536".to_owned(),
         "account.getAppPermissions" => "65552".to_owned(),
+        "video.save" if site.nowhere => r#"{"owner_id":-5,"video_id":77}"#.to_owned(),
         "video.save" => format!(
             r#"{{"upload_url":"http://127.0.0.1:{port}/spot","owner_id":-5,"video_id":77,"access_key":"aaaa"}}"#
         ),
@@ -216,12 +219,24 @@ fn vk_can_refuse_a_video() {
     let upload = ["upload", "--to", "vk", "my secret.mp4"];
     server.site().answers = vec![Reply::Silence];
     let said = server.run(false, &upload, "");
-    assert!(said.contains("is ready, but is not on VK Video"), "{said}");
+    assert!(
+        said.contains("it is not certain whether it is on VK Video"),
+        "{said}"
+    );
     assert!(said.contains("look at your videos there"), "{said}");
     // Nobody knows whether that one arrived, so it stays, and there is no
     // second one.
     assert_eq!(count(&server, "video.delete"), 1);
     assert_eq!(server.site().videos.len(), 3);
+
+    // Without a place there is no second try, and nothing stays behind.
+    let saved = count(&server, "video.save");
+    server.site().nowhere = true;
+    let said = server.run(false, &upload, "");
+    assert!(said.contains("is ready, but is not on VK Video"), "{said}");
+    assert_eq!(count(&server, "video.save"), saved + 1);
+    assert_eq!(count(&server, "video.delete"), 2);
+    server.site().nowhere = false;
 
     // Then everybody might see it.
     server.site().refuses = Some(("video.edit", 204));

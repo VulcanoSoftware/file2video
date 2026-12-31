@@ -112,15 +112,7 @@ impl App {
                 });
                 return;
             }
-            match site {
-                Site::Rumble => rumble_steps(ui, tube),
-                Site::Vk => vk_steps(ui, tube),
-                _ => odysee_steps(ui, tube),
-            }
-            let ready = tube.lacks(site).is_none();
-            let text = format!("Connect {}", site.name());
-            let button = primary(ui, &text);
-            if ui.add_enabled(ready, button).clicked() {
+            if connect(ui, tube, site) {
                 task = Some(Task::ConnectTo(site));
             }
         });
@@ -199,6 +191,19 @@ impl App {
             .filter_map(|link| Some(link.err()?.to_string()))
             .collect()
     }
+}
+
+/// Asks for what a website needs, and tells whether to connect now.
+pub fn connect(ui: &mut egui::Ui, tube: &mut Tube, site: Site) -> bool {
+    match site {
+        Site::Rumble => rumble_steps(ui, tube),
+        Site::Vk => vk_steps(ui, tube),
+        _ => odysee_steps(ui, tube),
+    }
+    let ready = tube.lacks(site).is_none();
+    let text = format!("Connect {}", site.name());
+    let button = primary(ui, &text);
+    ui.add_enabled(ready, button).clicked()
 }
 
 fn who_sees_it(ui: &mut egui::Ui, visible: &mut Visible) {

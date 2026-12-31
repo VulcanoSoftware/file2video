@@ -55,9 +55,35 @@ pub fn is_connected(site: Site) -> bool {
 }
 
 /// Parts of messages that the window looks for.
-pub fn not_there(site: Site) -> String {
+fn not_there(site: Site) -> String {
     format!("is ready, but is not on {}", site.name())
 }
+
+/// The same when the connection broke at the end.
+fn not_certain(site: Site) -> String {
+    format!(
+        "is ready, but it is not certain whether it is on {}",
+        site.name()
+    )
+}
+
+/// Part of errors about a video that may be there.
+const LOOK_FIRST: &str = "before you try again";
+
+/// Why a video that is ready did not get to a website, when this message is
+/// about that, and whether it is certain that it is not there.
+pub fn why_not(site: Site, message: &str) -> Option<(&str, bool)> {
+    let after = |text: String| message.split_once(&text).map(|(_, reason)| reason);
+    let (reason, certain) = match after(not_there(site)) {
+        Some(reason) => (reason, true),
+        None => (after(not_certain(site))?, false),
+    };
+    let reason = reason.trim_start_matches(": ");
+    let end = reason.find(ADVICE).unwrap_or(reason.len());
+    Some((&reason[..end], certain))
+}
+
+const ADVICE: &str = ". Upload it later with ";
 
 pub fn not_connected(site: Site) -> String {
     format!("file2video is not connected to {}", site.name())
@@ -93,6 +119,7 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
     let name = site.name();
     worker::phase(worker::Phase::Upload);
     let mut problems = Vec::new();
+    let mut certain = true;
     let mut rows = Rows::new(visible, videos.len());
     for path in videos {
         details::step(&format!("Uploading to {name}"));
@@ -103,7 +130,14 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
             Err(error) => {
                 worker::check()?;
                 let last = is_final(&error);
-                problems.push(format!("{} {}: {error:#}", path.display(), not_there(site)));
+                let error = format!("{error:#}");
+                let state = if error.contains(LOOK_FIRST) {
+                    certain = false;
+                    not_certain(site)
+                } else {
+                    not_there(site)
+                };
+                problems.push(format!("{} {state}: {error}", path.display()));
                 if last {
                     break;
                 }
@@ -112,11 +146,16 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
     }
     ensure!(
         problems.is_empty(),
-        "{}. Upload it later with \"file2video upload --to {site}{}\"",
+        "{}{ADVICE}\"file2video upload --to {site}{}\"{}",
         problems.join("; "),
         match visible {
             Visible::Public => " --privacy public",
             Visible::Unlisted => "",
+        },
+        if certain {
+            ""
+        } else {
+            ", but only when it is not there"
         }
     );
     eprintln!("It can take some time before a new video on {name} can be downloaded.");

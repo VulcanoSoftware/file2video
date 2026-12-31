@@ -2187,6 +2187,10 @@ impl App {
                 create.split = None;
             }
             let before = create.split;
+            // A website refuses files that are too large, so there one video is
+            // no choice.
+            let limit = create.site.or(create.upload.map(|_| Site::YouTube));
+            create.split = create.split.or(limit.map(Split::Site));
             ui.horizontal(|ui| {
                 ui.label("Spread a large file over");
                 egui::ComboBox::from_id_salt("split")
@@ -2194,7 +2198,10 @@ impl App {
                     .selected_text(split_text(create.split))
                     .show_ui(ui, |ui| {
                         let sizes = [500 << 20, 1 << 30, 2 << 30, 4 << 30, 10 << 30];
-                        let options = std::iter::once(None)
+                        let options = limit
+                            .is_none()
+                            .then_some(None)
+                            .into_iter()
                             .chain((create.online || own.keeps()).then_some(Some(Split::Site(own))))
                             .chain(sizes.map(|size| Some(Split::Size(size))));
                         for option in options {
@@ -2848,15 +2855,22 @@ fn explain(message: &str) -> (&'static str, String) {
         ),
     ] {
         let name = site.name();
-        if let Some((_, reason)) = message.split_once(&uploads::not_there(site)) {
-            let reason = reason.trim_start_matches(": ");
-            let reason = reason
-                .split_once(". Upload it later")
-                .map_or(reason, |cut| cut.0);
-            return (
-                title,
-                format!("The video is safe on your computer. {name} did not take it: {reason}."),
-            );
+        match uploads::why_not(site, message) {
+            Some((reason, true)) => {
+                return (
+                    title,
+                    format!(
+                        "The video is safe on your computer. {name} did not take it: {reason}."
+                    ),
+                );
+            }
+            Some((reason, false)) => {
+                return (
+                    "Your video is ready, but look whether it is on the website",
+                    format!("The video is safe on your computer. {reason}."),
+                );
+            }
+            None => {}
         }
         if message.contains(&uploads::not_connected(site)) {
             return (
@@ -3556,7 +3570,7 @@ mod tests {
         let script = format!(
             "echo 'Error: the video {} {}: too short. Upload it later' >&2; exit 1",
             video.display(),
-            uploads::not_there(Site::Odysee)
+            "is ready, but is not on Odysee"
         );
         let mut app = with_worker(temp.path(), &script, &[]);
         app.tube.accounts.insert(Site::Odysee);
@@ -3583,6 +3597,69 @@ mod tests {
             assert!(tube::is_stuck(problem) && tube::cure(problem).unwrap().0 == button);
             assert!(!explain(problem).0.is_empty());
         }
+    }
+
+    #[test]
+    fn a_ready_video_waits_while_somebody_connects_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        app.create.choose_site(Some(Site::Rumble));
+        app.create.send = Some(Visible::Public);
+        // The key stopped working after the video was made.
+        let video = temp.path().join("notes.mp4");
+        app.task = Task::Upload;
+        app.tube.to = Site::Rumble;
+        app.tube.left.push(video.clone());
+        let failed = |message: &str| Outcome::Failed {
+            message: message.to_owned(),
+            log: String::new(),
+            paths: Vec::new(),
+            details: Vec::new(),
+        };
+        app.outcome = Some(failed("it did not work"));
+        let ctx = egui::Context::default();
+        let shows = |app: &mut App, text: &str| {
+            frame_of(app, &ctx, 3000.0, Vec::new());
+            find(&frame_of(app, &ctx, 3000.0, Vec::new()), text);
+        };
+        // The key can be typed right there, so nobody has to go back.
+        shows(&mut app, "Your key from Rumble");
+        shows(&mut app, "Connect Rumble");
+        // That can fail too. An old account on the disk changes nothing.
+        app.task = Task::ConnectTo(Site::Rumble);
+        app.account_changed(&failed("that is not a key"));
+        assert!(!app.tube.accounts.contains(&Site::Rumble));
+        app.task = Task::ConnectTo(Site::Odysee);
+        app.account_changed(&failed(odysee::NO_CHANNEL));
+        assert!(app.tube.accounts.contains(&Site::Odysee));
+        app.task = Task::ConnectTo(Site::Rumble);
+        app.tube.accounts.insert(Site::Rumble);
+        shows(&mut app, "Upload to Rumble");
+        assert_eq!(app.tube.left(), [video]);
+    }
+
+    #[test]
+    fn one_video_is_no_choice_for_a_website() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        app.create.choose_site(Some(Site::Rumble));
+        app.create.split = None;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.create.split, Some(Split::Site(Site::Rumble)));
+        app.create.choose_site(None);
+        frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.create.split, None);
+    }
+
+    #[test]
+    fn it_can_be_uncertain_whether_a_video_arrived() {
+        let message = "a.mp4 is ready, but it is not certain whether it is on Rumble: look at your videos there before you try again. Upload it later with \"x\"";
+        let (title, text) = explain(message);
+        assert!(title.contains("look whether"));
+        assert!(text.ends_with("look at your videos there before you try again."));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The parts of the window about YouTube, and about links and uploads.
 
 use super::job::{Job, Outcome};
+use super::places;
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
 use crate::odysee;
 use crate::parts::Split;
@@ -41,7 +42,7 @@ pub struct Tube {
     /// When the window last looked for that file.
     looked: Option<Instant>,
     /// Videos that are ready, but could not be uploaded.
-    left: Vec<PathBuf>,
+    pub left: Vec<PathBuf>,
     /// The website for those, and for the videos to upload now.
     pub to: Site,
     /// The videos to upload now, and for whom.
@@ -237,11 +238,18 @@ impl App {
     /// Handles the end of connecting or disconnecting.
     pub fn account_changed(&mut self, outcome: &Outcome) {
         if let Task::ConnectTo(site) | Task::DisconnectFrom(site) = self.task {
-            let done = matches!(outcome, Outcome::Done { .. });
-            // An Odysee account without a channel is there too.
-            let there = match self.task {
-                Task::ConnectTo(_) if done => true,
-                _ => uploads::is_connected(site),
+            // An account that stopped working is still there, but does not work
+            // again.
+            let there = match (self.task, outcome) {
+                (Task::DisconnectFrom(_), _) => uploads::is_connected(site),
+                (_, Outcome::Done { .. }) => true,
+                // The login worked.
+                (_, Outcome::Failed { message, .. })
+                    if site == Site::Odysee && message.contains(odysee::NO_CHANNEL) =>
+                {
+                    true
+                }
+                _ => self.tube.accounts.contains(&site),
             };
             if there {
                 self.tube.accounts.insert(site);
@@ -307,7 +315,7 @@ impl App {
         let made = message.contains(youtube::NOT_THERE)
             || sites
                 .iter()
-                .any(|&site| message.contains(&uploads::not_there(site)));
+                .any(|&site| uploads::why_not(site, message).is_some());
         if made || lost && self.task == Task::Upload {
             self.tube.to = self.uploads_to();
             let videos = match self.task {
@@ -568,9 +576,8 @@ impl App {
                 }
                 hint(ui, "The video does not have to be made again.");
             } else if site != Site::YouTube {
-                if self.tube.lacks(site).is_some() {
-                    hint(ui, &format!("Go back and connect {name} again first."));
-                } else if ui.add(primary(ui, &format!("Connect {name}"))).clicked() {
+                // Going back would forget these videos.
+                if places::connect(ui, &mut self.tube, site) {
                     self.tube.next = Some(Task::ConnectTo(site));
                 }
             } else if ui.add(primary(ui, "Connect YouTube")).clicked() {
