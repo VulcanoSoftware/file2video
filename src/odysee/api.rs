@@ -146,6 +146,11 @@ fn refuses(answer: &Answer) -> bool {
         || answer.status < 400 && (!json["error"].is_null() || json["status"] == "error")
 }
 
+/// Whether this is about something on the blockchain.
+fn is_complete(answer: &Answer) -> bool {
+    answer.json()["result"]["outputs"][0].is_object()
+}
+
 /// Publishes a video that was sent; gives the number of that work, or why
 /// Odysee does not want it. An error says nothing about that, and neither
 /// does an answer that is not complete.
@@ -169,7 +174,7 @@ pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
 pub fn published(login: &str, work: &str) -> Result<Option<Result<Value>>> {
     let answer = send(&format!("/asynqueries/{work}"), login, None)?;
     match answer.status {
-        200 if refuses(&answer) || !answer.json()["result"].is_null() => Ok(Some(result(&answer))),
+        200 if refuses(&answer) || is_complete(&answer) => Ok(Some(result(&answer))),
         // It can take a moment before Odysee knows its own number.
         202 | 204 | 404 => Ok(None),
         _ => bail!("{}", problem(&answer)),
