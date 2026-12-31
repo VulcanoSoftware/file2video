@@ -49,6 +49,8 @@ struct Site {
     silent: bool,
     /// The same, but already when it is asked to publish.
     mute: bool,
+    /// The login ends when it should publish, or when it makes a link.
+    ended: Option<&'static str>,
     /// It answers something empty when it should publish, or later.
     empty: (bool, Option<&'static str>),
     /// It makes no link for others.
@@ -78,6 +80,7 @@ impl Server {
             refuses: None,
             silent: false,
             mute: false,
+            ended: None,
             empty: (false, None),
             secret: false,
             asked: Vec::new(),
@@ -190,7 +193,7 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
         return true;
     }
     if let Some(action) = path.strip_prefix("/videos/") {
-        if field("x-lbry-auth-token") != "me" {
+        if field("x-lbry-auth-token") != "me" || method == "POST" && site.ended == Some(action) {
             answer(to, "401 Who", "", r#"{"status":"auth_error"}"#);
             return true;
         }
@@ -410,6 +413,35 @@ fn nobody_knows_whether_a_silent_website_published() {
     assert!(said.contains("is on Odysee, but"), "{said}");
     assert!(said.contains("press \"Share\""), "{said}");
     assert!(!said.contains("Upload it later"), "{said}");
+}
+
+#[test]
+fn a_login_can_end_halfway() {
+    let server = Server::connected();
+    server.file("data.bin", 5_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password"]);
+    fs::copy(server.path("a.mp4"), server.path("b.mp4")).unwrap();
+    let upload = ["upload", "--to", "odysee", "a.mp4", "b.mp4"];
+    // Odysee did not even look at it, so that is certain.
+    server.site().ended = Some("asynqueries/");
+    let said = server.fail(&upload);
+    assert!(
+        said.contains("a.mp4 is ready, but is not on Odysee"),
+        "{said}"
+    );
+    assert!(said.contains("not connected to Odysee any more"), "{said}");
+    assert!(!said.contains("not certain"), "{said}");
+    assert!(server.site().published.is_empty());
+    // The first one is there, but the second one never started.
+    server.site().ended = Some("proxy?m=channel_sign");
+    let said = server.fail(&upload);
+    assert!(said.contains("a.mp4 is on Odysee, but"), "{said}");
+    assert!(
+        said.contains("b.mp4 is ready, but is not on Odysee"),
+        "{said}"
+    );
+    assert!(said.contains("Upload it later"), "{said}");
+    assert_eq!(server.site().published.len(), 1);
 }
 
 #[test]

@@ -88,8 +88,22 @@ fn login_failed(status: u16, said: &str) -> bool {
         || said.contains("authentication required")
 }
 
-/// Sends a request about videos.
+/// Sends a request about videos. This fails when the login ended.
 fn send(path: &str, login: &str, body: Option<&Value>) -> Result<Answer> {
+    let answer = ask(path, login, body)?;
+    logged_in(&answer)?;
+    Ok(answer)
+}
+
+fn logged_in(answer: &Answer) -> Result<()> {
+    let said = problem(answer);
+    if login_failed(answer.status, &said) {
+        bail!("{NOT_CONNECTED} any more ({said})");
+    }
+    Ok(())
+}
+
+fn ask(path: &str, login: &str, body: Option<&Value>) -> Result<Answer> {
     let place = format!("{}{path}", address(VIDEOS, "/videos"));
     let answer = match body {
         Some(body) => web::api()
@@ -99,11 +113,7 @@ fn send(path: &str, login: &str, body: Option<&Value>) -> Result<Answer> {
             .send(body.to_string()),
         None => web::api().get(place).header(LOGIN, login).call(),
     };
-    let answer = Answer::read(answer.context("could not reach Odysee; is there internet?")?)?;
-    if login_failed(answer.status, &problem(&answer)) {
-        bail!("{NOT_CONNECTED} any more ({})", problem(&answer));
-    }
-    Ok(answer)
+    Answer::read(answer.context("could not reach Odysee; is there internet?")?)
 }
 
 /// The result of a call to the blockchain.
@@ -156,7 +166,11 @@ fn is_complete(answer: &Answer) -> bool {
 /// does an answer that is not complete.
 pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
     let request = request("stream_create", params);
-    let answer = send("/asynqueries/", login, Some(&request))?;
+    let answer = ask("/asynqueries/", login, Some(&request))?;
+    if let Err(error) = logged_in(&answer) {
+        // It did not even look at the video.
+        return Ok(Err(error));
+    }
     match &answer.json()["payload"]["query_id"] {
         Value::String(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
             Ok(Ok(id.clone()))

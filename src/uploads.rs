@@ -169,7 +169,8 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
     let mut problems = Vec::new();
     let mut fates = Vec::new();
     let mut rows = Rows::new(visible, videos.len());
-    for path in videos {
+    let mut rest = videos.iter();
+    for path in rest.by_ref() {
         worker::check()?;
         details::step(&format!("Uploading to {name}"));
         eprintln!("Uploading {} to {name}...", path.display());
@@ -182,7 +183,9 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
                     Some(IsThere {
                         link: Some(link), ..
                     }) => tell(site, path, link, visible),
-                    Some(IsThere { link: None, .. }) => worker::send("there", &[&path.display()]),
+                    Some(IsThere { link: None, .. }) => {
+                        worker::send("there", &[&worker::exact(path)])
+                    }
                     None => {}
                 }
                 worker::check()?;
@@ -196,6 +199,15 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
                 }
             }
         }
+    }
+    for path in rest {
+        let fate = Fate::NotThere;
+        let state = fate.text(site);
+        problems.push(format!(
+            "{} {state}: it was not its turn yet",
+            path.display()
+        ));
+        fates.push(fate);
     }
     let problems = problems.join("; ");
     // Nothing is left to send.
@@ -246,7 +258,7 @@ fn tell(site: Site, path: &Path, link: &str, visible: Visible) {
         path.display(),
         site.name()
     );
-    worker::send("link", &[&path.display(), &link]);
+    worker::send("link", &[&worker::exact(path), &link]);
     report::add(
         "uploads",
         vec![
@@ -312,7 +324,7 @@ pub fn forget(site: Site) -> Result<()> {
 
 /// The window waits for something that is ready.
 pub fn account_changed(site: Site) {
-    worker::send("done", &[&account_file(site).display()]);
+    worker::send("done", &[&worker::exact(&account_file(site))]);
 }
 
 /// Asks for something secret, which the window sends like a password.
