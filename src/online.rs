@@ -114,9 +114,12 @@ pub fn checksum(data: &[u8]) -> u32 {
     })
 }
 
-/// About how much larger a video is than what is in it.
-pub fn growth(plain: bool, h264: bool) -> f64 {
+/// About how much larger a video is than what is in it, at most. `h264` is
+/// about what is in the video, and `encoder` about whether a video encoder
+/// makes that over grey, which it does far worse than we do.
+pub fn growth(plain: bool, h264: bool, encoder: bool) -> f64 {
     match (plain, h264) {
+        (true, _) if encoder => 12.0,
         (true, false) => 2.4,
         (true, true) => 4.8,
         (false, false) => 4.0,
@@ -230,9 +233,13 @@ impl Header {
         format::ECC_SIZE as u64 + self.stream_bytes()
     }
 
-    /// Makes the pictures larger until the video is not `LONG`, or their
+    /// Makes the pictures not larger than `largest`, and otherwise larger until the video is not `LONG`, or their
     /// shortest side is `largest`.
     pub fn shorten(&mut self, fps: u8, largest: usize) {
+        // More than the website shows is only work.
+        if self.width.min(self.height) > largest {
+            (self.width, self.height) = scaled(self.width, self.height, largest);
+        }
         for side in SIDES.into_iter().filter(|&side| side <= largest) {
             let long = LONG[usize::from(side > 1080)] * u64::from(fps);
             if self.frames() > long && side > self.width.min(self.height) {
@@ -241,12 +248,15 @@ impl Header {
         }
     }
 
-    /// How many bytes of a file fit in a video that this website accepts.
-    pub fn room_on(self, site: Site, fps: u8, largest: Option<usize>, h264: bool) -> u64 {
+    /// How many bytes of a file fit in a video that this website accepts, when
+    /// it is `growth` times as large as the file.
+    pub fn room_on(self, site: Site, fps: u8, largest: Option<usize>, growth: f64) -> u64 {
         let about = site.about();
         // A little less than what is allowed.
         let seconds = about.longest.min(LONGEST) - 600;
-        let grown = growth(self.plain, h264) * 1.25;
+        let data = |parity: u8| f64::from(255 - parity);
+        let parity = data(PARITY) / data(self.parity.max(PARITY));
+        let grown = growth * parity * 1.25;
         let bytes = (about.largest as f64 / grown) as u64;
         self.room(fps, largest, seconds).min(bytes)
     }
@@ -2030,6 +2040,24 @@ mod tests {
         drop(first);
         let _third = space.take().unwrap();
         assert!(space.take().is_err());
+    }
+
+    #[test]
+    fn pictures_are_not_larger_than_a_website_shows() {
+        let mut header = Header::usual(1000, false).unwrap();
+        (header.width, header.height) = (3840, 2160);
+        header.shorten(FPS, LARGEST);
+        assert_eq!((header.width, header.height), (3840, 2160));
+        header.shorten(FPS, 1080);
+        assert_eq!((header.width, header.height), (1920, 1080));
+        (header.width, header.height) = (2160, 3840);
+        header.shorten(FPS, 1080);
+        assert_eq!((header.width, header.height), (1080, 1920));
+        // More repair data leaves less room.
+        let room = |header: Header| header.room_on(Site::Bilibili, FPS, None, 28.0);
+        let usual = room(header);
+        header.parity = 127;
+        assert!(room(header) < usual * 6 / 10);
     }
 
     #[test]

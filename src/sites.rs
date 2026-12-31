@@ -12,6 +12,34 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use std::fmt::{self, Display, Formatter};
 
+/// How a video holds data that is not made for websites.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// The bytes are the pixels.
+    Direct,
+    Cells,
+    /// The layers over a background.
+    Dense,
+    Robust,
+    /// The older layer over a background.
+    Pairs,
+}
+
+/// About how much larger such a video is than its file, at most. `parity` is
+/// what somebody chose.
+pub fn growth(way: Way, h264: bool, parity: Option<u8>) -> f64 {
+    let usual = match way {
+        Way::Direct => 1.08,
+        Way::Cells => 4.0,
+        Way::Dense if h264 => 2.8,
+        Way::Dense => 1.4,
+        Way::Robust => 5.0,
+        Way::Pairs => 20.0,
+    };
+    let parity = parity.or((way == Way::Direct).then_some(crate::direct::PARITY as u8));
+    usual * 255.0 / f64::from(255 - parity.unwrap_or(0).min(254))
+}
+
 const GB: u64 = 1_000_000_000;
 const HOUR: u64 = 3600;
 
@@ -439,6 +467,16 @@ impl Display for Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_data_makes_a_video_larger() {
+        let usual = growth(Way::Direct, false, None);
+        assert!((1.09..1.1).contains(&usual));
+        assert_eq!(growth(Way::Direct, true, Some(4)), usual);
+        // Half of it is repair data then.
+        assert!(growth(Way::Direct, false, Some(127)) > 2.1);
+        assert!(growth(Way::Dense, true, None) > growth(Way::Dense, false, None));
+    }
 
     #[test]
     fn links_of_every_website_are_understood() {

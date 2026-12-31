@@ -12,6 +12,7 @@ DOCS = Path(__file__).resolve().parent.parent / "docs"
 PAGE = """
 const fs = require("fs");
 const [script, ids, steps] = JSON.parse(fs.readFileSync(0, "utf8"));
+const made = [];
 const node = () => {
   const events = {};
   const own = {
@@ -25,6 +26,7 @@ const node = () => {
     get: (own, name) => (name in own ? own[name] : () => {}),
     set: (own, name, value) => { own[name] = value; return true; },
   });
+  made.push(self);
   return self;
 };
 const nodes = Object.fromEntries(ids.map((id) => [id, node()]));
@@ -44,7 +46,7 @@ const answers = steps.map(({ file, press, show = "b-command", ...fields }) => {
     nodes["b-source-file"].fire("change");
   }
   if (press) nodes[press].fire("click");
-  return nodes[show].value;
+  return show === "text" ? made.map((one) => one.textContent).filter((text) => typeof text === "string").join("|") : nodes[show].value;
 });
 console.log(JSON.stringify(answers));
 process.exit(0);
@@ -89,6 +91,19 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn("--missing", plain)
         self.assertIn("--split 1GB --missing moved", moved)
         self.assertNotIn("--missing", whole)
+
+    def test_a_website_limits_the_size_of_pictures(self):
+        def size(**fields):
+            large = {"b-source-size": "300000000", "show": "text"}
+            (text,) = self.commands({**large, **{name.replace("_", "-"): value for name, value in fields.items()}})
+            return re.findall(r"\((\d+)\u00d7(\d+), \d bits", text)[-1]
+
+        self.assertEqual(size(b_online=True), ("3840", "2160"))
+        self.assertEqual(size(b_youtube="unlisted"), ("3840", "2160"))
+        self.assertEqual(size(b_site="rumble"), ("1920", "1080"))
+        self.assertEqual(size(b_site="vk=public"), ("1920", "1080"))
+        # Chosen sizes stay.
+        self.assertEqual(size(b_site="rumble", b_width="3840", b_height="2160"), ("3840", "2160"))
 
     def test_an_upload_implies_what_youtube_needs(self):
         plain, unlisted, private, split = self.commands(

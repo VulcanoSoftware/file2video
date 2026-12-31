@@ -153,9 +153,15 @@
       return { width, height, blocks, waves, pictureBytes: bytes / 8,
         frames: Math.ceil(words * 255 / bytes) * 8 * hold };
     };
+    // Keep in step with src/sites.rs: other websites show nothing larger.
+    const largest = ["", "youtube", "odysee"].includes(bSite().split("=")[0]) ? 2160 : 1080;
+    if (!chosen && Math.min(width, height) > largest) {
+      const scale = largest / Math.min(width, height);
+      [width, height] = [width, height].map((side) => Math.round(side * scale / 2) * 2);
+    }
     let best = layout();
     // Long videos get larger pictures.
-    for (const side of [360, 480, 720, 1080, 1440, 2160]) {
+    for (const side of [360, 480, 720, 1080, 1440, 2160].filter((side) => side <= largest)) {
       const short = Math.min(width, height);
       if (chosen || !best || best.frames <= 600 * fps) break;
       if (side <= short || (side > 1080 && best.frames <= 3600 * fps)) continue;

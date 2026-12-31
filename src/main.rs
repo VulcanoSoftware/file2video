@@ -4322,6 +4322,30 @@ impl Making<'_> {
         }
     }
 
+    /// How much larger a video that is not for websites becomes, at most.
+    fn growth(&self) -> f64 {
+        let (config, settings) = (self.ctx.config, &self.settings);
+        let gpu = self.tools.gpu;
+        let way = match self.layer {
+            None if settings.cells(config, gpu) => sites::Way::Cells,
+            None => sites::Way::Direct,
+            Some(layer) => {
+                let dense = layer.dense || config.stealth_dense == Some(true);
+                let intra = settings.intra.or(config.intra) == Some(true);
+                let block = layer.block.is_some() || config.stealth_block.is_some();
+                if block || dense && intra || !matches!(gpu, video::Gpu::Auto | video::Gpu::Off) {
+                    sites::Way::Pairs
+                } else if dense {
+                    sites::Way::Dense
+                } else {
+                    sites::Way::Robust
+                }
+            }
+        };
+        let h264 = !settings.vp9(config, self.tools);
+        sites::growth(way, h264, settings.ecc_symbols.or(config.ecc_symbols))
+    }
+
     /// The largest part of a file that may go into one video.
     fn part_size(&self, split: Split) -> Result<u64> {
         let site = match split {
@@ -4336,17 +4360,17 @@ impl Making<'_> {
         );
         let config = self.ctx.config;
         if !self.online {
-            let growth = match self.layer {
-                None => 1.1,
-                Some(layer) if layer.dense => 1.4,
-                Some(_) => 5.0,
-            };
-            return Ok((about.largest as f64 / growth) as u64);
+            return Ok((about.largest as f64 / self.growth()) as u64);
         }
         let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
         header.check()?;
-        let h264 = self.settings.h264.or(config.h264) == Some(true);
-        let room = header.room_on(site, fps, self.settings.largest(config), h264);
+        let h264 = match self.layer {
+            Some(_) => !self.settings.vp9(config, self.tools),
+            None => self.settings.h264.or(config.h264) == Some(true),
+        };
+        let encoder = !self.settings.online_without_encoder(config, self.tools.gpu);
+        let growth = online::growth(self.layer.is_none(), h264, encoder);
+        let room = header.room_on(site, fps, self.settings.largest(config), growth);
         ensure!(room > 0, "nothing fits in a video with these settings");
         Ok(room)
     }
@@ -4993,5 +5017,65 @@ mod tests {
             assert_eq!(safe_name(name), safe);
             assert!(restorable_name(&safe_name(name)).is_ok());
         }
+    }
+
+    /// The largest part for a website, with these options.
+    fn part(site: Site, online: bool, background: bool, options: &[&str]) -> u64 {
+        #[derive(Parser)]
+        struct Options {
+            #[command(flatten)]
+            password: Password,
+            #[command(flatten)]
+            settings: Encoding,
+        }
+        let Options { password, settings } =
+            Options::parse_from(["test"].iter().chain(options).copied());
+        let config = Config::default();
+        let making = Making {
+            // There is no FFmpeg here, so nothing makes VP9.
+            tools: &video::Tools {
+                ffmpeg: "no-such-ffmpeg".into(),
+                ffprobe: None,
+                threads: 1,
+                gpu: video::Gpu::Off,
+            },
+            layer: background.then_some(StealthLayer {
+                background: Path::new("background.mp4"),
+                block: None,
+                intensity: None,
+                dense: false,
+                gaps: false,
+                no_audio: false,
+            }),
+            online,
+            password: &password,
+            no_password: true,
+            settings,
+            ctx: &Ctx {
+                config: &config,
+                calibration: Path::new("none"),
+                quiet: true,
+            },
+        };
+        making.part_size(Split::Site(site)).unwrap()
+    }
+
+    #[test]
+    fn parts_fit_on_a_website() {
+        let most = Site::Odysee.about().largest;
+        let usual = part(Site::Odysee, false, false, &[]);
+        assert!(usual > most * 10 / 11 - 1000 && usual < most);
+        // Half of the video is repair data.
+        assert!(part(Site::Odysee, false, false, &["--ecc-symbols", "127"]) < most / 2);
+        assert!(part(Site::Odysee, false, false, &["--crf", "0"]) < most / 3);
+        // Whatever turns VP9 off makes the video far larger.
+        let size = ["--width", "1920", "--height", "1080"];
+        let preset = [&size[..], &["--preset", "medium"]].concat();
+        let h264 = [&size[..], &["--h264"]].concat();
+        let most = Site::Bilibili.about().largest;
+        for options in [&preset, &h264] {
+            assert!(part(Site::Bilibili, true, true, options) < most / 28);
+        }
+        assert!(part(Site::Bilibili, true, false, &preset) < most / 12);
     }
 }

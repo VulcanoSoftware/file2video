@@ -9,7 +9,7 @@ use super::{Create, Style};
 use crate::format::{CRYPTO_SIZE, Layout, META_SIZE, video_dimension};
 use crate::parts::Split;
 use crate::payload::Source;
-use crate::sites::Site;
+use crate::sites::{self, Site, Way};
 use crate::video::{human_duration, size_text};
 use crate::{bundle, direct, download, lattice, online, package, payload, scenery, stealth, video};
 use anyhow::Result;
@@ -281,7 +281,8 @@ fn room(site: Site, create: &Create, (width, height): (usize, usize)) -> Option<
     let mut header = online::Header::usual(1, plain).ok()?;
     (header.width, header.height) = (width, height);
     let side = Some(site.about().side);
-    Some(header.room_on(site, online::FPS, side, create.h264)).filter(|&room| room > 0)
+    let growth = online::growth(plain, create.h264, false);
+    Some(header.room_on(site, online::FPS, side, growth)).filter(|&room| room > 0)
 }
 
 /// The expectation for one file of `size` bytes, of which `part` is left after
@@ -298,7 +299,14 @@ fn expect(
     });
     let each = match create.split {
         Some(Split::Size(each)) => each,
-        Some(Split::Site(site)) if !create.online => site.about().largest * 5 / 7,
+        Some(Split::Site(site)) if !create.online => {
+            let way = match create.style {
+                Style::Compact => Way::Direct,
+                Style::Stealth if create.robust => Way::Robust,
+                Style::Stealth => Way::Dense,
+            };
+            (site.about().largest as f64 / sites::growth(way, create.h264, None)) as u64
+        }
         Some(Split::Site(site)) => room(site, create, picture)?,
         _ => u64::MAX,
     };
@@ -309,13 +317,11 @@ fn expect(
     let fps = u64::from(online::FPS);
     let (bytes, frames) = if create.online {
         let mut header = online::Header::usual(stored, plain).ok()?;
-        if !plain {
-            (header.width, header.height) = picture;
-            let site = create
-                .site
-                .map_or(online::LARGEST, |site| site.about().side);
-            header.shorten(online::FPS, site);
-        }
+        (header.width, header.height) = picture;
+        let site = create
+            .site
+            .map_or(online::LARGEST, |site| site.about().side);
+        header.shorten(online::FPS, site);
         let factor = if plain { 2.4 } else { 4.0 } * twice;
         ((stored as f64 * factor) as u64, header.frames())
     } else if let Some((width, height)) = background {
@@ -383,6 +389,26 @@ mod tests {
         let online = expect(&create, size, 1.0, Some((1920, 1080))).unwrap();
         assert!(online.videos > 1 || online.seconds <= online::LONGEST);
         assert!(online.seconds / online.videos <= online::LONGEST);
+    }
+
+    #[test]
+    fn expectations_know_the_website() {
+        let mut create = create();
+        create.choose_site(Some(Site::Odysee));
+        let videos = |create: &Create, size| expect(create, size, 1.0, None).unwrap().videos;
+        assert_eq!(videos(&create, 13 << 30), 1);
+        assert_eq!(videos(&create, 16 << 30), 2);
+        // Rumble shows nothing larger than 1080p, so it takes more frames.
+        create.choose_site(Some(Site::Rumble));
+        let rumble = expect(&create, 300_000_000, 1.0, None).unwrap();
+        assert_eq!(rumble.videos, 1);
+        assert!((140..147).contains(&(rumble.seconds / 60)), "{rumble:?}");
+        let large = expect(&create, 300_000_000, 1.0, Some((3840, 2160))).unwrap();
+        let usual = expect(&create, 300_000_000, 1.0, Some((1920, 1080))).unwrap();
+        assert_eq!(large, usual);
+        create.choose_site(Some(Site::YouTube));
+        let youtube = expect(&create, 300_000_000, 1.0, None).unwrap();
+        assert!(youtube.seconds * 3 < rumble.seconds);
     }
 
     #[test]
