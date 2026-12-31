@@ -319,10 +319,8 @@ pub fn ensure_safe_cache() -> Result<()> {
 
 #[cfg(unix)]
 fn ensure_ours(folder: &Path) -> Result<()> {
-    // A link to nowhere is there too.
-    if fs::symlink_metadata(folder).is_err() {
-        return Ok(());
-    }
+    // First, or somebody else can still make it after this looked.
+    make_folder(folder).with_context(|| format!("could not make {}", folder.display()))?;
     crate::disk::ensure_no_link(folder)?;
     crate::disk::ensure_only_we_change(folder, false)
 }
@@ -450,8 +448,9 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("file2video");
+        // Nobody else can make it any more after this.
         ensure_ours(&folder).unwrap();
-        fs::create_dir(&folder).unwrap();
+        assert!(folder.is_dir());
         let open = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
         open(0o755).unwrap();
         ensure_ours(&folder).unwrap();
@@ -460,6 +459,8 @@ mod tests {
         open(0o755).unwrap();
         let link = temp.path().join("link");
         symlink(&folder, &link).unwrap();
+        assert!(ensure_ours(&link).is_err());
+        fs::remove_dir(&folder).unwrap();
         assert!(ensure_ours(&link).is_err());
     }
 
