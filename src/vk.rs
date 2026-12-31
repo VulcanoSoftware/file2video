@@ -239,9 +239,13 @@ impl Account {
             ("video_id", spot.video.as_str()),
         ];
         // Once in any case, also when somebody stopped the job.
-        let gone = self.call("video.delete", &fields);
-        match gone.or_else(|_| again(|| self.call("video.delete", &fields))) {
-            Ok(_) => Ok(reason),
+        let delete = || {
+            let gone = self.call("video.delete", &fields)?;
+            ensure!(gone == 1, "VK answered {gone}");
+            Ok(())
+        };
+        match delete().or_else(|_| again(delete)) {
+            Ok(()) => Ok(reason),
             Err(error) => {
                 crate::log::note(format_args!("VK keeps an empty video: {error:#}"));
                 bail!("{reason:#}. {LEFT}")

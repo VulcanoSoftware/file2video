@@ -24,6 +24,8 @@ struct Site {
     refuses: Option<(&'static str, u32)>,
     /// VK makes a video, but does not say where it goes.
     nowhere: bool,
+    /// VK does not say that it removed a video.
+    keeps: bool,
     /// VK gives no permission for videos.
     no_videos: bool,
 }
@@ -167,6 +169,7 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
             r#"{{"upload_url":"http://127.0.0.1:{port}/spot","owner_id":-5,"video_id":77,"access_key":"aaaa"}}"#
         ),
         "video.edit" => r#"{"success":1,"access_key":"bbbb"}"#.to_owned(),
+        "video.delete" if site.keeps => "0".to_owned(),
         "video.delete" => "1".to_owned(),
         _ => panic!("{method}"),
     };
@@ -239,12 +242,15 @@ fn vk_can_refuse_a_video() {
     server.site().nowhere = false;
 
     // When an empty video stays, more tries would only leave more of them.
-    let saved = count(&server, "video.save");
-    server.site().refuses = Some(("video.delete", 1));
-    server.site().answers = vec![Reply::Text("500 Busy", "")];
-    let said = server.run(false, &upload, "");
-    assert!(said.contains("may keep an empty video"), "{said}");
-    assert_eq!(count(&server, "video.save"), saved + 1);
+    for keeps in [false, true] {
+        let saved = count(&server, "video.save");
+        server.site().refuses = (!keeps).then_some(("video.delete", 1));
+        server.site().keeps = keeps;
+        server.site().answers = vec![Reply::Text("500 Busy", "")];
+        let said = server.run(false, &upload, "");
+        assert!(said.contains("may keep an empty video"), "{said}");
+        assert_eq!(count(&server, "video.save"), saved + 1);
+    }
 
     // Then everybody might see it.
     server.site().refuses = Some(("video.edit", 204));
