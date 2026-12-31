@@ -157,7 +157,7 @@ fn parse(line: &str) -> Event {
             "item" => Event::Item(Item {
                 number: fields.next()?.parse().ok()?,
                 count: fields.next()?.parse().ok()?,
-                path: PathBuf::from(unescape(fields.next()?)),
+                path: worker::path(&unescape(fields.next()?)),
             }),
             "file" => Event::File(unescape(fields.next()?), fields.next()?.parse().ok()?),
             "single" => Event::Single(unescape(fields.next()?), fields.next()?.parse().ok()?),
@@ -166,15 +166,15 @@ fn parse(line: &str) -> Event {
                 line: fields.next()?.parse().ok()?,
                 text: unescape(fields.next()?),
             }),
-            "open" => Event::Open(PathBuf::from(unescape(fields.next()?))),
+            "open" => Event::Open(worker::path(&unescape(fields.next()?))),
             "link" => Event::Link(
-                PathBuf::from(unescape(fields.next()?)),
+                worker::path(&unescape(fields.next()?)),
                 unescape(fields.next()?),
             ),
-            "there" => Event::There(PathBuf::from(unescape(fields.next()?))),
+            "there" => Event::There(worker::path(&unescape(fields.next()?))),
             "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
-            "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
+            "done" => Event::Done(worker::path(&unescape(fields.next()?))),
             _ => return None,
         })
     };

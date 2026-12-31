@@ -432,7 +432,7 @@ impl Drop for Uploads {
 
 fn tell(path: &Path, link: &str, privacy: Privacy) {
     eprintln!("{} is on YouTube ({privacy}): {link}", path.display());
-    worker::send("link", &[&path.display(), &link]);
+    worker::send("link", &[&worker::exact(path), &link]);
     report::add(
         "uploads",
         vec![

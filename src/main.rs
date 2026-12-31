@@ -3878,7 +3878,7 @@ fn upload(
         }
         uploads::upload(to, videos, visible)?;
         for video in videos {
-            worker::send("done", &[&video.display()]);
+            worker::send("done", &[&worker::exact(video)]);
         }
         return Ok(());
     }
@@ -3897,7 +3897,7 @@ fn upload(
     }
     uploads.finish()?;
     for video in videos {
-        worker::send("done", &[&video.display()]);
+        worker::send("done", &[&worker::exact(video)]);
     }
     Ok(())
 }
@@ -4106,7 +4106,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             };
             if preview {
                 preview::make(&job, &output)?;
-                worker::send("done", &[&output.display()]);
+                worker::send("done", &[&worker::exact(&output)]);
             } else if add {
                 job.add(&inputs, &output)?;
             } else {
@@ -4179,7 +4179,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job, false)?;
             let path = disk.show()?;
-            worker::send("open", &[&path.display()]);
+            worker::send("open", &[&worker::exact(&path)]);
             if !worker::active() {
                 let mut out = std::io::stdout().lock();
                 writeln!(out, "{}", path.display()).and_then(|()| out.flush())?;
@@ -4244,7 +4244,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                     ],
                 );
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::View {
             input,
@@ -4288,7 +4288,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                 let mut out = std::io::stdout().lock();
                 out.write_all(data).and_then(|()| out.flush())?;
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::Search {
             input,
@@ -4320,7 +4320,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             } else if search.more {
                 eprintln!("There is more; only the start is shown.");
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::Play { input, from, wide } => {
             ensure!(
@@ -4329,7 +4329,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             );
             let video = describe(&tools, &input)?;
             play::play(&tools, &input, &video, from, wide)?;
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::Upload {
             videos,
@@ -4487,7 +4487,7 @@ impl Making<'_> {
             worker::check()?;
             let path = plan.path(index);
             if count > 1 {
-                worker::send("item", &[&(index + 1), &count, &path.display()]);
+                worker::send("item", &[&(index + 1), &count, &worker::exact(&path)]);
             }
             let source = plan.source(index);
             let here = path.exists();
@@ -4545,14 +4545,14 @@ impl Making<'_> {
                     if let Some(uploads) = &uploads {
                         uploads.catch_up(&path)?;
                     }
-                    worker::send("done", &[&path.display()]);
+                    worker::send("done", &[&worker::exact(&path)]);
                     self.tell(source, &path, None, verify)?;
                 } else if fate.is_none() {
                     lost.push(path.display().to_string());
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
                 } else {
-                    worker::send("moved", &[&path.display()]);
+                    worker::send("moved", &[&worker::exact(&path)]);
                     let moved = vec![("path", path.as_path().into()), ("moved", true.into())];
                     report::add("videos", moved);
                 }
@@ -4572,7 +4572,7 @@ impl Making<'_> {
                     if let Some(uploads) = &uploads {
                         uploads.catch_up(&path)?;
                     }
-                    worker::send("done", &[&path.display()]);
+                    worker::send("done", &[&worker::exact(&path)]);
                     self.tell(source, &path, None, true)?;
                     continue;
                 }
@@ -4597,7 +4597,7 @@ impl Making<'_> {
             if let Some(following) = following {
                 following.ready()?;
             }
-            worker::send("done", &[&path.display()]);
+            worker::send("done", &[&worker::exact(&path)]);
             self.tell(source, &path, Some(frames), verify)?;
         }
         // First, because this can take long, and what is lost is not here.
@@ -4854,7 +4854,10 @@ fn restore_all(
     let mut sets: Vec<(format::Part, Option<String>)> = Vec::new();
     for (index, video) in videos.iter().enumerate() {
         if videos.len() > 1 {
-            worker::send("item", &[&(index + 1), &videos.len(), &video.display()]);
+            worker::send(
+                "item",
+                &[&(index + 1), &videos.len(), &worker::exact(video)],
+            );
             eprintln!(
                 "Video {} of {}: {}",
                 index + 1,
@@ -4916,7 +4919,7 @@ fn restore_all(
                 report::add("files", file);
             }
             if stays {
-                worker::send("done", &[&path.display()]);
+                worker::send("done", &[&worker::exact(&path)]);
             }
         }
     }

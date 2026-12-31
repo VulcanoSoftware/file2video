@@ -331,7 +331,7 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
     drop(browser);
     crate::details::step("Checking that YouTube accepts videos");
     super::upload::check(account)?;
-    worker::send("done", &[&file().display()]);
+    worker::send("done", &[&worker::exact(&file())]);
     eprintln!(
         "Connected to YouTube.\n\nIs your phone number confirmed at {}? {}",
         setup::PHONE,
@@ -435,7 +435,7 @@ pub fn disconnect() -> Result<()> {
     let answer = web::post(&web::revoke(), &[("token", &account.refresh)]);
     save(&account.client, None)?;
     let forgotten = upload::forget_all();
-    worker::send("done", &[&file().display()]);
+    worker::send("done", &[&worker::exact(&file())]);
     match answer {
         Ok(answer) if answer.status == 200 || answer.reason() == "invalid_token" => {
             eprintln!("Disconnected from YouTube.");

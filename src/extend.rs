@@ -533,9 +533,9 @@ impl Making<'_> {
         let (place, kept) = replace(&made, video, &before, turn.alone, &mut folder)?;
         details::file(details::Group::Output, &place);
         eprintln!("{} has {} now.", place.display(), package.count_text());
-        worker::send("done", &[&place.display()]);
+        worker::send("done", &[&worker::exact(&place)]);
         if let Some(kept) = kept {
-            worker::send("done", &[&kept.display()]);
+            worker::send("done", &[&worker::exact(&kept)]);
         }
         self.tell(source, &place, Some(frames), true)
     }

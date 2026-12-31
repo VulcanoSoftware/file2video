@@ -10,6 +10,7 @@
 
 use anyhow::{Context, Result};
 use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -160,6 +161,46 @@ pub fn unescape(field: &str) -> String {
     out
 }
 
+/// A path for `send`. `display` would change a name that is no proper text,
+/// and then the window cannot find that file. Bytes that are no text become a
+/// zero, which no path has, and their number.
+pub fn exact(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for part in path.as_os_str().as_bytes().utf8_chunks() {
+            out.push_str(part.valid());
+            for byte in part.invalid() {
+                out.push_str(&format!("\0{byte:02x}"));
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    path.display().to_string()
+}
+
+/// Undoes `exact`.
+pub fn path(text: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut parts = text.split('\0');
+        let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+        for part in parts {
+            let byte = part.get(..2).map(|code| u8::from_str_radix(code, 16));
+            if let Some(Ok(byte)) = byte {
+                out.push(byte);
+                out.extend_from_slice(&part.as_bytes()[2..]);
+            }
+        }
+        std::ffi::OsString::from_vec(out).into()
+    }
+    #[cfg(not(unix))]
+    PathBuf::from(text)
+}
+
 pub fn send(kind: &str, fields: &[&dyn std::fmt::Display]) {
     if active() {
         let mut line = format!("@{kind}");
@@ -288,6 +329,23 @@ mod tests {
             let escaped = escape(text);
             assert!(!escaped.contains(['\t', '\n', '\r']));
             assert_eq!(unescape(&escaped), text);
+            assert_eq!(path(&exact(Path::new(text))), Path::new(text));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_no_text_stays_the_same() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let names = [
+            &b"/tmp/\xff\xfe1.mp4"[..],
+            b"/tmp/\xe9\t.mp4",
+            b"/tmp/\xc3\xa9.mp4",
+        ];
+        for name in names {
+            let name = Path::new(OsStr::from_bytes(name));
+            assert_eq!(path(&unescape(&escape(&exact(name)))), name);
         }
     }
 }
