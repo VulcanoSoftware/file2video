@@ -238,6 +238,14 @@ fn vk_can_refuse_a_video() {
     assert_eq!(count(&server, "video.delete"), 2);
     server.site().nowhere = false;
 
+    // When an empty video stays, more tries would only leave more of them.
+    let saved = count(&server, "video.save");
+    server.site().refuses = Some(("video.delete", 1));
+    server.site().answers = vec![Reply::Text("500 Busy", "")];
+    let said = server.run(false, &upload, "");
+    assert!(said.contains("may keep an empty video"), "{said}");
+    assert_eq!(count(&server, "video.save"), saved + 1);
+
     // Then everybody might see it.
     server.site().refuses = Some(("video.edit", 204));
     let said = server.run(false, &upload, "");

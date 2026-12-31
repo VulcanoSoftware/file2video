@@ -32,6 +32,9 @@ pub struct Account {
     login: Zeroizing<String>,
 }
 
+/// When an empty video could not be removed.
+const LEFT: &str = "VK may keep an empty video of this try; you can remove it at your videos there";
+
 /// The page that asks the user for permission. "offline" means that it does
 /// not end after a day.
 pub fn login_page(app: &str) -> String {
@@ -209,7 +212,8 @@ impl Account {
                 ("wallpost", "0"),
             ],
         )?;
-        let need = |name: &str| word(&made[name]).with_context(|| format!("VK gave no {name}"));
+        let need =
+            |name: &str| word(&made[name]).with_context(|| format!("VK gave no {name}. {LEFT}"));
         let spot = Spot {
             address: word(&made["upload_url"]).unwrap_or_default(),
             owner: need("owner_id")?,
@@ -221,20 +225,27 @@ impl Account {
             None => spot.address.starts_with("https://"),
         };
         if !safe {
-            self.remove(&spot);
-            bail!("VK did not say where to send the video");
+            let error = anyhow::anyhow!("VK did not say where to send the video");
+            return Err(self.remove(&spot, error).unwrap_or_else(|error| error));
         }
         Ok(spot)
     }
 
-    /// Removes the empty video of an upload that did not work.
-    fn remove(&self, spot: &Spot) {
+    /// Removes the empty video of an upload that did not work, and gives the
+    /// reason back. When VK may still have it, that is an error that says so.
+    fn remove(&self, spot: &Spot, reason: anyhow::Error) -> Result<anyhow::Error> {
         let fields = [
             ("owner_id", spot.owner.as_str()),
             ("video_id", spot.video.as_str()),
         ];
-        if let Err(error) = self.call("video.delete", &fields) {
-            crate::log::note(format_args!("VK keeps an empty video: {error:#}"));
+        // Once in any case, also when somebody stopped the job.
+        let gone = self.call("video.delete", &fields);
+        match gone.or_else(|_| again(|| self.call("video.delete", &fields))) {
+            Ok(_) => Ok(reason),
+            Err(error) => {
+                crate::log::note(format_args!("VK keeps an empty video: {error:#}"));
+                bail!("{reason:#}. {LEFT}")
+            }
         }
     }
 }
@@ -263,12 +274,10 @@ impl Place for Account {
                     ));
                 }
                 Ok(Sent::Broken(error)) => error.context("could not send the video to VK"),
-                Err(error) => {
-                    self.remove(&spot);
-                    return Err(error);
-                }
+                Err(error) => return Err(self.remove(&spot, error)?),
             };
-            self.remove(&spot);
+            // Another try would only leave more of them.
+            let error = self.remove(&spot, error)?;
             tries += 1;
             rows.problems += 1;
             if tries == TRIES {
