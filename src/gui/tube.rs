@@ -332,10 +332,11 @@ impl App {
                     .iter()
                     .any(|&site| uploads::is_there(site, path, message))
             };
-            let new = videos.iter();
-            let new = new.filter(|path| !self.tube.left.contains(path) && !there(path));
+            let new = videos.iter().filter(|path| !self.tube.left.contains(path));
             let new: Vec<PathBuf> = new.cloned().collect();
             self.tube.left.extend(new);
+            // Also after another try, and when the website gave no link.
+            self.tube.left.retain(|path| !there(path));
         }
     }
 

@@ -387,7 +387,7 @@ fn a_website_gets_no_video_that_it_destroys() {
         .status();
     assert!(made.unwrap().success());
     for (options, survives) in [
-        (&["--block-size", "8"][..], Some(false)),
+        (&["--cells"][..], Some(false)),
         (&["--stealth-dense"], Some(false)),
         (&["--stealth-block", "2"], Some(false)),
         (&["--stealth-block", "8"], Some(true)),
@@ -396,7 +396,7 @@ fn a_website_gets_no_video_that_it_destroys() {
     ] {
         let name = "kind.mp4";
         let _ = std::fs::remove_file(server.path(name));
-        let cells = options.first() == Some(&"--block-size");
+        let cells = options.first() == Some(&"--cells");
         let start = ["encode", "my secret.bin", name, "--no-password"];
         let layer = if cells {
             &[][..]

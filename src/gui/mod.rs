@@ -3606,6 +3606,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_is_there_is_not_offered_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = [temp.path().join("a.mp4"), temp.path().join("b.mp4")];
+        // The second try published the first one, but gave no link.
+        let script = format!(
+            "echo 'Error: {} is on Odysee, but not everything went well: no link; {} is ready, but is not on Odysee: too short. Upload it later with x' >&2; exit 1",
+            videos[0].display(),
+            videos[1].display()
+        );
+        let mut app = with_worker(temp.path(), &script, &[]);
+        app.tube.accounts.insert(Site::Odysee);
+        app.tube.left.extend(videos.clone());
+        app.tube.send_to(Site::Odysee, videos.to_vec(), None);
+        let ctx = egui::Context::default();
+        app.start(Task::Upload, &ctx);
+        frames_until(&mut app, &ctx, |app| app.job.is_none());
+        assert_eq!(app.tube.left(), videos[1..]);
+    }
+
     #[test]
     fn a_ready_video_waits_while_somebody_connects_again() {
         let temp = tempfile::tempdir().unwrap();
