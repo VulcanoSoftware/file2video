@@ -4,7 +4,7 @@
 //! all of them, so this uses its newest version, and downloads it when it is
 //! needed. For YouTube it needs Deno, which runs a script of YouTube.
 
-use crate::download::{cache_dir, executable, make_folder};
+use crate::download::{cache_dir, ensure_safe_cache, executable, make_folder};
 use crate::sites::{self, Browser, Link, Site};
 use crate::{details, web, worker};
 use anyhow::{Context, Result, bail, ensure};
@@ -201,6 +201,12 @@ fn get_deno(folder: &Path) -> Result<PathBuf> {
     Ok(place)
 }
 
+/// A program that is here already: ours, or else the one of the system.
+fn known(folder: &Path, name: &str) -> Option<PathBuf> {
+    let places = [folder.join(executable(name)), name.into()];
+    places.into_iter().find(|place| works(place))
+}
+
 /// The programs that get videos.
 struct Tools {
     yt_dlp: PathBuf,
@@ -220,11 +226,8 @@ impl Tools {
                 script: youtube.then(|| "node".into()),
             });
         }
-        let known = |name: &str| {
-            let place = folder.join(executable(name));
-            let place = if place.exists() { place } else { name.into() };
-            works(&place).then_some(place)
-        };
+        ensure_safe_cache()?;
+        let known = |name: &str| known(&folder, name);
         if !may_download {
             return Ok(Self {
                 yt_dlp: known("yt-dlp").context(
@@ -236,6 +239,7 @@ impl Tools {
         }
         details::step("Getting yt-dlp, which downloads videos");
         make_folder(&folder)?;
+        ensure_safe_cache()?;
         let yt_dlp = match update_yt_dlp(&folder, now) {
             Ok(path) => path,
             Err(error) => {
@@ -402,6 +406,9 @@ fn arguments(tools: &Tools, link: &Link, login: Option<Browser>) -> Vec<String> 
         "--retries=20",
         "--fragment-retries=20",
         "--concurrent-fragments=4",
+        // Otherwise a video with a hole looks ready, and the next try uses it
+        // again.
+        "--abort-on-unavailable-fragments",
         // What was uploaded, if the website gives that: Odysee does. Otherwise
         // only the pictures matter. A video in VP9 came back from YouTube
         // without a single error, so that goes before others of the same size.
@@ -627,6 +634,18 @@ mod tests {
         );
         assert_eq!(first_hash(&windows).as_deref(), Some(hash));
         assert_eq!(first_hash("not found"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_program_does_not_hide_one_that_works() {
+        let temp = tempfile::tempdir().unwrap();
+        // This one is everywhere.
+        fs::write(temp.path().join("ls"), "broken").unwrap();
+        assert_eq!(known(temp.path(), "ls"), Some("ls".into()));
+        crate::common::make_script(&temp.path().join("ls"), "#!/bin/sh\n");
+        assert_eq!(known(temp.path(), "ls"), Some(temp.path().join("ls")));
+        assert_eq!(known(temp.path(), "file2video-no-such-program"), None);
     }
 
     #[test]
