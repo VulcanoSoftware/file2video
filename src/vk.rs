@@ -7,7 +7,7 @@
 //! wants it for programs on a computer.
 
 use crate::sites::{Site, Visible};
-use crate::uploads::{self, Place, Rows, Sent, TRIES, again};
+use crate::uploads::{self, IsThere, MayBeThere, Place, Rows, Sent, TRIES, again};
 use crate::web::{self, Answer, escape, unescape};
 use crate::{details, worker};
 use anyhow::{Context, Result, bail, ensure};
@@ -273,9 +273,9 @@ impl Place for Account {
                     Some(said) => anyhow::anyhow!("VK did not take the video: {said}"),
                 },
                 Ok(Sent::Unknown(error)) => {
-                    return Err(error.context(
-                        "VK did not say whether it has the video; look at your videos there before you try again",
-                    ));
+                    return Err(error.context(MayBeThere(
+                        "VK did not say whether it has the video; look at your videos there before you try again".into(),
+                    )));
                 }
                 Ok(Sent::Broken(error)) => error.context("could not send the video to VK"),
                 Err(error) => return Err(self.remove(&spot, error)?),
@@ -301,10 +301,11 @@ impl Place for Account {
             ("video_id", spot.video.as_str()),
             ("privacy_view", privacy),
         ];
-        let edited = again(|| self.call("video.edit", &fields)).with_context(|| {
-            format!(
-                "it is on VK ({link}), but VK did not say that only people with the link can see it; look at its settings there"
-            )
+        let edited = again(|| self.call("video.edit", &fields)).with_context(|| IsThere {
+            link: Some(link.clone()),
+            problem: format!(
+                "VK did not say that only people with the link can see {link}; look at its settings there"
+            ),
         })?;
         let key = word(&edited["access_key"]).or(spot.key);
         Ok(match key {

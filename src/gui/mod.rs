@@ -19,6 +19,7 @@ use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
 use crate::sites::{Browser, Site, Visible};
+use crate::uploads::Fate;
 use crate::video::{human_duration, size_text};
 use crate::worker::Phase;
 use crate::youtube::{self, Privacy, account};
@@ -2856,7 +2857,7 @@ fn explain(message: &str) -> (&'static str, String) {
     ] {
         let name = site.name();
         match uploads::why_not(site, message) {
-            Some((reason, true)) => {
+            Some((reason, Fate::NotThere)) => {
                 return (
                     title,
                     format!(
@@ -2864,10 +2865,16 @@ fn explain(message: &str) -> (&'static str, String) {
                     ),
                 );
             }
-            Some((reason, false)) => {
+            Some((reason, Fate::Unknown)) => {
                 return (
                     "Your video is ready, but look whether it is on the website",
                     format!("The video is safe on your computer. {reason}."),
+                );
+            }
+            Some((reason, Fate::There)) => {
+                return (
+                    "Your video is on the website, but look at it there",
+                    format!("Do not upload it again. {reason}."),
                 );
             }
             None => {}
@@ -3633,6 +3640,11 @@ mod tests {
         app.task = Task::ConnectTo(Site::Odysee);
         app.account_changed(&failed(odysee::NO_CHANNEL));
         assert!(app.tube.accounts.contains(&Site::Odysee));
+        // YouTube says nothing about the others.
+        app.task = Task::Disconnect;
+        app.account_changed(&failed("it did not work"));
+        assert!(app.tube.accounts.contains(&Site::Odysee));
+        assert!(!app.tube.accounts.contains(&Site::Rumble));
         app.task = Task::ConnectTo(Site::Rumble);
         app.tube.accounts.insert(Site::Rumble);
         shows(&mut app, "Upload to Rumble");

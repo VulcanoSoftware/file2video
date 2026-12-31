@@ -6,7 +6,7 @@
 //! for it, and every video becomes visible to everybody.
 
 use crate::sites::{Link, Site, Visible};
-use crate::uploads::{self, Place, Rows, Sent, TRIES};
+use crate::uploads::{self, IsThere, MayBeThere, Place, Rows, Sent, TRIES};
 use crate::web::{self, Answer};
 use crate::{details, worker};
 use anyhow::{Context, Result, bail, ensure};
@@ -22,6 +22,9 @@ pub const MAIL: &str = "bd@rumble.com";
 const UPLOAD: &str = "https://rumble.com/api/simple-upload.php";
 /// "Not for sale": the other choices give Rumble rights to sell the video.
 const LICENSE: &str = "0";
+
+const UNKNOWN: &str =
+    "Rumble did not say whether it has the video; look at your videos there before you try again";
 
 pub struct Account {
     key: Zeroizing<String>,
@@ -106,9 +109,7 @@ impl Place for Account {
                     return link(&answer);
                 }
                 Sent::Unknown(error) => {
-                    return Err(error.context(
-                        "Rumble did not say whether it has the video; look at your videos there before you try again",
-                    ));
+                    return Err(error.context(MayBeThere(UNKNOWN.into())));
                 }
                 Sent::Broken(error) => {
                     tries += 1;
@@ -134,6 +135,10 @@ fn link(answer: &Answer) -> Result<String> {
             problem(&json, answer.status)
         );
     }
+    if answer.status >= 500 {
+        let error = anyhow::anyhow!("{}", problem(&json, answer.status));
+        return Err(error.context(MayBeThere(UNKNOWN.into())));
+    }
     ensure!(
         answer.status == 200 && json["success"] == true,
         "Rumble did not take the video: {}",
@@ -148,7 +153,10 @@ fn link(answer: &Answer) -> Result<String> {
     let id = id.map(|id| Link::parse(&format!("https://rumble.com/embed/v{id}/")));
     match id {
         Some(Ok(link)) => Ok(link.address),
-        _ => bail!("Rumble has the video, but gave no link; look at your videos there"),
+        _ => bail!(IsThere {
+            link: None,
+            problem: "Rumble gave no link; look at your videos there".into(),
+        }),
     }
 }
 
@@ -214,7 +222,7 @@ mod tests {
             ),
             (500, "", "HTTP 500"),
         ] {
-            let error = link(&answer(status, text)).unwrap_err().to_string();
+            let error = format!("{:#}", link(&answer(status, text)).unwrap_err());
             assert!(error.contains(said), "{error}");
         }
     }

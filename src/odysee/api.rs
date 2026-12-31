@@ -139,14 +139,21 @@ pub fn place(login: &str) -> Result<(String, String)> {
     }
 }
 
-/// Publishes a video that was sent; gives the number of that work.
-pub fn publish(login: &str, params: &Value) -> Result<String> {
+/// Publishes a video that was sent; gives the number of that work, or why
+/// Odysee does not want it. An error says nothing about that.
+pub fn publish(login: &str, params: &Value) -> Result<Result<String>> {
     let request = request("stream_create", params);
     let answer = send("/asynqueries/", login, Some(&request))?;
     match &answer.json()["payload"]["query_id"] {
-        Value::String(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => Ok(id.clone()),
-        Value::Number(id) => Ok(id.to_string()),
-        _ => bail!("Odysee refused the video: {}", problem(&answer)),
+        Value::String(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+            Ok(Ok(id.clone()))
+        }
+        Value::Number(id) => Ok(Ok(id.to_string())),
+        _ if answer.status >= 500 => bail!("{}", problem(&answer)),
+        _ => Ok(Err(anyhow::anyhow!(
+            "Odysee refused the video: {}",
+            problem(&answer)
+        ))),
     }
 }
 

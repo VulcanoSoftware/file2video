@@ -47,6 +47,10 @@ struct Site {
     refuses: Option<&'static str>,
     /// It publishes, but does not say so.
     silent: bool,
+    /// The same, but already when it is asked to publish.
+    mute: bool,
+    /// It makes no link for others.
+    secret: bool,
     asked: Vec<String>,
 }
 
@@ -71,6 +75,8 @@ impl Server {
             busy: 2,
             refuses: None,
             silent: false,
+            mute: false,
+            secret: false,
             asked: Vec::new(),
         }));
         let shared = site.clone();
@@ -196,6 +202,10 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
                 let hex: String = ID.bytes().map(|byte| format!("{byte:02x}")).collect();
                 assert_eq!(json["params"]["hexdata"], hex.as_str());
                 assert_eq!(json["params"]["channel_id"], "c1");
+                if site.secret {
+                    answer(to, "200 OK", "", r#"{"error":{"message":"no"}}"#);
+                    return true;
+                }
                 let body = r#"{"result":{"signature":"0af","signing_ts":"17"}}"#;
                 answer(to, "200 OK", "", body);
             }
@@ -208,6 +218,9 @@ fn handle(request: &Request, port: u16, site: &Mutex<Site>, to: &mut TcpStream) 
             ("POST", "asynqueries/") => {
                 assert_eq!(json["method"], "stream_create");
                 site.published.push(json["params"].clone());
+                if site.mute {
+                    return false;
+                }
                 let body = r#"{"status":"query_created","payload":{"query_id":"q7"}}"#;
                 answer(to, "201 Made", "", body);
             }
@@ -354,14 +367,30 @@ fn nobody_knows_whether_a_silent_website_published() {
     server.file("holiday.bin", 5_000);
     server.site().silent = true;
     let encode = ["encode", "holiday.bin", "holiday.mp4", "--no-password"];
-    let said = server.fail(&[&encode[..], &["--odysee"]].concat());
-    assert!(
-        said.contains("it is not certain whether it is on Odysee"),
-        "{said}"
-    );
-    assert!(said.contains("look at your uploads there before"), "{said}");
-    assert!(said.contains("but only when it is not there"), "{said}");
+    let doubts = |said: String| {
+        for part in [
+            "it is not certain whether it is on Odysee",
+            "look at your uploads there before",
+            "but only when it is not there",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+    };
+    doubts(server.fail(&[&encode[..], &["--odysee"]].concat()));
     assert_eq!(server.site().published.len(), 1);
+    // The answer can also get lost earlier.
+    let upload = ["upload", "--to", "odysee", "holiday.mp4"];
+    server.site().silent = false;
+    server.site().mute = true;
+    doubts(server.fail(&upload));
+    assert_eq!(server.site().published.len(), 2);
+    // This one is certainly there, so nobody should send it again.
+    server.site().mute = false;
+    server.site().secret = true;
+    let said = server.fail(&upload);
+    assert!(said.contains("is on Odysee, but"), "{said}");
+    assert!(said.contains("press \"Share\""), "{said}");
+    assert!(!said.contains("Upload it later"), "{said}");
 }
 
 #[test]

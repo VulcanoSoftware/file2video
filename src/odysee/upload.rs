@@ -8,7 +8,7 @@ use super::account::{Account, Channel};
 use super::{CHANNEL, api};
 use crate::mp4::read_at;
 use crate::sites::Visible;
-use crate::uploads::{Place, Rows, TRIES, again, random, rest, title};
+use crate::uploads::{IsThere, MayBeThere, Place, Rows, TRIES, again, random, rest, title};
 use crate::web::{self, Answer, escape};
 use crate::{details, worker};
 use anyhow::{Context, Result, bail, ensure};
@@ -89,16 +89,19 @@ fn video(
         "preview": false,
         "allow_duplicate_name": true,
     });
-    let work = api::publish(account.login(), &params).context(
-        "the video is at Odysee, but was not published; when the connection broke, look at your uploads on Odysee first",
-    )?;
+    let work = api::publish(account.login(), &params).context(MayBeThere(
+        "Odysee has the video, but did not say whether it publishes it; look at your uploads there before you try again".into(),
+    ))??;
     let made = wait(account, &work)?.map_err(refused)?;
     let claim = &made["outputs"][0];
     let word = |value: &Value| {
         let text = value.as_str().filter(|text| !text.is_empty());
         text.map(str::to_owned)
     };
-    let id = word(&claim["claim_id"]).context("Odysee did not give a link")?;
+    let id = word(&claim["claim_id"]).with_context(|| IsThere {
+        link: None,
+        problem: "Odysee published it, but gave no link; look at your uploads there".into(),
+    })?;
     let name = word(&claim["name"]).unwrap_or(name);
     let mut link = format!(
         "https://odysee.com/@{}:{}/{}:{}",
@@ -108,10 +111,11 @@ fn video(
         escape(&id)
     );
     if unlisted {
-        link += &key(account, channel, &id).with_context(|| {
-            format!(
-                "it is on Odysee ({link}), but there is no link for others yet; open it on Odysee and press \"Share\""
-            )
+        link += &key(account, channel, &id).with_context(|| IsThere {
+            link: Some(link.clone()),
+            problem: format!(
+                "there is no link for others yet; open {link} with your account and press \"Share\""
+            ),
         })?;
     }
     Ok(link)
@@ -155,15 +159,17 @@ fn wait(account: &Account, work: &str) -> Result<Result<Value>> {
     let started = Instant::now();
     loop {
         // Odysee goes on without us.
-        let state = again(|| api::published(account.login(), work)).context(
-            "Odysee has the video, but did not say whether it published it; look at your uploads there before you try again",
-        )?;
+        let state = again(|| api::published(account.login(), work)).context(MayBeThere(
+            "Odysee has the video, but did not say whether it published it; look at your uploads there before you try again".into(),
+        ))?;
         if let Some(result) = state {
             return Ok(result);
         }
         ensure!(
             started.elapsed() < PATIENCE,
-            "Odysee is still busy with the video; look at your uploads there before you try again, or at {CHANNEL}"
+            MayBeThere(format!(
+                "Odysee is still busy with the video; look at your uploads there before you try again, or at {CHANNEL}"
+            ))
         );
         rest(Duration::from_secs(3))?;
     }

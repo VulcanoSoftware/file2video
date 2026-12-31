@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -229,10 +229,14 @@ pub fn links(text: &str) -> impl Iterator<Item = &str> {
 impl App {
     /// Looks again whether there is an account.
     pub fn look_for_account(&mut self) {
-        self.tube.connected = account::is_connected();
-        self.tube.registered = account::has_client();
+        self.look_for_youtube();
         let sites = Site::value_variants().iter().copied();
         self.tube.accounts = sites.filter(|&site| uploads::is_connected(site)).collect();
+    }
+
+    fn look_for_youtube(&mut self) {
+        self.tube.connected = account::is_connected();
+        self.tube.registered = account::has_client();
     }
 
     /// Handles the end of connecting or disconnecting.
@@ -260,7 +264,8 @@ impl App {
             return;
         }
         let earlier = self.tube.connected;
-        self.look_for_account();
+        // Another website may have refused an account that is still there.
+        self.look_for_youtube();
         match (self.task, outcome) {
             (Task::Disconnect, _) if !self.tube.connected => {
                 self.forget_phone();
@@ -322,7 +327,13 @@ impl App {
                 Task::Upload => &self.tube.sending.0,
                 _ => paths,
             };
-            let new = videos.iter().filter(|path| !self.tube.left.contains(path));
+            let there = |path: &Path| {
+                sites
+                    .iter()
+                    .any(|&site| uploads::is_there(site, path, message))
+            };
+            let new = videos.iter();
+            let new = new.filter(|path| !self.tube.left.contains(path) && !there(path));
             let new: Vec<PathBuf> = new.cloned().collect();
             self.tube.left.extend(new);
         }

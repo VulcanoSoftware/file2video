@@ -15,6 +15,7 @@ use crate::{details, odysee, report, rumble, vk, worker};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -54,33 +55,85 @@ pub fn is_connected(site: Site) -> bool {
     }
 }
 
-/// Parts of messages that the window looks for.
-fn not_there(site: Site) -> String {
-    format!("is ready, but is not on {}", site.name())
+/// What is known about a video that did not simply get its link.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fate {
+    NotThere,
+    /// The connection broke at the end, for example.
+    Unknown,
+    /// Only something after that went wrong.
+    There,
 }
 
-/// The same when the connection broke at the end.
-fn not_certain(site: Site) -> String {
-    format!(
-        "is ready, but it is not certain whether it is on {}",
-        site.name()
-    )
+/// Part of an error: the website may have published the video.
+#[derive(Debug)]
+pub struct MayBeThere(pub String);
+
+/// Part of an error: the website did publish the video.
+#[derive(Debug)]
+pub struct IsThere {
+    pub link: Option<String>,
+    pub problem: String,
 }
 
-/// Part of errors about a video that may be there.
-const LOOK_FIRST: &str = "before you try again";
+impl fmt::Display for MayBeThere {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        out.write_str(&self.0)
+    }
+}
 
-/// Why a video that is ready did not get to a website, when this message is
-/// about that, and whether it is certain that it is not there.
-pub fn why_not(site: Site, message: &str) -> Option<(&str, bool)> {
-    let after = |text: String| message.split_once(&text).map(|(_, reason)| reason);
-    let (reason, certain) = match after(not_there(site)) {
-        Some(reason) => (reason, true),
-        None => (after(not_certain(site))?, false),
+impl fmt::Display for IsThere {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        out.write_str(&self.problem)
+    }
+}
+
+impl std::error::Error for MayBeThere {}
+impl std::error::Error for IsThere {}
+
+impl Fate {
+    fn of(error: &anyhow::Error) -> Self {
+        if error.downcast_ref::<IsThere>().is_some() {
+            Self::There
+        } else if error.downcast_ref::<MayBeThere>().is_some() {
+            Self::Unknown
+        } else {
+            Self::NotThere
+        }
+    }
+
+    /// Part of messages, which the window looks for.
+    fn text(self, site: Site) -> String {
+        let name = site.name();
+        match self {
+            Self::NotThere => format!("is ready, but is not on {name}"),
+            Self::Unknown => {
+                format!("is ready, but it is not certain whether it is on {name}")
+            }
+            Self::There => format!("is on {name}, but not everything went well"),
+        }
+    }
+}
+
+/// Why videos that are ready did not simply get to a website, when this
+/// message is about that. With several videos, one that may be there counts
+/// most, because sending it again could make a second one.
+pub fn why_not(site: Site, message: &str) -> Option<(&str, Fate)> {
+    let find = |fate: Fate| {
+        let text = fate.text(site);
+        message.find(&text).map(|at| (at, at + text.len(), fate))
     };
-    let reason = reason.trim_start_matches(": ");
+    let found = [Fate::Unknown, Fate::NotThere, Fate::There].map(find);
+    let (.., fate) = *found.iter().flatten().next()?;
+    let (_, start, _) = *found.iter().flatten().min_by_key(|(at, ..)| *at)?;
+    let reason = message[start..].trim_start_matches(": ");
     let end = reason.find(ADVICE).unwrap_or(reason.len());
-    Some((&reason[..end], certain))
+    Some((&reason[..end], fate))
+}
+
+/// Whether the message says that this video is on the website.
+pub fn is_there(site: Site, path: &Path, message: &str) -> bool {
+    message.contains(&format!("{} {}", path.display(), Fate::There.text(site)))
 }
 
 const ADVICE: &str = ". Upload it later with ";
@@ -119,7 +172,7 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
     let name = site.name();
     worker::phase(worker::Phase::Upload);
     let mut problems = Vec::new();
-    let mut certain = true;
+    let mut fates = Vec::new();
     let mut rows = Rows::new(visible, videos.len());
     for path in videos {
         details::step(&format!("Uploading to {name}"));
@@ -130,32 +183,39 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
             Err(error) => {
                 worker::check()?;
                 let last = is_final(&error);
-                let error = format!("{error:#}");
-                let state = if error.contains(LOOK_FIRST) {
-                    certain = false;
-                    not_certain(site)
-                } else {
-                    not_there(site)
-                };
-                problems.push(format!("{} {state}: {error}", path.display()));
+                let fate = Fate::of(&error);
+                if let Some(IsThere {
+                    link: Some(link), ..
+                }) = error.downcast_ref()
+                {
+                    tell(site, path, link, visible);
+                }
+                let state = fate.text(site);
+                problems.push(format!("{} {state}: {error:#}", path.display()));
+                fates.push(fate);
                 if last {
                     break;
                 }
             }
         }
     }
+    let problems = problems.join("; ");
+    // Nothing is left to send.
+    ensure!(
+        fates.is_empty() || fates.iter().any(|&fate| fate != Fate::There),
+        "{problems}"
+    );
     ensure!(
         problems.is_empty(),
-        "{}{ADVICE}\"file2video upload --to {site}{}\"{}",
-        problems.join("; "),
+        "{problems}{ADVICE}\"file2video upload --to {site}{}\"{}",
         match visible {
             Visible::Public => " --privacy public",
             Visible::Unlisted => "",
         },
-        if certain {
-            ""
-        } else {
+        if fates.contains(&Fate::Unknown) {
             ", but only when it is not there"
+        } else {
+            ""
         }
     );
     eprintln!("It can take some time before a new video on {name} can be downloaded.");
@@ -518,6 +578,36 @@ mod tests {
         assert_eq!(title(path, Visible::Unlisted), "Video");
         assert_eq!(title(path, Visible::Public), "My tax.part1");
         assert_eq!(title(Path::new("\n.mp4"), Visible::Public), "Video");
+    }
+
+    #[test]
+    fn a_video_that_may_be_there_counts_most() {
+        let part = |name: &str, fate: Fate| format!("{name} {}: why", fate.text(Site::Vk));
+        let there = part("a.mp4", Fate::There);
+        let not = part("b.mp4", Fate::NotThere);
+        let unknown = part("c.mp4", Fate::Unknown);
+        for (message, fate) in [
+            (format!("{unknown}; {not}{ADVICE}x"), Fate::Unknown),
+            (format!("{not}; {unknown}{ADVICE}x"), Fate::Unknown),
+            (format!("{there}; {not}{ADVICE}x"), Fate::NotThere),
+            (there.clone(), Fate::There),
+        ] {
+            let (reason, found) = why_not(Site::Vk, &message).unwrap();
+            assert_eq!(found, fate, "{message}");
+            // Nothing about the other video gets lost.
+            assert_eq!(
+                reason.matches("why").count(),
+                message.matches("why").count()
+            );
+            assert!(!reason.contains("Upload it later"));
+            assert_eq!(why_not(Site::Rumble, &message), None);
+        }
+        assert!(is_there(Site::Vk, Path::new("a.mp4"), &there));
+        assert!(!is_there(Site::Vk, Path::new("b.mp4"), &not));
+        // More words around it change nothing.
+        let error = anyhow::Error::new(MayBeThere("look".into())).context("more");
+        assert_eq!(Fate::of(&error), Fate::Unknown);
+        assert_eq!(Fate::of(&anyhow::anyhow!("no")), Fate::NotThere);
     }
 
     #[test]

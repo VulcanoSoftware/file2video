@@ -256,6 +256,8 @@ fn vk_can_refuse_a_video() {
     server.site().refuses = Some(("video.edit", 204));
     let said = server.run(false, &upload, "");
     assert!(said.contains("look at its settings there"), "{said}");
+    assert!(said.contains("is on VK Video, but"), "{said}");
+    assert!(!said.contains("Upload it later"), "{said}");
 }
 
 #[test]
