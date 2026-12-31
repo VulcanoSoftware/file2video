@@ -373,3 +373,43 @@ fn a_compact_video_is_not_for_a_website_that_compresses_it() {
     assert!(said.contains("does not survive VK Video"), "{said}");
     assert!(server.site().asked.is_empty());
 }
+
+#[test]
+fn a_website_gets_no_video_that_it_destroys() {
+    let server = Server::start();
+    let source = "testsrc2=size=640x360:rate=30:duration=1";
+    let made = Command::new("ffmpeg")
+        .current_dir(server.path(""))
+        .args(["-loglevel", "error", "-f", "lavfi", "-i", source])
+        .args(["-pix_fmt", "yuv420p", "bg.mp4"])
+        .status();
+    assert!(made.unwrap().success());
+    for (options, survives) in [
+        (&["--block-size", "8"][..], Some(false)),
+        (&["--stealth-dense"], Some(false)),
+        (&["--stealth-block", "2"], Some(false)),
+        (&["--stealth-block", "8"], Some(true)),
+        (&[], Some(true)),
+        (&["--online"], None),
+    ] {
+        let name = "kind.mp4";
+        let _ = std::fs::remove_file(server.path(name));
+        let cells = options.first() == Some(&"--block-size");
+        let start = ["encode", "my secret.bin", name, "--no-password"];
+        let layer = if cells {
+            &[][..]
+        } else {
+            &["--stealth", "bg.mp4"]
+        };
+        server.run(true, &[&start, layer, options].concat(), "");
+        let upload = ["upload", name, "--to", "vk"];
+        let before = server.site().videos.len();
+        let said = server.run(survives != Some(false), &upload, "");
+        let after = before + usize::from(survives != Some(false));
+        assert_eq!(server.site().videos.len(), after, "{options:?}: {said}");
+        let text = said.contains("does not survive VK Video");
+        assert_eq!(text, survives == Some(false), "{options:?}: {said}");
+        let warns = said.contains("Warning: VK Video compresses");
+        assert_eq!(warns, survives == Some(true), "{options:?}: {said}");
+    }
+}

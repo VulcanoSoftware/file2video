@@ -1513,6 +1513,17 @@ impl<R: Read> AnyReader<R> {
         crate::Found::Stealth { dense, intensity }
     }
 
+    /// Whether any other compression destroys it.
+    pub(crate) fn is_fragile(&self) -> bool {
+        match self {
+            Self::Pairs(reader) => {
+                // Blocks of four pixels are the smallest that survive some.
+                reader.geometry.symbol_bits == 4 || reader.geometry.block < 4
+            }
+            Self::Lattice(reader) => reader.look().0,
+        }
+    }
+
     pub(crate) fn protected(&self) -> u64 {
         match self {
             Self::Pairs(reader) => reader.protected(),

@@ -561,7 +561,7 @@ Recovers the original file from the video, or from a link to a video on [YouTube
 
 ### `upload <VIDEO>...`
 
-Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, which YouTube would destroy. See [Straight to and from YouTube](#straight-to-and-from-youtube).
+Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, cells and `--stealth-dense`, which YouTube would destroy, and warns about other stealth videos, which only survive a little compression. See [Straight to and from YouTube](#straight-to-and-from-youtube).
 
 With `--to odysee`, `--to vk` or `--to rumble`, they go to your account there. Odysee takes every kind of video. None of these has `private`, and Rumble needs `--privacy public`. See [Other websites](#other-websites).
 

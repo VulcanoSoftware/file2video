@@ -3419,9 +3419,13 @@ fn benchmark(
     Ok(())
 }
 
-// The estimate command never touches FFmpeg; encode and decode do.
+// The estimate command never touches FFmpeg, and an upload only looks at some
+// frames; encode and decode do more.
 fn uses_video(cli: &Cli) -> bool {
-    !matches!(cli.command, Operation::Estimate { .. })
+    !matches!(
+        cli.command,
+        Operation::Estimate { .. } | Operation::Upload { .. }
+    )
 }
 
 /// Whether file2video does this job itself, so that FFmpeg may be missing.
@@ -3455,8 +3459,23 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
         Operation::Info { input, .. }
         | Operation::View { input, .. }
         | Operation::Search { input, .. } => direct::Reader::open_file(input)?.is_some(),
+        // Others first look whether the website destroys the video. That needs
+        // nothing for compact ones, which it does.
+        Operation::Upload { videos, to, .. } => {
+            to.keeps() || (!to.uploads() && *to != Site::YouTube) || any_direct(videos)?
+        }
         _ => false,
     })
+}
+
+fn any_direct(videos: &[PathBuf]) -> Result<bool> {
+    for video in videos {
+        file_size(video)?;
+        if direct::Reader::open_file(video)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether file2video can read all these videos without FFmpeg.
@@ -3785,11 +3804,6 @@ fn run(mut cli: Cli) -> Result<()> {
                 _ => None,
             });
         }
-        Operation::Upload {
-            videos,
-            to,
-            privacy,
-        } => return upload(videos, *to, *privacy),
         Operation::Odysee { action } => {
             return match action {
                 OdyseeAccount::Connect { email, channel } => {
@@ -3844,7 +3858,12 @@ fn target(odysee: Option<Visible>, vk: Option<Visible>, rumble: bool) -> Option<
 }
 
 /// Uploads videos that are ready.
-fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()> {
+fn upload(
+    tools: &video::Tools,
+    videos: &[PathBuf],
+    to: Site,
+    privacy: youtube::Privacy,
+) -> Result<()> {
     if to != Site::YouTube && to.uploads() {
         let visible = match privacy {
             youtube::Privacy::Unlisted => Visible::Unlisted,
@@ -3855,7 +3874,7 @@ fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()>
             ),
         };
         for video in videos {
-            survives(video, to)?;
+            survives(tools, video, to)?;
         }
         uploads::upload(to, videos, visible)?;
         for video in videos {
@@ -3870,7 +3889,7 @@ fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()>
         to.about().page
     );
     for video in videos {
-        survives(video, to)?;
+        survives(tools, video, to)?;
     }
     let uploads = youtube::Uploads::start(privacy)?;
     for video in videos {
@@ -3884,15 +3903,72 @@ fn upload(videos: &[PathBuf], to: Site, privacy: youtube::Privacy) -> Result<()>
 }
 
 /// Fails when a website would destroy this video.
-fn survives(video: &Path, site: Site) -> Result<()> {
+fn survives(tools: &video::Tools, video: &Path, site: Site) -> Result<()> {
     file_size(video)?;
-    ensure!(
-        site.keeps() || direct::Reader::open_file(video)?.is_none(),
-        "{} does not survive {}, which compresses every video again; make one with --online, or with --{site} to upload it right away",
-        video.display(),
-        site.name()
-    );
+    if site.keeps() {
+        return Ok(());
+    }
+    let (video_name, name) = (video.display(), site.name());
+    match strength(tools, video)? {
+        Strength::None => bail!(
+            "{video_name} does not survive {name}, which compresses every video again; make one with --online, or with --{site} to upload it right away"
+        ),
+        Strength::Some => eprintln!(
+            "Warning: {name} compresses every video again, often more than {video_name} survives. Restore the file from the link before you delete anything, or make a video with --online."
+        ),
+        Strength::Enough => {}
+    }
     Ok(())
+}
+
+/// How well a video survives being compressed again.
+enum Strength {
+    None,
+    Some,
+    /// Also for videos that file2video does not know.
+    Enough,
+}
+
+/// Looks at the first frames, in the same order as restoring does.
+fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
+    if direct::Reader::open_file(video)?.is_some() {
+        return Ok(Strength::None);
+    }
+    // Without an answer of FFmpeg nobody knows, and that stops nothing.
+    let Ok(video::Stream { width, height, .. }) = describe(tools, video) else {
+        return Ok(Strength::Enough);
+    };
+    let online = online::detect(tools, video, width, height, true);
+    worker::check()?;
+    if let Ok(Some(_)) = online {
+        return Ok(Strength::Enough);
+    }
+    let start = || -> Result<_> {
+        let mut process = tools.decode(video)?;
+        let pipe = process.child.stdout.take();
+        let pipe = video::Prefetch::new(pipe.context("missing FFmpeg stdout")?);
+        Ok((process, pipe))
+    };
+    let exact = start().and_then(|(_process, pipe)| {
+        let direct = direct::Reader::open(direct::Pictures::Pipe(pipe), width, height)?;
+        Ok(direct.is_some())
+    });
+    let cells = || {
+        start()
+            .and_then(|(_process, pipe)| video::Source::open(pipe, width, height, None).map(drop))
+    };
+    if matches!(exact, Ok(true)) || cells().is_ok() {
+        return Ok(Strength::None);
+    }
+    let stealth = start().and_then(|(_process, pipe)| {
+        Ok(stealth::AnyReader::open(pipe, width, height)?.is_fragile())
+    });
+    worker::check()?;
+    Ok(match stealth {
+        Ok(true) => Strength::None,
+        Ok(false) => Strength::Some,
+        Err(_) => Strength::Enough,
+    })
 }
 
 /// Gets the videos that somebody gave the link of.
@@ -4255,8 +4331,12 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             play::play(&tools, &input, &video, from, wide)?;
             worker::send("done", &[&input.display()]);
         }
+        Operation::Upload {
+            videos,
+            to,
+            privacy,
+        } => upload(&tools, &videos, to, privacy)?,
         Operation::Drivers
-        | Operation::Upload { .. }
         | Operation::Youtube { .. }
         | Operation::Odysee { .. }
         | Operation::Vk { .. }
