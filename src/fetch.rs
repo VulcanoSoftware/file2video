@@ -640,11 +640,11 @@ mod tests {
     #[test]
     fn a_broken_program_does_not_hide_one_that_works() {
         let temp = tempfile::tempdir().unwrap();
-        // This one is everywhere.
-        fs::write(temp.path().join("ls"), "broken").unwrap();
-        assert_eq!(known(temp.path(), "ls"), Some("ls".into()));
-        crate::common::make_script(&temp.path().join("ls"), "#!/bin/sh\n");
-        assert_eq!(known(temp.path(), "ls"), Some(temp.path().join("ls")));
+        // This one knows --version everywhere; the ls of macOS does not.
+        fs::write(temp.path().join("bash"), "broken").unwrap();
+        assert_eq!(known(temp.path(), "bash"), Some("bash".into()));
+        crate::common::make_script(&temp.path().join("bash"), "#!/bin/sh\n");
+        assert_eq!(known(temp.path(), "bash"), Some(temp.path().join("bash")));
         assert_eq!(known(temp.path(), "file2video-no-such-program"), None);
     }
 
