@@ -722,8 +722,8 @@ enum Field {
     Folder,
     /// Who this program is at Google.
     Client,
-    /// Videos to send to YouTube.
-    Upload,
+    /// Videos to send to a website.
+    Upload(Site),
 }
 
 struct Create {
@@ -1543,7 +1543,7 @@ impl App {
             | Field::PackBackground
             | Field::Video
             | Field::Client
-            | Field::Upload => path.is_file(),
+            | Field::Upload(_) => path.is_file(),
         };
         if !fits {
             self.notice = Some(format!("\"{}\" is not a file.", name_of(&path)));
@@ -1604,7 +1604,7 @@ impl App {
             }
             Field::Folder => self.restore.folder = Some(path),
             Field::Client => self.tube.client = Some(path),
-            Field::Upload => self.tube.send(vec![path], self.create.upload),
+            Field::Upload(site) => self.send_ready(site, vec![path]),
         }
     }
 
@@ -1683,7 +1683,7 @@ impl App {
                 .background
                 .as_deref()
                 .or(self.create.background.as_deref()),
-            Field::Upload => self.create.output.as_deref(),
+            Field::Upload(_) => self.create.output.as_deref(),
             Field::Folder | Field::Client => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
@@ -1728,7 +1728,7 @@ impl App {
                     .add_filter("Videos", &VIDEO_EXTENSIONS)
                     .pick_file()
             ),
-            Field::Video | Field::AddVideo | Field::Upload => wait_for!(
+            Field::Video | Field::AddVideo | Field::Upload(_) => wait_for!(
                 dialog
                     .set_title("Choose videos")
                     .add_filter("Videos", &["mp4", "mkv", "webm"])
@@ -1986,6 +1986,13 @@ impl App {
                 }
             });
         });
+        // Above the kind, because it decides which kinds are possible.
+        let (client, task) = self.website_card(ui);
+        if self.create.upload.is_some() {
+            self.phone_card(ui);
+        }
+        open = open.or(client);
+        let create = &mut self.create;
         card(ui, "Kind of video", |ui| {
             choices(
                 ui,
@@ -2044,7 +2051,7 @@ impl App {
                 }
             }
             ui.add_enabled(
-                create.upload.is_none() && create.site.is_none(),
+                create.place().is_none(),
                 egui::Checkbox::new(
                     &mut create.online,
                     "Survives YouTube and other sites that compress videos",
@@ -2091,13 +2098,6 @@ impl App {
                 }
             }
         });
-        let (client, task) = self.upload_card(ui);
-        if self.create.upload.is_some() {
-            self.phone_card(ui);
-        }
-        let task = task.or(self.sites_card(ui));
-        open = open.or(client);
-        let create = &mut self.create;
         // The other videos are always both the smallest and the fastest.
         if create.style == Style::Stealth && create.h264 {
             card(ui, "Optimise for", |ui| {
@@ -2190,7 +2190,7 @@ impl App {
             let before = create.split;
             // A website refuses files that are too large, so there one video is
             // no choice.
-            let limit = create.site.or(create.upload.map(|_| Site::YouTube));
+            let limit = create.place();
             create.split = create.split.or(limit.map(Split::Site));
             ui.horizontal(|ui| {
                 ui.label("Spread a large file over");
@@ -2966,8 +2966,8 @@ impl eframe::App for App {
             let field = *field;
             self.dialog = None;
             if let Some(paths) = chosen {
-                if field == Field::Upload {
-                    self.tube.send(paths, self.create.upload);
+                if let Field::Upload(site) = field {
+                    self.send_ready(site, paths);
                     self.start(Task::Upload, &ctx);
                 } else {
                     self.choose_all(field, paths);
@@ -3240,6 +3240,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::ValueEnum;
 
     #[cfg(unix)]
     const ON_YOUTUBE: &str = "Uploading to YouTube";
@@ -3409,11 +3410,7 @@ mod tests {
         let mut app = app(temp.path());
         app.dropped(temp.path().join("notes.txt"));
         let ctx = egui::Context::default();
-        click(
-            &mut app,
-            &ctx,
-            "Upload it to YouTube while it is being made",
-        );
+        click(&mut app, &ctx, "YouTube");
         assert_eq!(app.create.upload, Some(Privacy::Unlisted));
         assert!(app.create.online && app.create.split == Some(Split::Site(Site::YouTube)));
         let shapes = frame(&mut app, &ctx, Vec::new());
@@ -3480,6 +3477,64 @@ mod tests {
         app.create.split = Some(Split::Site(Site::Odysee));
         app.create.choose_site(None);
         assert_eq!(app.create.split, None);
+    }
+
+    #[test]
+    fn every_website_is_in_sight() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        let ctx = egui::Context::default();
+        let sites = Site::value_variants();
+        // Also while another one is chosen, YouTube too.
+        for &site in sites {
+            click(&mut app, &ctx, site.name());
+            assert_eq!(app.create.place(), Some(site));
+            assert_eq!(app.create.upload.is_some(), site == Site::YouTube);
+            assert_eq!(app.create.online, !site.keeps());
+            assert_eq!(app.create.split, Some(Split::Site(site)));
+            frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            for other in sites {
+                find(&shapes, other.name());
+            }
+            if site.uploads() {
+                find(&shapes, "file2video uploads it when it is ready");
+            }
+        }
+        click(&mut app, &ctx, "No website, only my computer");
+        assert_eq!(app.create.place(), None);
+        assert!(!app.create.online && app.create.split.is_none());
+    }
+
+    #[test]
+    fn a_video_that_is_ready_can_go_to_every_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        let ctx = egui::Context::default();
+        for (site, to) in [
+            (Site::YouTube, "--privacy=unlisted"),
+            (Site::Odysee, "--to=odysee"),
+            (Site::Vk, "--to=vk"),
+            (Site::Rumble, "--to=rumble"),
+        ] {
+            app.create.choose_site(Some(site));
+            app.create.send = app.create.site.map(|_| Visible::Unlisted);
+            match site {
+                Site::YouTube => app.tube.connected = true,
+                site => assert!(app.tube.accounts.insert(site)),
+            }
+            frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            find(&shapes, places::READY);
+            app.send_ready(site, vec!["a.mp4".into()]);
+            assert_eq!(app.tube.arguments(Task::Upload).unwrap()[1], to);
+        }
+        frame_of(&mut app, &ctx, 3000.0, Vec::new());
+        find(
+            &frame_of(&mut app, &ctx, 3000.0, Vec::new()),
+            "Connected: YouTube, Odysee, Rumble, VK Video.",
+        );
     }
 
     #[test]
@@ -3667,6 +3722,8 @@ mod tests {
         };
         // The key can be typed right there, so nobody has to go back.
         shows(&mut app, "Your key from Rumble");
+        // It says why the button does not work yet.
+        shows(&mut app, "Paste your key from Rumble first");
         shows(&mut app, "Connect Rumble");
         // That can fail too. An old account on the disk changes nothing.
         app.task = Task::ConnectTo(Site::Rumble);

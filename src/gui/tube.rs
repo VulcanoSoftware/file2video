@@ -4,7 +4,6 @@ use super::job::{Job, Outcome};
 use super::places;
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
 use crate::odysee;
-use crate::parts::Split;
 use crate::sites::{Link, Site, Visible};
 use crate::youtube::setup::{self, STEPS};
 use crate::youtube::{self, Privacy, account};
@@ -337,77 +336,61 @@ impl App {
         }
     }
 
-    /// Choosing to upload the video.
-    pub fn upload_card(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
+    /// Everything about uploading the video to YouTube.
+    pub fn youtube_choices(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
         let (mut open, mut setup, mut task) = (None, false, None);
         let (create, tube) = (&mut self.create, &self.tube);
-        card(ui, "YouTube", |ui| {
-            let mut wanted = create.upload.is_some();
-            ui.checkbox(&mut wanted, "Upload it to YouTube while it is being made");
-            if wanted != create.upload.is_some() {
-                create.upload = wanted.then(Privacy::default);
-                if wanted {
-                    // YouTube destroys all others, and refuses long ones.
-                    create.choose_site(None);
-                    create.online = true;
-                    if create.split.is_none() {
-                        create.split = Some(Split::Site(Site::YouTube));
-                        create.find_output();
-                    }
-                }
-            }
-            let Some(privacy) = &mut create.upload else {
-                hint(
-                    ui,
-                    "You get a link, and with that link you can restore your file later.",
-                );
-                return;
+        let Some(privacy) = &mut create.upload else {
+            return (open, task);
+        };
+        hint(
+            ui,
+            "The video is uploaded while it is being made. You get a link, and with that link you can restore your file later.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Who can see it");
+            let text = |privacy| match privacy {
+                Privacy::Unlisted => "Only people with the link",
+                Privacy::Private => "Only you (cannot be restored from the link)",
+                Privacy::Public => "Everybody",
             };
-            ui.horizontal(|ui| {
-                ui.label("Who can see it");
-                let text = |privacy| match privacy {
-                    Privacy::Unlisted => "Only people with the link",
-                    Privacy::Private => "Only you (cannot be restored from the link)",
-                    Privacy::Public => "Everybody",
-                };
-                egui::ComboBox::from_id_salt("privacy")
-                    .width(290.0)
-                    .selected_text(text(*privacy))
-                    .show_ui(ui, |ui| {
-                        for option in [Privacy::Unlisted, Privacy::Private, Privacy::Public] {
-                            ui.selectable_value(privacy, option, text(option));
-                        }
-                    });
-            });
-            if tube.connected {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Connected to your YouTube account.").color(SUCCESS));
-                    if ui.button("Disconnect").clicked() {
-                        task = Some(Task::Disconnect);
+            egui::ComboBox::from_id_salt("privacy")
+                .width(290.0)
+                .selected_text(text(*privacy))
+                .show_ui(ui, |ui| {
+                    for option in [Privacy::Unlisted, Privacy::Private, Privacy::Public] {
+                        ui.selectable_value(privacy, option, text(option));
                     }
                 });
-                if ui.button("Upload a video that is ready...").clicked() {
-                    open = Some(Field::Upload);
-                }
-            } else if tube.registered {
-                hint(
-                    ui,
-                    "You log in at Google, in your own browser. file2video only gets permission to upload videos.",
-                );
-                ui.horizontal(|ui| {
-                    if ui.add(primary(ui, "Connect YouTube")).clicked() {
-                        task = Some(Task::Connect);
-                    }
-                    setup |= ui.button("Show the steps at Google again").clicked();
-                });
-            } else {
-                hint(
-                    ui,
-                    "Before the first time, YouTube has to know you. That is free and takes a few minutes. file2video shows you every step.",
-                );
-                setup = ui.add(primary(ui, "Set up YouTube")).clicked();
-            }
         });
+        if tube.connected {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Connected to your YouTube account.").color(SUCCESS));
+                if ui.button("Disconnect").clicked() {
+                    task = Some(Task::Disconnect);
+                }
+            });
+            if ui.button(places::READY).clicked() {
+                open = Some(Field::Upload(Site::YouTube));
+            }
+        } else if tube.registered {
+            hint(
+                ui,
+                "You log in at Google, in your own browser. file2video only gets permission to upload videos.",
+            );
+            ui.horizontal(|ui| {
+                if ui.add(primary(ui, "Connect YouTube")).clicked() {
+                    task = Some(Task::Connect);
+                }
+                setup |= ui.button("Show the steps at Google again").clicked();
+            });
+        } else {
+            hint(
+                ui,
+                "Before the first time, YouTube has to know you. That is free and takes a few minutes. file2video shows you every step.",
+            );
+            setup = ui.add(primary(ui, "Set up YouTube")).clicked();
+        }
         if setup {
             self.tube.set_up();
             self.notice = None;
@@ -559,6 +542,14 @@ impl App {
         });
     }
 
+    /// Chooses what `Task::Upload` sends, as somebody wants it to be seen.
+    pub fn send_ready(&mut self, site: Site, videos: Vec<PathBuf>) {
+        match site {
+            Site::YouTube => self.tube.send(videos, self.create.upload),
+            site => self.tube.send_to(site, videos, self.create.send),
+        }
+    }
+
     /// Offers to send videos that are ready.
     pub fn left_card(&mut self, ui: &mut egui::Ui) {
         let videos = self.tube.left();
@@ -577,10 +568,7 @@ impl App {
             if connected {
                 let text = format!("Upload to {name}");
                 if ui.add(primary(ui, &text)).clicked() {
-                    match site {
-                        Site::YouTube => self.tube.send(videos, self.create.upload),
-                        site => self.tube.send_to(site, videos, self.create.send),
-                    }
+                    self.send_ready(site, videos);
                     self.tube.next = Some(Task::Upload);
                 }
                 hint(ui, "The video does not have to be made again.");

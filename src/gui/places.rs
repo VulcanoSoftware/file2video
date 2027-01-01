@@ -1,31 +1,42 @@
-//! The parts of the window about websites other than YouTube.
+//! The parts of the window about the choice of a website, and about those
+//! other than YouTube.
 
 use super::tube::Tube;
-use super::{App, Create, DANGER, SUCCESS, Task, card, hint, name_of, primary};
+use super::{App, Create, DANGER, Field, SUCCESS, Task, card, choices, hint, name_of, primary};
 use crate::parts::Split;
 use crate::sites::{Browser, Link, Site, Visible};
 use crate::video::size_text;
 use crate::web::show_page;
+use crate::youtube::Privacy;
 use crate::{odysee, rumble, vk};
 use clap::ValueEnum;
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 
+/// The button for a video that was made earlier.
+pub const READY: &str = "Upload a video that is ready...";
+
 impl Create {
+    /// The website that the video is for.
+    pub fn place(&self) -> Option<Site> {
+        self.upload.map(|_| Site::YouTube).or(self.site)
+    }
+
     /// Chooses the website that the video is for, with what that needs.
     pub fn choose_site(&mut self, site: Option<Site>) {
-        if self.site == site {
+        if self.place() == site {
             return;
         }
-        let earlier = self.site;
-        self.site = site;
+        // YouTube gets the video while it is being made.
+        self.upload = (site == Some(Site::YouTube)).then(Privacy::default);
+        self.site = site.filter(|&site| site != Site::YouTube);
         // Everybody can see what this program puts on Rumble, so somebody has to
         // choose that.
         let sends = site.is_some_and(|site| site.uploads() && site != Site::Rumble);
         self.send = sends.then(Visible::default);
         self.online = site.is_some_and(|site| !site.keeps());
         // Sizes that somebody chose stay.
-        if self.split.is_none() || self.split == earlier.map(Split::Site) {
+        if !matches!(self.split, Some(Split::Size(_))) {
             self.split = site.map(Split::Site);
             self.find_output();
         }
@@ -46,77 +57,102 @@ impl App {
         }
     }
 
-    /// Choosing another website.
-    pub fn sites_card(&mut self, ui: &mut egui::Ui) -> Option<Task> {
-        if self.create.upload.is_some() {
-            return None;
+    /// Choosing where the video goes, with the account for that.
+    pub fn website_card(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
+        card(ui, "Website (optional)", |ui| {
+            let mut chosen = self.create.place();
+            choices(ui, &mut chosen, &[(None, "No website, only my computer")]);
+            let all = Site::value_variants().iter().copied();
+            let (ours, yours): (Vec<Site>, Vec<Site>) =
+                all.partition(|&site| site == Site::YouTube || site.uploads());
+            for (text, sites) in [
+                ("file2video can upload the video to:", ours),
+                ("Or make a video that you upload yourself to:", yours),
+            ] {
+                hint(ui, text);
+                let sites = sites.into_iter().map(|site| (Some(site), site.name()));
+                choices(ui, &mut chosen, &sites.collect::<Vec<_>>());
+            }
+            if chosen != self.create.place() {
+                // It belongs to the other website.
+                self.tube.secret = Default::default();
+                self.create.choose_site(chosen);
+            }
+            let connected = self.connected();
+            if !connected.is_empty() {
+                let text = format!("Connected: {}.", connected.join(", "));
+                ui.label(RichText::new(text).small().color(SUCCESS));
+            }
+            match chosen {
+                None => {
+                    hint(
+                        ui,
+                        "From a website you get a link, and with that link you can restore your file later.",
+                    );
+                    (None, None)
+                }
+                Some(site) => {
+                    ui.separator();
+                    ui.strong(site.name());
+                    match site {
+                        Site::YouTube => self.youtube_choices(ui),
+                        site => self.site_choices(ui, site),
+                    }
+                }
+            }
+        })
+    }
+
+    /// The names of the websites with an account.
+    fn connected(&self) -> Vec<&'static str> {
+        let youtube = self.tube.connected.then_some(Site::YouTube);
+        let others = self.tube.accounts.iter().copied();
+        youtube.into_iter().chain(others).map(Site::name).collect()
+    }
+
+    /// Everything about a website other than YouTube.
+    fn site_choices(&mut self, ui: &mut egui::Ui, site: Site) -> (Option<Field>, Option<Task>) {
+        let (create, tube) = (&mut self.create, &mut self.tube);
+        hint(ui, site.about().note);
+        if site.uploads() {
+            let mut sends = create.send.is_some();
+            ui.radio_value(&mut sends, true, "file2video uploads it when it is ready");
+            ui.radio_value(&mut sends, false, "I upload it myself");
+            if sends != create.send.is_some() {
+                create.send = sends.then(Visible::default);
+            }
+        }
+        let Some(visible) = &mut create.send else {
+            hint(
+                ui,
+                "When the video is ready, a button here opens the page where you upload it.",
+            );
+            return (None, None);
+        };
+        if site == Site::Rumble {
+            *visible = Visible::Public;
+            let text = "Everybody can see the video there, with the name of the file.";
+            ui.label(RichText::new(text).color(DANGER));
+        } else {
+            who_sees_it(ui, visible);
+        }
+        if !tube.accounts.contains(&site) {
+            let connects = connect(ui, tube, site);
+            return (None, connects.then_some(Task::ConnectTo(site)));
         }
         let mut task = None;
-        let (create, tube) = (&mut self.create, &mut self.tube);
-        card(ui, "Another website", |ui| {
-            let mut chosen = create.site;
-            let text = |site: Option<Site>| site.map_or("None", Site::name);
-            ui.horizontal(|ui| {
-                ui.label("Make a video for");
-                egui::ComboBox::from_id_salt("site")
-                    .width(180.0)
-                    .height(400.0)
-                    .selected_text(text(chosen))
-                    .show_ui(ui, |ui| {
-                        let sites = Site::value_variants().iter().copied();
-                        let others = sites.filter(|site| *site != Site::YouTube).map(Some);
-                        for option in std::iter::once(None).chain(others) {
-                            ui.selectable_value(&mut chosen, option, text(option));
-                        }
-                    });
-            });
-            if chosen != create.site {
-                // It belongs to the other website.
-                tube.secret = Default::default();
-            }
-            create.choose_site(chosen);
-            let Some(site) = chosen else { return };
-            hint(ui, site.about().note);
-            let mut wanted = create.send.is_some();
-            if site.uploads() {
-                let text = format!("Upload it to {} when it is ready", site.name());
-                ui.checkbox(&mut wanted, text);
-            }
-            if wanted != create.send.is_some() {
-                create.send = wanted.then(Visible::default);
-            }
-            let Some(visible) = &mut create.send else {
-                hint(
-                    ui,
-                    "When the video is ready, a button here opens the page where you upload it.",
-                );
-                return;
+        ui.horizontal(|ui| {
+            let text = match site {
+                Site::Rumble => "Your key from Rumble is here.".to_owned(),
+                site => format!("Connected to your {} account.", site.name()),
             };
-            if site == Site::Rumble {
-                *visible = Visible::Public;
-                let text = "Everybody can see the video there, with the name of the file.";
-                ui.label(RichText::new(text).color(DANGER));
-            } else {
-                who_sees_it(ui, visible);
-            }
-            if tube.accounts.contains(&site) {
-                ui.horizontal(|ui| {
-                    let text = match site {
-                        Site::Rumble => "Your key from Rumble is here.".to_owned(),
-                        site => format!("Connected to your {} account.", site.name()),
-                    };
-                    ui.label(RichText::new(text).color(SUCCESS));
-                    if ui.button("Disconnect").clicked() {
-                        task = Some(Task::DisconnectFrom(site));
-                    }
-                });
-                return;
-            }
-            if connect(ui, tube, site) {
-                task = Some(Task::ConnectTo(site));
+            ui.label(RichText::new(text).color(SUCCESS));
+            if ui.button("Disconnect").clicked() {
+                task = Some(Task::DisconnectFrom(site));
             }
         });
-        task
+        let ready = ui.button(READY).clicked();
+        (ready.then_some(Field::Upload(site)), task)
     }
 
     /// What to do with a video for a website that this program cannot upload
@@ -200,10 +236,17 @@ pub fn connect(ui: &mut egui::Ui, tube: &mut Tube, site: Site) -> bool {
         Site::Vk => vk_steps(ui, tube),
         _ => odysee_steps(ui, tube),
     }
-    let ready = tube.lacks(site).is_none();
+    let lacks = tube.lacks(site);
     let text = format!("Connect {}", site.name());
-    let button = primary(ui, &text);
-    ui.add_enabled(ready, button).clicked()
+    ui.horizontal(|ui| {
+        let button = primary(ui, &text);
+        let clicked = ui.add_enabled(lacks.is_none(), button).clicked();
+        if let Some(lacks) = lacks {
+            hint(ui, lacks);
+        }
+        clicked
+    })
+    .inner
 }
 
 fn who_sees_it(ui: &mut egui::Ui, visible: &mut Visible) {

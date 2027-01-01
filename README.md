@@ -61,9 +61,10 @@ The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such
 Double-click `file2video` (or start it without arguments) to use it without a terminal:
 
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
-- **Going to YouTube or another site?** Tick *Survives YouTube and other sites*: those compress every video again, which destroys the normal kinds.
-- **Straight to YouTube:** tick *Upload it to YouTube while it is being made*. The first time, the window helps you step by step to connect your account. You get a link, and pasting that link under *Restore a file* is enough to get the file back. See [Straight to and from YouTube](#straight-to-and-from-youtube).
-- **Another website:** choose Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts. file2video can upload to Odysee, VK Video and Rumble itself; for the others, a button opens the page where you upload the video. See [Other websites](#other-websites).
+- **For a website:** press its name under *Website*: YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts, and the window shows everything that website needs. You get a link, and pasting that link under *Restore a file* is enough to get the file back.
+  - **YouTube, Odysee, VK Video and Rumble:** file2video uploads the video itself. The first time, the window helps you to connect your account; after that it stays connected. *Upload a video that is ready* sends one that you made earlier. Rumble shows such a video to everybody, so there you first choose *file2video uploads it when it is ready*. See [Straight to and from YouTube](#straight-to-and-from-youtube) and [Other websites](#other-websites).
+  - **Rutube, Bilibili and Niconico:** when the video is ready, a button opens the page where you upload it.
+  - **Another site?** Tick *Survives YouTube and other sites that compress videos*: those destroy the normal kinds.
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
 
 More that the window can do:
