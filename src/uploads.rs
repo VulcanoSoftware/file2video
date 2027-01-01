@@ -103,7 +103,7 @@ impl Fate {
     }
 
     /// Part of messages, which the window looks for.
-    fn text(self, site: Site) -> String {
+    pub fn text(self, site: Site) -> String {
         let name = site.name();
         match self {
             Self::NotThere => format!("is ready, but is not on {name}"),

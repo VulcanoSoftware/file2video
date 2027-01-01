@@ -12,7 +12,7 @@ use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -59,11 +59,6 @@ impl Tube {
         let left = self.left.iter();
         let left = left.filter(|(to, path)| *to == site && !there(path));
         left.map(|(_, path)| path.clone()).collect()
-    }
-
-    /// Whether a website still has to get this video.
-    pub fn is_left(&self, video: &Path) -> bool {
-        self.left.iter().any(|(_, path)| path == video)
     }
 
     /// Whether there is an account.
@@ -206,6 +201,30 @@ pub fn links(text: &str) -> impl Iterator<Item = &str> {
     text.split_whitespace()
 }
 
+/// The websites that did not simply get a video, and those where the account
+/// does not work any more.
+fn problems(message: &str) -> (Sites, Sites) {
+    let all = || Site::value_variants().iter().copied();
+    let refused = |site: Site| match site {
+        Site::YouTube => message.contains(youtube::NOT_THERE),
+        site => uploads::why_not(site, message).is_some(),
+    };
+    let lost = |site: Site| match site {
+        Site::YouTube => message.contains(account::NOT_CONNECTED),
+        site => message.contains(&uploads::not_connected(site)),
+    };
+    (
+        all().filter(|&site| refused(site)).collect(),
+        all().filter(|&site| lost(site)).collect(),
+    )
+}
+
+/// Whether all videos were made, and only an upload went wrong.
+pub fn is_about_uploads(message: &str) -> bool {
+    let (failed, lost) = problems(message);
+    message.contains(uploads::NOT_SENT) || !failed.is_empty() || !lost.is_empty()
+}
+
 impl App {
     /// Looks again whether there is an account.
     pub fn look_for_account(&mut self) {
@@ -286,23 +305,13 @@ impl App {
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
-        let all = || Site::value_variants().iter().copied();
-        let is_lost = |site: Site| match site {
-            Site::YouTube => message.contains(account::NOT_CONNECTED),
-            site => message.contains(&uploads::not_connected(site)),
-        };
-        let lost: Sites = all().filter(|&site| is_lost(site)).collect();
+        let (mut failed, lost) = problems(message);
         self.tube.accounts.retain(|&site| !lost.contains(site));
         if lost.contains(Site::YouTube) {
             // The account is there, but does not work any more.
             self.tube.connected = false;
             self.forget_phone();
         }
-        let refused = |site: Site| match site {
-            Site::YouTube => message.contains(youtube::NOT_THERE),
-            site => uploads::why_not(site, message).is_some(),
-        };
-        let mut failed: Sites = all().filter(|&site| refused(site)).collect();
         let to = self.uploads_to();
         if failed.is_empty() && !lost.is_empty() && self.task == Task::Upload {
             // Without an account, chosen videos do not even start.

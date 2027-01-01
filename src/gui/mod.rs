@@ -2649,10 +2649,7 @@ impl App {
         match &self.outcome {
             Some(Outcome::Done { paths, .. }) => self.yourself_card(ui, paths),
             // Another website did not get them, but the videos are ready.
-            Some(Outcome::Failed { message, paths, .. })
-                if message.contains(uploads::NOT_SENT)
-                    || paths.iter().any(|path| self.tube.is_left(path)) =>
-            {
+            Some(Outcome::Failed { message, paths, .. }) if tube::is_about_uploads(message) => {
                 self.yourself_card(ui, paths);
             }
             _ => {}
@@ -3651,6 +3648,23 @@ mod tests {
             });
             assert_eq!(shown, task == Task::Create);
         }
+    }
+
+    #[test]
+    fn every_problem_with_an_upload_leaves_the_videos_useful() {
+        let rumble = |fate: Fate| format!("a.mp4 {}: no", fate.text(Site::Rumble));
+        // Also when it is there, and only the link is missing.
+        for message in [
+            rumble(Fate::There),
+            rumble(Fate::Unknown),
+            rumble(Fate::NotThere),
+            format!("a.mp4 {}: no", youtube::NOT_THERE),
+            format!("{} any more: no", uploads::not_connected(Site::Vk)),
+            format!("these videos {} Rumble: a.mp4", uploads::NOT_SENT),
+        ] {
+            assert!(tube::is_about_uploads(&message), "{message}");
+        }
+        assert!(!tube::is_about_uploads("the disk is full"));
     }
 
     #[cfg(unix)]
