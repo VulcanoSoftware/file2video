@@ -2646,8 +2646,16 @@ impl App {
                 });
             }
         }
-        if let Some(Outcome::Done { paths, .. }) = &self.outcome {
-            self.yourself_card(ui, paths);
+        match &self.outcome {
+            Some(Outcome::Done { paths, .. }) => self.yourself_card(ui, paths),
+            // Another website did not get them, but the videos are ready.
+            Some(Outcome::Failed { message, paths, .. })
+                if message.contains(uploads::NOT_SENT)
+                    || paths.iter().any(|path| self.tube.is_left(path)) =>
+            {
+                self.yourself_card(ui, paths);
+            }
+            _ => {}
         }
         self.uploaded_cards(ui);
         self.left_cards(ui);
@@ -3632,6 +3640,16 @@ mod tests {
             for site in sites {
                 assert_eq!(app.tube.left(site), std::slice::from_ref(&video));
             }
+            // What the user uploads does not depend on those.
+            app.create.others = Site::Rutube.into();
+            app.outcome = Some(failed);
+            frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
+            let shown = shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.galley.text() == "Now upload it to Rutube")
+            });
+            assert_eq!(shown, task == Task::Create);
         }
     }
 

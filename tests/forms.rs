@@ -409,6 +409,12 @@ fn a_video_goes_to_several_websites_at_once() {
     assert!(!said.contains("is not on Rumble"), "{said}");
     assert_eq!(server.site().videos.len(), 3);
 
+    // The user still hears how to upload it to another website.
+    fs::remove_file(server.path("my secret.mp4")).unwrap();
+    let said = server.encode(false, &["--vk", "--site", "rutube"]);
+    assert!(said.contains("is ready, but is not on VK Video"), "{said}");
+    assert!(said.contains("Upload to Rutube: "), "{said}");
+
     // With both, each has its own problem.
     server.site().answers = vec![Reply::Text("403 No", "")];
     let said = server.run(false, &both, "");
@@ -468,9 +474,12 @@ fn a_website_does_not_silently_miss_videos_that_were_moved() {
         said.contains(&format!("were not sent to VK Video: {first}. ")),
         "{said}"
     );
-    assert!(said.contains("file2video upload --to vk"), "{said}");
+    assert!(
+        said.contains("file2video upload --to vk=unlisted\""),
+        "{said}"
+    );
     assert_eq!(server.site().videos.len(), count - 1);
-    server.run(true, &["upload", "--to", "vk", "moved.mp4"], "");
+    server.run(true, &["upload", "--to", "vk=unlisted", "moved.mp4"], "");
     assert_eq!(server.site().videos.len(), count);
 }
 

@@ -4159,12 +4159,14 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                     );
                 }
                 let to = (uploads, &targets[..]);
-                let videos = job.all(source, &output, split, missing, verify, to)?;
+                let (videos, result) = job.all(source, &output, split, missing, verify, to)?;
+                worker::check()?;
                 let sent = targets.iter().map(|(site, _)| *site).collect::<Sites>();
                 let site: Sites = site.into_iter().collect();
                 for site in site.iter().filter(|&site| !sent.contains(site)) {
                     explain_upload(site, &videos);
                 }
+                result?;
             }
         }
         Operation::Decode {
@@ -4493,8 +4495,8 @@ impl Making<'_> {
         Ok(room)
     }
 
-    /// Makes all videos of a file, and tells which ones are here. Videos that an
-    /// earlier job finished stay.
+    /// Makes all videos of a file, and tells which ones are here, and how the
+    /// uploads went. Videos that an earlier job finished stay.
     fn all(
         &self,
         source: Source,
@@ -4503,7 +4505,7 @@ impl Making<'_> {
         missing: Option<parts::Missing>,
         verify: bool,
         (uploads, others): (Option<youtube::Uploads>, &[(Site, Visible)]),
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<(Vec<PathBuf>, Result<()>)> {
         report::set("input", source.total()?);
         let split = split
             .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
@@ -4649,7 +4651,7 @@ impl Making<'_> {
             plan.finish()?;
         }
         // First, because this can take long, and what is lost is not here.
-        let sent = uploads::together(uploads, others, &videos);
+        let mut sent = uploads::together(uploads, others, &videos);
         // They were moved, and nobody knows whether those websites have them.
         let away = (0..count).map(|index| plan.path(index));
         let away: Vec<_> = away
@@ -4658,18 +4660,24 @@ impl Making<'_> {
             .collect();
         if !away.is_empty() {
             worker::check()?;
-            let to: Sites = others.iter().map(|(site, _)| *site).collect();
+            let names: Sites = others.iter().map(|(site, _)| *site).collect();
+            let to = others.iter().map(|(site, who)| format!("{site}={who}"));
             let away = format!(
-                "these videos are somewhere else, so they were not sent to {}: {}. The file cannot be restored from there without them. Send them from where they are now with \"file2video upload --to {to}\"",
-                to.names(),
-                away.join(", ")
+                "these videos {} {}: {}. The file cannot be restored from there without them. Send them from where they are now with \"file2video upload --to {}\"",
+                uploads::NOT_SENT,
+                names.names(),
+                away.join(", "),
+                to.collect::<Vec<_>>().join(",")
             );
-            match sent {
-                Ok(()) => bail!("the other videos are ready, but {away}"),
-                Err(error) => bail!("{error:#}. Also, {away}"),
-            }
+            sent = Err(match sent {
+                Ok(()) => anyhow::anyhow!("the other videos are ready, but {away}"),
+                Err(error) => anyhow::anyhow!("{error:#}. Also, {away}"),
+            });
         }
-        sent?;
+        if !complete {
+            sent?;
+            sent = Ok(());
+        }
         ensure!(
             lost.is_empty(),
             "the other videos are ready, but these were made earlier and are {GONE}: {}. The file cannot be restored without them. Give the same command again with --missing moved when you put them somewhere else, or with --missing again to make them once more",
@@ -4680,11 +4688,12 @@ impl Making<'_> {
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
             gone.join(", ")
         );
-        if others.is_empty() {
+        // After a problem, the same command sends the rest to YouTube.
+        if others.is_empty() && sent.is_ok() {
             worker::check()?;
             plan.finish()?;
         }
-        Ok(videos)
+        Ok((videos, sent))
     }
 
     /// Adds a video to the JSON answer.

@@ -12,7 +12,7 @@ use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -59,6 +59,11 @@ impl Tube {
         let left = self.left.iter();
         let left = left.filter(|(to, path)| *to == site && !there(path));
         left.map(|(_, path)| path.clone()).collect()
+    }
+
+    /// Whether a website still has to get this video.
+    pub fn is_left(&self, video: &Path) -> bool {
+        self.left.iter().any(|(_, path)| path == video)
     }
 
     /// Whether there is an account.

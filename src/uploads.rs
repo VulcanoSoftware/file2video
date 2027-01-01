@@ -135,6 +135,9 @@ fn reason(site: Site, message: &str) -> Option<(&str, Fate)> {
     Some((&reason[..end], fate))
 }
 
+/// About videos that were moved before they could go to a website.
+pub const NOT_SENT: &str = "are somewhere else, so they were not sent to";
+
 const ADVICE: &str = ". Upload it later with ";
 /// Between the problems at several websites.
 const ALSO: &str = ". Another website: ";
