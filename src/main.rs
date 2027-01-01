@@ -3425,13 +3425,9 @@ fn benchmark(
     Ok(())
 }
 
-// The estimate command never touches FFmpeg, and an upload only looks at some
-// frames; encode and decode do more.
+// The estimate command never touches FFmpeg.
 fn uses_video(cli: &Cli) -> bool {
-    !matches!(
-        cli.command,
-        Operation::Estimate { .. } | Operation::Upload { .. }
-    )
+    !matches!(cli.command, Operation::Estimate { .. })
 }
 
 /// Whether file2video does this job itself, so that FFmpeg may be missing.
@@ -3806,10 +3802,10 @@ fn run(mut cli: Cli) -> Result<()> {
                     );
                     *online = true;
                 }
-                split.get_or_insert(Split::Sites(chosen));
+                *split = Some(split.map_or(Split::Sites(chosen), |split| split.with(chosen)));
             }
             settings.sites = match split {
-                Some(Split::Sites(sites)) if chosen.is_empty() => *sites,
+                Some(Split::Sites(sites)) => *sites,
                 _ => chosen,
             };
         }
@@ -3959,9 +3955,18 @@ fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
     if direct::Reader::open_file(video)?.is_some() {
         return Ok(Strength::None);
     }
-    // Without an answer of FFmpeg nobody knows, and that stops nothing.
+    // It is not a video of file2video, or nobody could look.
+    let unknown = || {
+        worker::check()?;
+        ensure!(
+            download::ffmpeg_works(&tools.ffmpeg),
+            "without FFmpeg, file2video cannot see whether {} survives being compressed again. Install FFmpeg, or pass its location with --ffmpeg",
+            video.display()
+        );
+        Ok(Strength::Enough)
+    };
     let Ok(video::Stream { width, height, .. }) = describe(tools, video) else {
-        return Ok(Strength::Enough);
+        return unknown();
     };
     let online = online::detect(tools, video, width, height, true);
     worker::check()?;
@@ -3989,11 +3994,11 @@ fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
         Ok(stealth::AnyReader::open(pipe, width, height)?.is_fragile())
     });
     worker::check()?;
-    Ok(match stealth {
-        Ok(true) => Strength::None,
-        Ok(false) => Strength::Some,
-        Err(_) => Strength::Enough,
-    })
+    match stealth {
+        Ok(true) => Ok(Strength::None),
+        Ok(false) => Ok(Strength::Some),
+        Err(_) => unknown(),
+    }
 }
 
 /// Gets the videos that somebody gave the link of.
@@ -4052,7 +4057,8 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             .build_global()?;
     }
     let alone = needs_no_ffmpeg(&cli, config)?;
-    let with_video = uses_video(&cli) && !alone;
+    // An upload only looks at some frames.
+    let with_video = uses_video(&cli) && !alone && !matches!(cli.command, Operation::Upload { .. });
     let tools = video::Tools {
         ffmpeg: match &cli.ffmpeg {
             None if alone => PathBuf::from(video::default_ffmpeg()),
@@ -4108,7 +4114,8 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             for &(site, visible) in &targets {
                 uploads::check(site, visible)?;
             }
-            let others = !targets.is_empty();
+            // Also those where the user uploads it.
+            let others = !targets.is_empty() || site.iter().any(|&site| site != Site::YouTube);
             let uploads = youtube
                 .map(|privacy| youtube::Uploads::start(privacy, others))
                 .transpose()?;
@@ -4642,7 +4649,27 @@ impl Making<'_> {
             plan.finish()?;
         }
         // First, because this can take long, and what is lost is not here.
-        uploads::together(uploads, others, &videos)?;
+        let sent = uploads::together(uploads, others, &videos);
+        // They were moved, and nobody knows whether those websites have them.
+        let away = (0..count).map(|index| plan.path(index));
+        let away: Vec<_> = away
+            .filter(|path| !others.is_empty() && !videos.contains(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        if !away.is_empty() {
+            worker::check()?;
+            let to: Sites = others.iter().map(|(site, _)| *site).collect();
+            let away = format!(
+                "these videos are somewhere else, so they were not sent to {}: {}. The file cannot be restored from there without them. Send them from where they are now with \"file2video upload --to {to}\"",
+                to.names(),
+                away.join(", ")
+            );
+            match sent {
+                Ok(()) => bail!("the other videos are ready, but {away}"),
+                Err(error) => bail!("{error:#}. Also, {away}"),
+            }
+        }
+        sent?;
         ensure!(
             lost.is_empty(),
             "the other videos are ready, but these were made earlier and are {GONE}: {}. The file cannot be restored without them. Give the same command again with --missing moved when you put them somewhere else, or with --missing again to make them once more",

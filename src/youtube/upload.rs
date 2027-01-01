@@ -372,8 +372,9 @@ impl Uploads {
         Ok(())
     }
 
-    /// Waits until everything is on YouTube.
-    pub fn finish(mut self) -> Result<()> {
+    /// Waits until everything is on YouTube. Only an upload that is `alone` is
+    /// the progress of the whole job.
+    pub fn finish(mut self, alone: bool) -> Result<()> {
         self.videos = None;
         let Some(thread) = self.thread.take() else {
             return Ok(());
@@ -390,7 +391,7 @@ impl Uploads {
             std::thread::sleep(Duration::from_millis(200));
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
             let (sent, all) = (count(&self.counts.sent), count(&self.counts.ready));
-            if all > sent && !self.counts.others {
+            if all > sent && alone {
                 worker::progress(sent, all);
             }
             if told.elapsed() > Duration::from_secs(5) && all > 0 {

@@ -3600,6 +3600,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_account_that_stops_working_keeps_its_videos_next_to_other_problems() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), "exit 1", &[]);
+        let video = temp.path().join("a.mp4");
+        let sites = [Site::Rumble, Site::Vk];
+        let ctx = egui::Context::default();
+        let message = [
+            format!(
+                "{} is ready, but is not on Rumble: too long. Upload it later with x",
+                video.display()
+            ),
+            format!("{} any more: no", uploads::not_connected(Site::Vk)),
+        ]
+        .join(". Another website: ");
+        for task in [Task::Upload, Task::Create] {
+            app.tube.left.clear();
+            app.tube.accounts.extend(sites);
+            app.send_ready(sites.into_iter().collect(), vec![video.clone()]);
+            app.create.sends = sites.into_iter().collect();
+            app.task = task;
+            let failed = Outcome::Failed {
+                message: message.clone(),
+                log: String::new(),
+                paths: vec![video.clone()],
+                details: Vec::new(),
+            };
+            let mut job = Job::start(&app.program, &[], None, &ctx).unwrap();
+            app.heard(&mut job, &failed);
+            assert!(app.tube.has(Site::Rumble) && !app.tube.has(Site::Vk));
+            for site in sites {
+                assert_eq!(app.tube.left(site), std::slice::from_ref(&video));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_website_that_fails_says_nothing_about_the_others() {
         let temp = tempfile::tempdir().unwrap();
         let mut app = with_worker(temp.path(), "exit 1", &[]);

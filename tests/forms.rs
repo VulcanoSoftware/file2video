@@ -427,6 +427,54 @@ fn a_video_goes_to_several_websites_at_once() {
 }
 
 #[test]
+fn a_website_does_not_silently_miss_videos_that_were_moved() {
+    let server = Server::start();
+    fs::write(server.path("my secret.bin"), server::noise(200_000)).unwrap();
+    let options = ["--vk", "--split", "25000"];
+    // Stop the job when the first video is ready.
+    let resume = server.path("my secret.mp4.file2video-resume");
+    let ready = || fs::read_to_string(&resume).is_ok_and(|text| text.contains("\ndone"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
+        .args(["encode", "my secret.bin", "my secret.mp4", "--no-password"])
+        .args(options)
+        .current_dir(server.path(""))
+        .env("FILE2VIDEO_TEST_VK", server.port.to_string())
+        .env("FILE2VIDEO_SETTINGS", server.path(""))
+        .env_remove("FILE2VIDEO_WORKER")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !ready() && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ready(), "it was too fast for this test");
+    assert!(server.site().videos.is_empty());
+    let first = fs::read_dir(server.path("")).unwrap();
+    let mut names = first.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let name = names.find(|name| name.contains(".part1of") || name.contains(".part01of"));
+    let first = name.unwrap();
+    let count: usize = first
+        .split_once("of")
+        .unwrap()
+        .1
+        .replace(".mp4", "")
+        .parse()
+        .unwrap();
+    fs::rename(server.path(&first), server.path("moved.mp4")).unwrap();
+    let said = server.encode(false, &[&options[..], &["--missing", "moved"]].concat());
+    assert!(
+        said.contains(&format!("were not sent to VK Video: {first}. ")),
+        "{said}"
+    );
+    assert!(said.contains("file2video upload --to vk"), "{said}");
+    assert_eq!(server.site().videos.len(), count - 1);
+    server.run(true, &["upload", "--to", "vk", "moved.mp4"], "");
+    assert_eq!(server.site().videos.len(), count);
+}
+
+#[test]
 fn rumble_can_refuse_a_video() {
     let server = Server::start();
     let refused = |reply: Reply| {
@@ -512,5 +560,12 @@ fn a_website_gets_no_video_that_it_destroys() {
         assert_eq!(text, survives == Some(false), "{options:?}: {said}");
         let warns = said.contains("Warning: VK Video compresses");
         assert_eq!(warns, survives == Some(true), "{options:?}: {said}");
+        if cells {
+            // Without FFmpeg nobody can see that, so it stays here as well.
+            let without = [&["--ffmpeg", "no-such-ffmpeg"], &upload[..]].concat();
+            let said = server.run(false, &without, "");
+            assert!(said.contains("FFmpeg"), "{said}");
+            assert_eq!(server.site().videos.len(), before, "{said}");
+        }
     }
 }

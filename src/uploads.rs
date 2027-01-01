@@ -182,7 +182,7 @@ pub fn together(
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let send = |&(site, visible)| scope.spawn(move || upload(site, videos, visible, alone));
         let threads: Vec<_> = others.iter().map(send).collect();
-        let first = youtube.map(youtube::Uploads::finish);
+        let first = youtube.map(|uploads| uploads.finish(alone));
         let rest = threads.into_iter().map(|thread| {
             let result = thread.join();
             result.unwrap_or_else(|_| Err(anyhow::anyhow!("an upload stopped unexpectedly")))
@@ -526,8 +526,9 @@ pub struct Rows {
     told: Instant,
     /// The traffic at some moments in the last few seconds.
     recent: VecDeque<(Instant, u64)>,
-    /// What was shown last.
+    /// How much was sent, also when that was not shown yet.
     last: (u64, u64),
+    ended: bool,
 }
 
 impl Rows {
@@ -548,6 +549,7 @@ impl Rows {
             told: now,
             recent: VecDeque::new(),
             last: (0, 0),
+            ended: false,
         }
     }
 
@@ -561,7 +563,7 @@ impl Rows {
         (self.traffic, self.problems) = (0, 0);
         self.started = Instant::now();
         self.recent.clear();
-        self.last = (0, 0);
+        (self.last, self.ended) = ((0, 0), false);
     }
 
     /// The video is there, or not. Others can still be on their way.
@@ -572,11 +574,13 @@ impl Rows {
         };
         // There is no speed any more.
         self.recent.clear();
+        self.ended = true;
         let (sent, size) = self.last;
         self.show(sent, size);
     }
 
     pub fn now_and_then(&mut self, sent: u64, size: u64) {
+        self.last = (sent, size);
         if self.shown.elapsed() > Duration::from_millis(250) {
             self.show(sent, size);
         }
@@ -622,7 +626,7 @@ impl Rows {
         ];
         rows.extend(speed.map(|speed| ("Speed now", speed)));
         let time = self.started.elapsed();
-        if sent > 0 && sent < size {
+        if sent > 0 && sent < size && !self.ended {
             let left = time.as_secs_f64() * (size - sent) as f64 / sent as f64;
             let left = human_duration(left.ceil() as u64);
             rows.push(("Time left", format!("about {left} at this speed")));
@@ -687,6 +691,19 @@ mod tests {
         let error = anyhow::Error::new(MayBeThere("look".into())).context("more");
         assert_eq!(Fate::of(&error), Fate::Unknown);
         assert_eq!(Fate::of(&anyhow::anyhow!("no")), Fate::NotThere);
+    }
+
+    #[test]
+    fn a_fast_upload_ends_with_everything_sent() {
+        let mut rows = Rows::new(Site::Vk, Visible::Unlisted, 2, false);
+        rows.next(Path::new("a.mp4"));
+        // Too soon to show, but not to remember.
+        rows.now_and_then(100, 100);
+        assert_eq!(rows.last, (100, 100));
+        rows.end(true);
+        assert!(rows.ended && rows.last == (100, 100));
+        rows.next(Path::new("b.mp4"));
+        assert!(!rows.ended && rows.last == (0, 0));
     }
 
     #[test]

@@ -564,6 +564,11 @@ fn another_website_still_gets_what_youtube_refuses() {
     let (good, said, _) = run();
     assert!(!good && said.contains("no YouTube channel yet"), "{said}");
     assert!(said.contains("is ready, but is not on YouTube"), "{said}");
+    // Also for a website where the user uploads it.
+    fs::remove_file(server.path("a.mp4")).unwrap();
+    let said = server.fail(&[&arguments[..], &["--youtube", "--site", "rutube"]].concat());
+    assert!(said.contains("is ready, but is not on YouTube"), "{said}");
+    assert!(server.path("a.mp4").exists());
 }
 
 #[test]

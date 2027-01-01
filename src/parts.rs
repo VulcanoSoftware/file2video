@@ -29,6 +29,16 @@ pub enum Split {
     Size(u64),
 }
 
+impl Split {
+    /// Also for these websites. A size stays what the user chose.
+    pub fn with(self, more: Sites) -> Self {
+        match self {
+            Self::Sites(sites) => Self::Sites(sites.iter().chain(more.iter()).collect()),
+            size => size,
+        }
+    }
+}
+
 /// What happened to videos that an earlier job made and that are gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
@@ -1008,6 +1018,15 @@ mod tests {
         plan.is_same(1, now(plan, 1))
     }
     use std::fs::OpenOptions;
+
+    #[test]
+    fn every_website_counts_for_the_size() {
+        let split = |text: &str| text.parse::<Split>().unwrap();
+        let more = Site::Rumble.into();
+        assert_eq!(split("youtube").with(more), split("youtube,rumble"));
+        assert_eq!(split("rumble").with(more), split("rumble"));
+        assert_eq!(split("2GB").with(more), split("2GB"));
+    }
 
     #[test]
     fn sizes_are_read_and_written() {

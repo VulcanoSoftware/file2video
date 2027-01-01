@@ -281,27 +281,31 @@ impl App {
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
-        let known = self.tube.accounts.len();
-        self.tube
-            .accounts
-            .retain(|&site| !message.contains(&uploads::not_connected(site)));
-        let other = self.tube.accounts.len() < known;
-        let youtube = message.contains(account::NOT_CONNECTED);
-        let lost = youtube || other;
-        if youtube {
+        let all = || Site::value_variants().iter().copied();
+        let is_lost = |site: Site| match site {
+            Site::YouTube => message.contains(account::NOT_CONNECTED),
+            site => message.contains(&uploads::not_connected(site)),
+        };
+        let lost: Sites = all().filter(|&site| is_lost(site)).collect();
+        self.tube.accounts.retain(|&site| !lost.contains(site));
+        if lost.contains(Site::YouTube) {
             // The account is there, but does not work any more.
             self.tube.connected = false;
             self.forget_phone();
         }
-        let all = Site::value_variants().iter().copied();
         let refused = |site: Site| match site {
             Site::YouTube => message.contains(youtube::NOT_THERE),
             site => uploads::why_not(site, message).is_some(),
         };
-        let mut failed: Sites = all.filter(|&site| refused(site)).collect();
-        // Without an account, chosen videos do not even start.
-        if failed.is_empty() && lost && self.task == Task::Upload {
-            failed = self.uploads_to();
+        let mut failed: Sites = all().filter(|&site| refused(site)).collect();
+        let to = self.uploads_to();
+        if failed.is_empty() && !lost.is_empty() && self.task == Task::Upload {
+            // Without an account, chosen videos do not even start.
+            failed = to;
+        }
+        // An account can also stop working later, next to other problems.
+        for site in lost.iter().filter(|&site| to.contains(site)) {
+            failed = failed.set(site, true);
         }
         let videos = match self.task {
             Task::Upload => &self.tube.sending.0,
