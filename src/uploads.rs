@@ -11,7 +11,7 @@ use crate::mp4::read_at;
 use crate::sites::{Site, Visible};
 use crate::video::{human_duration, size_text};
 use crate::web::{self, Answer};
-use crate::{details, odysee, report, rumble, vk, worker};
+use crate::{details, odysee, report, rumble, vk, worker, youtube};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -119,6 +119,10 @@ impl Fate {
 /// message is about that. With several videos, one that may be there counts
 /// most, because sending it again could make a second one.
 pub fn why_not(site: Site, message: &str) -> Option<(&str, Fate)> {
+    problems(message).find_map(|problem| reason(site, problem))
+}
+
+fn reason(site: Site, message: &str) -> Option<(&str, Fate)> {
     let find = |fate: Fate| {
         let text = fate.text(site);
         message.find(&text).map(|at| (at, at + text.len(), fate))
@@ -132,6 +136,13 @@ pub fn why_not(site: Site, message: &str) -> Option<(&str, Fate)> {
 }
 
 const ADVICE: &str = ". Upload it later with ";
+/// Between the problems at several websites.
+const ALSO: &str = ". Another website: ";
+
+/// The problem at every website, when there are several in a message.
+pub fn problems(message: &str) -> impl Iterator<Item = &str> {
+    message.split(ALSO)
+}
 
 pub fn not_connected(site: Site) -> String {
     format!("file2video is not connected to {}", site.name())
@@ -160,22 +171,52 @@ pub fn check(site: Site, visible: Visible) -> Result<()> {
     open(site).map(drop)
 }
 
-/// Sends videos that are ready, one after the other.
-pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
+/// Sends videos that are ready to several websites at the same time, next to
+/// what still has to go to YouTube. A problem at one does not stop the others.
+pub fn together(
+    youtube: Option<youtube::Uploads>,
+    others: &[(Site, Visible)],
+    videos: &[PathBuf],
+) -> Result<()> {
+    let alone = others.len() + usize::from(youtube.is_some()) < 2;
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let send = |&(site, visible)| scope.spawn(move || upload(site, videos, visible, alone));
+        let threads: Vec<_> = others.iter().map(send).collect();
+        let first = youtube.map(youtube::Uploads::finish);
+        let rest = threads.into_iter().map(|thread| {
+            let result = thread.join();
+            result.unwrap_or_else(|_| Err(anyhow::anyhow!("an upload stopped unexpectedly")))
+        });
+        first.into_iter().chain(rest).collect()
+    });
+    let mut problems: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if problems.len() < 2 {
+        return problems.pop().map_or(Ok(()), Err);
+    }
+    worker::check()?;
+    let problems: Vec<String> = problems.iter().map(|error| format!("{error:#}")).collect();
+    anyhow::bail!("{}", problems.join(ALSO))
+}
+
+/// Sends videos that are ready, one after the other. Only an upload that is
+/// `alone` is the progress of the whole job.
+fn upload(site: Site, videos: &[PathBuf], visible: Visible, alone: bool) -> Result<()> {
     check_visible(site, visible)?;
     let place = open(site)?;
     let name = site.name();
     worker::phase(worker::Phase::Upload);
     let mut problems = Vec::new();
     let mut fates = Vec::new();
-    let mut rows = Rows::new(visible, videos.len());
+    let mut rows = Rows::new(site, visible, videos.len(), alone);
     let mut rest = videos.iter();
     for path in rest.by_ref() {
         worker::check()?;
         details::step(&format!("Uploading to {name}"));
         eprintln!("Uploading {} to {name}...", path.display());
         rows.next(path);
-        match one(place.as_ref(), site, path, visible, &mut rows) {
+        let sent = one(place.as_ref(), site, path, visible, &mut rows);
+        rows.end(sent.is_ok());
+        match sent {
             Ok(link) => tell(site, path, &link, visible),
             Err(error) => {
                 // Also when somebody stopped it, because the video is there.
@@ -184,7 +225,7 @@ pub fn upload(site: Site, videos: &[PathBuf], visible: Visible) -> Result<()> {
                         link: Some(link), ..
                     }) => tell(site, path, link, visible),
                     Some(IsThere { link: None, .. }) => {
-                        worker::send("there", &[&worker::exact(path)])
+                        worker::send("there", &[&site, &worker::exact(path)])
                     }
                     None => {}
                 }
@@ -258,11 +299,12 @@ fn tell(site: Site, path: &Path, link: &str, visible: Visible) {
         path.display(),
         site.name()
     );
-    worker::send("link", &[&worker::exact(path), &link]);
+    worker::send("link", &[&site, &worker::exact(path), &link]);
     report::add(
         "uploads",
         vec![
             ("path", path.into()),
+            ("website", site.to_string().into()),
             ("link", link.into()),
             ("privacy", visible.to_string().into()),
         ],
@@ -470,6 +512,8 @@ pub fn again<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
 
 /// What people see about the upload.
 pub struct Rows {
+    site: Site,
+    alone: bool,
     visible: Visible,
     count: usize,
     number: usize,
@@ -482,12 +526,16 @@ pub struct Rows {
     told: Instant,
     /// The traffic at some moments in the last few seconds.
     recent: VecDeque<(Instant, u64)>,
+    /// What was shown last.
+    last: (u64, u64),
 }
 
 impl Rows {
-    fn new(visible: Visible, count: usize) -> Self {
+    fn new(site: Site, visible: Visible, count: usize, alone: bool) -> Self {
         let now = Instant::now();
         Self {
+            site,
+            alone,
             visible,
             count,
             number: 0,
@@ -499,6 +547,7 @@ impl Rows {
             shown: now,
             told: now,
             recent: VecDeque::new(),
+            last: (0, 0),
         }
     }
 
@@ -512,6 +561,19 @@ impl Rows {
         (self.traffic, self.problems) = (0, 0);
         self.started = Instant::now();
         self.recent.clear();
+        self.last = (0, 0);
+    }
+
+    /// The video is there, or not. Others can still be on their way.
+    fn end(&mut self, good: bool) {
+        self.busy = match good {
+            true => "nothing, the video is there",
+            false => "nothing, it did not work",
+        };
+        // There is no speed any more.
+        self.recent.clear();
+        let (sent, size) = self.last;
+        self.show(sent, size);
     }
 
     pub fn now_and_then(&mut self, sent: u64, size: u64) {
@@ -522,6 +584,7 @@ impl Rows {
 
     pub fn show(&mut self, sent: u64, size: u64) {
         self.shown = Instant::now();
+        self.last = (sent, size);
         self.recent.push_back((self.shown, self.traffic));
         while self.recent.len() > 2 && self.recent[0].0.elapsed() > Duration::from_secs(5) {
             self.recent.pop_front();
@@ -533,7 +596,8 @@ impl Rows {
         if self.told.elapsed() > Duration::from_secs(5) && !worker::active() {
             self.told = self.shown;
             eprintln!(
-                "Upload: {} of {} ({percent:.1}%), {}",
+                "Upload to {}: {} of {} ({percent:.1}%), {}",
+                self.site.name(),
                 size_text(sent),
                 size_text(size),
                 speed.as_deref().unwrap_or("starting")
@@ -578,8 +642,8 @@ impl Rows {
             sent,
             size,
         };
-        worker::tube(&done, &rows);
-        if sent < size {
+        worker::tube(self.site, &done, &rows);
+        if sent < size && self.alone {
             worker::progress(sent, size);
         }
     }

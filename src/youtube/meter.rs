@@ -6,6 +6,7 @@
 
 use super::upload::Feed;
 use crate::details::{self, Group};
+use crate::sites::Site;
 use crate::video::{human_duration, size_text};
 use crate::worker::{self, Sent};
 use std::collections::VecDeque;
@@ -330,7 +331,7 @@ impl Meter {
         let rows = numbers.rows(made, size, whole);
         // The upload does not wait for a window that is slow to read this.
         drop(numbers);
-        worker::tube(&sent, &rows);
+        worker::tube(Site::YouTube, &sent, &rows);
     }
 
     /// Tells how it went, when everything is on YouTube.

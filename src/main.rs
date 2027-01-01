@@ -75,7 +75,7 @@ use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video
 use parts::Split;
 use payload::{Effort, Original, Payload, Restorer, Source, Target as Destination, file_size};
 use sha2::{Digest, Sha256};
-use sites::{Site, Visible};
+use sites::{Site, Sites, To, Visible};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -253,7 +253,7 @@ enum Operation {
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "unlisted",
-            conflicts_with_all = ["add", "preview", "youtube"]
+            conflicts_with_all = ["add", "preview"]
         )]
         odysee: Option<Visible>,
         /// Upload the video to VK Video when it is ready, and give the link.
@@ -267,20 +267,22 @@ enum Operation {
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "unlisted",
-            conflicts_with_all = ["add", "preview", "youtube", "odysee"]
+            conflicts_with_all = ["add", "preview"]
         )]
         vk: Option<Visible>,
         /// Upload the video to Rumble when it is ready, and give the link.
         /// Everybody can see it there, with the name of the file. This turns
         /// on --online and --split rumble. Give your key from Rumble once with
         /// "file2video rumble connect".
-        #[arg(long, conflicts_with_all = ["add", "preview", "youtube", "odysee", "vk"])]
+        #[arg(long, conflicts_with_all = ["add", "preview"])]
         rumble: bool,
         /// Make videos that this website accepts, which you upload yourself.
         /// This turns on --online (not for odysee, which does not compress
-        /// videos) and spreads a large file over several videos.
-        #[arg(long, value_enum, value_name = "WEBSITE", conflicts_with_all = ["add", "preview", "youtube", "odysee", "vk", "rumble"])]
-        site: Option<Site>,
+        /// videos) and spreads a large file over several videos. All options
+        /// for websites work together, and this one also takes a list:
+        /// --site rutube,bilibili.
+        #[arg(long, value_enum, value_name = "WEBSITE", value_delimiter = ',', conflicts_with_all = ["add", "preview"])]
+        site: Vec<Site>,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
         #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
@@ -401,15 +403,16 @@ enum Operation {
     Upload {
         #[arg(required = true, value_name = "VIDEO")]
         videos: Vec<PathBuf>,
-        /// Where they go: youtube, odysee, rumble or vk.
+        /// Where they go: youtube, odysee, rumble or vk. Several at the same
+        /// time with a comma, and each with its own choice who can see them
+        /// when needed: --to youtube,rumble=public.
         #[arg(
             long,
-            value_enum,
             value_name = "WEBSITE",
             default_value = "youtube",
-            hide_possible_values = true
+            value_delimiter = ','
         )]
-        to: Site,
+        to: Vec<To>,
         /// Who can see them. Only YouTube has private videos, and Rumble only
         /// takes public ones.
         #[arg(long, value_enum, value_name = "WHO", default_value_t)]
@@ -616,9 +619,9 @@ struct Encoding {
     block_size: Option<usize>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=60))]
     fps: Option<u8>,
-    /// The website that the video is for, when that is known.
+    /// The websites that the video is for, when those are known.
     #[arg(skip)]
-    site: Option<Site>,
+    sites: Sites,
     /// Use a smaller-output profile (can reduce recovery margin).
     #[arg(long, value_enum)]
     compress: Option<Profile>,
@@ -685,7 +688,7 @@ impl Encoding {
     /// websites may get. `None` when somebody chose a size.
     fn largest(&self, config: &Config) -> Option<usize> {
         let free = self.width.or(config.width).is_none() && self.height.or(config.height).is_none();
-        free.then(|| self.site.map_or(online::LARGEST, |site| site.about().side))
+        free.then(|| self.sites.side())
     }
 
     /// What to optimise for: an explicit flag wins over the config file.
@@ -1368,12 +1371,15 @@ fn encode_online(
             video::human_duration(frames.div_ceil(u64::from(fps)))
         );
     }
-    let site = options.site.unwrap_or(Site::YouTube);
-    let longest = site.about().longest;
+    let sites = match options.sites.is_empty() {
+        true => Site::YouTube.into(),
+        false => options.sites,
+    };
+    let longest = sites.longest();
     if frames.div_ceil(u64::from(fps)) > longest {
         eprintln!(
-            "Warning: {} accepts videos of at most {}. Use --split {site}, or leave out --online if no website has to compress this video: that is far smaller and faster.",
-            site.name(),
+            "Warning: {} accepts videos of at most {}. Use --split {sites}, or leave out --online if no website has to compress this video: that is far smaller and faster.",
+            sites.names(),
             video::human_duration(longest)
         );
     }
@@ -3462,7 +3468,8 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
         // Others first look whether the website destroys the video. That needs
         // nothing for compact ones, which it does.
         Operation::Upload { videos, to, .. } => {
-            to.keeps() || (!to.uploads() && *to != Site::YouTube) || any_direct(videos)?
+            let cannot = |to: &To| !to.site.uploads() && to.site != Site::YouTube;
+            to.iter().all(|to| to.site.keeps()) || to.iter().any(cannot) || any_direct(videos)?
         }
         _ => false,
     })
@@ -3777,15 +3784,14 @@ fn run(mut cli: Cli) -> Result<()> {
             stealth_gaps,
             ..
         } => {
-            let chosen = if youtube.is_some() {
-                Some(Site::YouTube)
-            } else {
-                target(*odysee, *vk, *rumble).map(|to| to.0).or(*site)
-            };
-            if let Some(site) = chosen {
+            let sends = targets(*odysee, *vk, *rumble);
+            let sends = sends.iter().map(|(site, _)| *site);
+            let youtube = youtube.map(|_| Site::YouTube);
+            let chosen: Sites = sends.chain(youtube).chain(site.iter().copied()).collect();
+            if !chosen.is_empty() {
                 // Most websites destroy all others, and all refuse long or
                 // large ones.
-                if !site.keeps() {
+                if !chosen.keeps() {
                     ensure!(
                         stealth_block.is_none()
                             && !*stealth_dense
@@ -3793,16 +3799,19 @@ fn run(mut cli: Cli) -> Result<()> {
                             && settings.chroma != Some(true)
                             && settings.intra != Some(true),
                         "{} compresses every video again, and only --online survives that; leave out --stealth-block, --stealth-dense, --stealth-gaps, --chroma and --intra",
-                        site.name()
+                        chosen
+                            .iter()
+                            .find(|site| !site.keeps())
+                            .map_or("", Site::name)
                     );
                     *online = true;
                 }
-                split.get_or_insert(Split::Site(site));
+                split.get_or_insert(Split::Sites(chosen));
             }
-            settings.site = chosen.or(match split {
-                Some(Split::Site(site)) => Some(*site),
-                _ => None,
-            });
+            settings.sites = match split {
+                Some(Split::Sites(sites)) if chosen.is_empty() => *sites,
+                _ => chosen,
+            };
         }
         Operation::Odysee { action } => {
             return match action {
@@ -3848,54 +3857,70 @@ fn run(mut cli: Cli) -> Result<()> {
 }
 
 /// Where the video goes when it is ready, and who can see it there.
-fn target(odysee: Option<Visible>, vk: Option<Visible>, rumble: bool) -> Option<(Site, Visible)> {
-    let rumble = rumble.then_some((Site::Rumble, Visible::Public));
-    let vk = vk.map(|visible| (Site::Vk, visible));
-    odysee
-        .map(|visible| (Site::Odysee, visible))
-        .or(vk)
-        .or(rumble)
+fn targets(odysee: Option<Visible>, vk: Option<Visible>, rumble: bool) -> Vec<(Site, Visible)> {
+    let all = [
+        (Site::Odysee, odysee),
+        (Site::Rumble, rumble.then_some(Visible::Public)),
+        (Site::Vk, vk),
+    ];
+    let chosen = all.into_iter();
+    chosen
+        .filter_map(|(site, visible)| Some((site, visible?)))
+        .collect()
 }
 
 /// Uploads videos that are ready.
 fn upload(
     tools: &video::Tools,
     videos: &[PathBuf],
-    to: Site,
+    to: &[To],
     privacy: youtube::Privacy,
 ) -> Result<()> {
-    if to != Site::YouTube && to.uploads() {
+    let mut chosen = Sites::default();
+    let (mut youtube, mut others) = (None, Vec::new());
+    for to in to {
+        let (site, privacy) = (to.site, to.privacy.unwrap_or(privacy));
+        ensure!(!chosen.contains(site), "--to has {} twice", site.name());
+        chosen = chosen.set(site, true);
+        if site == Site::YouTube {
+            youtube = Some(privacy);
+            continue;
+        }
+        ensure!(
+            site.uploads(),
+            "file2video cannot upload to {} by itself; do that at {}",
+            site.name(),
+            site.about().page
+        );
         let visible = match privacy {
             youtube::Privacy::Unlisted => Visible::Unlisted,
             youtube::Privacy::Public => Visible::Public,
             youtube::Privacy::Private => bail!(
                 "file2video makes no private videos on {}; choose another --privacy, and use a password",
-                to.name()
+                site.name()
             ),
         };
-        for video in videos {
-            survives(tools, video, to)?;
-        }
-        uploads::upload(to, videos, visible)?;
-        for video in videos {
-            worker::send("done", &[&worker::exact(video)]);
-        }
-        return Ok(());
+        uploads::check_visible(site, visible)?;
+        others.push((site, visible));
     }
-    ensure!(
-        to == Site::YouTube,
-        "file2video cannot upload to {} by itself; do that at {}",
-        to.name(),
-        to.about().page
-    );
     for video in videos {
-        survives(tools, video, to)?;
+        for site in chosen.iter() {
+            survives(tools, video, site)?;
+        }
     }
-    let uploads = youtube::Uploads::start(privacy)?;
-    for video in videos {
-        uploads.upload(video)?;
+    // Nothing goes anywhere before all accounts are there.
+    for &(site, visible) in &others {
+        uploads::check(site, visible)?;
     }
-    uploads.finish()?;
+    let uploads = youtube
+        .map(|privacy| youtube::Uploads::start(privacy, !others.is_empty()))
+        .transpose()?;
+    if let Some(uploads) = &uploads {
+        for video in videos {
+            uploads.upload(video)?;
+        }
+    }
+    uploads::together(uploads, &others, videos)?;
     for video in videos {
         worker::send("done", &[&worker::exact(video)]);
     }
@@ -4078,12 +4103,15 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             site,
             preview,
         } => {
-            let target = target(odysee, vk, rumble);
+            let targets = targets(odysee, vk, rumble);
             // Before work that would be for nothing.
-            if let Some((site, visible)) = target {
+            for &(site, visible) in &targets {
                 uploads::check(site, visible)?;
             }
-            let uploads = youtube.map(youtube::Uploads::start).transpose()?;
+            let others = !targets.is_empty();
+            let uploads = youtube
+                .map(|privacy| youtube::Uploads::start(privacy, others))
+                .transpose()?;
             let stealth = stealth
                 .map(|path| scenery::background(&tools, path))
                 .transpose()?;
@@ -4123,10 +4151,11 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
                         video::size_text(package.size)
                     );
                 }
-                let videos = job.all(source, &output, split, missing, verify, uploads)?;
-                if let Some((site, visible)) = target {
-                    uploads::upload(site, &videos, visible)?;
-                } else if let Some(site) = site {
+                let to = (uploads, &targets[..]);
+                let videos = job.all(source, &output, split, missing, verify, to)?;
+                let sent = targets.iter().map(|(site, _)| *site).collect::<Sites>();
+                let site: Sites = site.into_iter().collect();
+                for site in site.iter().filter(|&site| !sent.contains(site)) {
                     explain_upload(site, &videos);
                 }
             }
@@ -4335,7 +4364,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             videos,
             to,
             privacy,
-        } => upload(&tools, &videos, to, privacy)?,
+        } => upload(&tools, &videos, &to, privacy)?,
         Operation::Drivers
         | Operation::Youtube { .. }
         | Operation::Odysee { .. }
@@ -4428,19 +4457,21 @@ impl Making<'_> {
 
     /// The largest part of a file that may go into one video.
     fn part_size(&self, split: Split) -> Result<u64> {
-        let site = match split {
+        let sites = match split {
             Split::Size(size) => return Ok(size),
-            Split::Site(site) => site,
+            Split::Sites(sites) => sites,
         };
-        let about = site.about();
         ensure!(
-            self.online || site.keeps(),
-            "--split {site} only works with --online; {} destroys the data in other videos",
-            about.name
+            self.online || sites.keeps(),
+            "--split {sites} only works with --online; {} destroys the data in other videos",
+            sites
+                .iter()
+                .find(|site| !site.keeps())
+                .map_or("", Site::name)
         );
         let config = self.ctx.config;
         if !self.online {
-            return Ok((about.largest as f64 / self.growth()) as u64);
+            return Ok((sites.largest() as f64 / self.growth()) as u64);
         }
         let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
         header.check()?;
@@ -4450,7 +4481,7 @@ impl Making<'_> {
         };
         let encoder = !self.settings.online_without_encoder(config, self.tools.gpu);
         let growth = online::growth(self.layer.is_none(), h264, encoder);
-        let room = header.room_on(site, fps, self.settings.largest(config), growth);
+        let room = header.room_on(sites, fps, self.settings.largest(config), growth);
         ensure!(room > 0, "nothing fits in a video with these settings");
         Ok(room)
     }
@@ -4464,7 +4495,7 @@ impl Making<'_> {
         split: Option<Split>,
         missing: Option<parts::Missing>,
         verify: bool,
-        uploads: Option<youtube::Uploads>,
+        (uploads, others): (Option<youtube::Uploads>, &[(Site, Visible)]),
     ) -> Result<Vec<PathBuf>> {
         report::set("input", source.total()?);
         let split = split
@@ -4600,10 +4631,18 @@ impl Making<'_> {
             worker::send("done", &[&worker::exact(&path)]);
             self.tell(source, &path, Some(frames), verify)?;
         }
-        // First, because this can take long, and what is lost is not here.
-        if let Some(uploads) = uploads {
-            uploads.finish()?;
+        let videos = (0..count).map(|index| plan.path(index));
+        let videos: Vec<PathBuf> = videos.filter(|path| path.exists()).collect();
+        // The other websites wait until all videos are there.
+        let complete = lost.is_empty() && gone.is_empty();
+        let others = if complete { others } else { &[] };
+        if !others.is_empty() {
+            worker::check()?;
+            // The same command again would send them to those websites again.
+            plan.finish()?;
         }
+        // First, because this can take long, and what is lost is not here.
+        uploads::together(uploads, others, &videos)?;
         ensure!(
             lost.is_empty(),
             "the other videos are ready, but these were made earlier and are {GONE}: {}. The file cannot be restored without them. Give the same command again with --missing moved when you put them somewhere else, or with --missing again to make them once more",
@@ -4614,10 +4653,10 @@ impl Making<'_> {
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
             gone.join(", ")
         );
-        worker::check()?;
-        let videos = (0..count).map(|index| plan.path(index));
-        let videos = videos.filter(|path| path.exists()).collect();
-        plan.finish()?;
+        if others.is_empty() {
+            worker::check()?;
+            plan.finish()?;
+        }
         Ok(videos)
     }
 
@@ -5103,7 +5142,7 @@ mod tests {
     }
 
     /// The largest part for a website, with these options.
-    fn part(site: Site, online: bool, background: bool, options: &[&str]) -> u64 {
+    fn part(sites: impl Into<Sites>, online: bool, background: bool, options: &[&str]) -> u64 {
         #[derive(Parser)]
         struct Options {
             #[command(flatten)]
@@ -5140,7 +5179,7 @@ mod tests {
                 quiet: true,
             },
         };
-        making.part_size(Split::Site(site)).unwrap()
+        making.part_size(Split::Sites(sites.into())).unwrap()
     }
 
     #[test]
@@ -5160,5 +5199,10 @@ mod tests {
             assert!(part(Site::Bilibili, true, true, options) < most / 28);
         }
         assert!(part(Site::Bilibili, true, false, &preset) < most / 12);
+        // Every website accepts a video for several of them.
+        let all = [Site::YouTube, Site::Odysee, Site::Bilibili, Site::Rutube];
+        let each = all.map(|site| part(site, true, false, &[]));
+        let together: Sites = all.into_iter().collect();
+        assert!(part(together, true, false, &[]) <= *each.iter().min().unwrap());
     }
 }

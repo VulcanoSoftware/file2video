@@ -425,8 +425,8 @@ fn the_window_can_follow_everything() {
         .rfind(|line| line.starts_with("@tube"))
         .unwrap();
     let fields: Vec<&str> = last.split('\t').collect();
-    assert!(fields[1].parse::<u64>().unwrap() > size.parse().unwrap());
-    assert_eq!(fields[2..4], [&size, &size], "{last}");
+    assert!(fields[2].parse::<u64>().unwrap() > size.parse().unwrap());
+    assert_eq!(fields[3..5], [&size, &size], "{last}");
     // One piece came in two parts, and still is one.
     let count = size.parse::<u64>().unwrap().div_ceil(16 << 20);
     let pieces = format!("Pieces\t{count} of {count},");
@@ -525,6 +525,45 @@ fn no_video_is_made_when_the_user_has_to_do_something_first() {
     assert!(server.path("a.mp4").exists());
     server.tube().refuses = None;
     server.succeed(&["upload", "a.mp4"]);
+}
+
+#[test]
+fn another_website_still_gets_what_youtube_refuses() {
+    let server = Server::connected();
+    let data = server.file("data.bin", 300_000);
+    let key = r#"{"key":"0123456789abcdef0123456789abcdef01234567","channel":null}"#;
+    fs::write(server.path("rumble.json"), key).unwrap();
+    let rumble = server::start(|request, _, to| {
+        assert!(request.body.len() > 300_000);
+        let text = r#"{"success":true,"url_monetized":"https://rumble.com/v1abc-a.html"}"#;
+        server::answer(to, "200 OK", "", text);
+        true
+    });
+    let arguments = ["encode", "data.bin", "a.mp4", "--no-password"];
+    let run = || {
+        let _ = fs::remove_file(server.path("a.mp4"));
+        let output = server
+            .command(&[&arguments[..], &["--youtube", "--rumble", "--json"]].concat())
+            .env("FILE2VIDEO_TEST_RUMBLE", rumble.to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(said.contains("https://rumble.com/v1abc-a.html"), "{said}");
+        let json = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.success(), said, json)
+    };
+    // Both at the same time.
+    let (good, said, json) = run();
+    assert!(good && said.contains("a.mp4 is on YouTube"), "{said}");
+    for website in ["youtube", "rumble"] {
+        assert!(json.contains(website), "{json}");
+    }
+    assert!(server.restore(0) == data);
+    // Without a channel the video is still useful.
+    server.tube().refuses = Some(("401 No", "youtubeSignupRequired"));
+    let (good, said, _) = run();
+    assert!(!good && said.contains("no YouTube channel yet"), "{said}");
+    assert!(said.contains("is ready, but is not on YouTube"), "{said}");
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::odysee;
 use crate::online::{self, Header};
 use crate::parts::{self, Split};
 use crate::scenery::SCENES;
-use crate::sites::{Browser, Site, Visible};
+use crate::sites::{Browser, Site, Sites};
 use crate::uploads::Fate;
 use crate::video::{human_duration, size_text};
 use crate::worker::Phase;
@@ -459,7 +459,7 @@ fn swatch(ui: &mut egui::Ui, chosen: &mut Color32, color: Color32, name: &str) {
 fn split_text(split: Option<Split>) -> String {
     match split {
         None => "one video".to_owned(),
-        Some(Split::Site(site)) => format!("videos that {} accepts", site.name()),
+        Some(Split::Sites(sites)) => format!("videos that {} accepts", sites.names()),
         Some(Split::Size(size)) => format!("videos with {} each", size_text(size)),
     }
 }
@@ -562,8 +562,8 @@ fn stage_text(job: &Job) -> (Option<f32>, String) {
 }
 
 /// The title above an upload.
-fn uploading(site: Site) -> String {
-    format!("Uploading to {}", site.name())
+fn uploading(names: impl std::fmt::Display) -> String {
+    format!("Uploading to {names}")
 }
 
 /// The numbers and the graph of a part of a job. When it is `over`, only what
@@ -723,7 +723,7 @@ enum Field {
     /// Who this program is at Google.
     Client,
     /// Videos to send to a website.
-    Upload(Site),
+    Upload,
 }
 
 struct Create {
@@ -740,10 +740,11 @@ struct Create {
     online: bool,
     /// Who can see the video on YouTube, if it goes there.
     upload: Option<Privacy>,
-    /// Another website that the video is for.
-    site: Option<Site>,
-    /// Who can see the video there, if this program uploads it.
-    send: Option<Visible>,
+    /// The other websites that the video is for.
+    others: Sites,
+    /// Those that this program uploads it to, and where everybody can see it.
+    sends: Sites,
+    public: Sites,
     /// Leave some frames without data.
     gaps: bool,
     /// Plays on more devices.
@@ -899,8 +900,9 @@ impl Create {
             unfinished: None,
             verify: false,
             upload: None,
-            site: None,
-            send: None,
+            others: Sites::default(),
+            sends: Sites::default(),
+            public: Sites::default(),
             output: Some(output.to_owned()),
             ..*self
         };
@@ -986,12 +988,13 @@ impl Create {
         }
         if let Some(privacy) = self.upload {
             arguments.push(format!("--youtube={privacy}").into());
-        } else if let Some(site) = self.site {
-            arguments.push(match self.send {
+        }
+        for site in self.others.iter() {
+            arguments.push(match self.sends.contains(site) {
                 // Everybody can see those.
-                Some(_) if site == Site::Rumble => "--rumble".into(),
-                Some(visible) => format!("--{site}={visible}").into(),
-                None => format!("--site={site}").into(),
+                true if site == Site::Rumble => "--rumble".into(),
+                true => format!("--{site}={}", self.visible(site)).into(),
+                false => format!("--site={site}").into(),
             });
         }
         if self.h264 && (self.online || self.style == Style::Stealth) {
@@ -1411,7 +1414,7 @@ struct App {
     task: Task,
     outcome: Option<Outcome>,
     /// The speed of the last job.
-    graphs: Vec<(&'static str, Graph)>,
+    graphs: Vec<(String, Graph)>,
     /// The files from the queue that were handled.
     finished: Vec<Finished>,
     /// The size of what goes into the video that is being made.
@@ -1463,8 +1466,9 @@ impl App {
                 robust: false,
                 online: false,
                 upload: None,
-                site: None,
-                send: None,
+                others: Sites::default(),
+                sends: Sites::default(),
+                public: Sites::default(),
                 gaps: false,
                 h264: false,
                 sound: true,
@@ -1543,7 +1547,7 @@ impl App {
             | Field::PackBackground
             | Field::Video
             | Field::Client
-            | Field::Upload(_) => path.is_file(),
+            | Field::Upload => path.is_file(),
         };
         if !fits {
             self.notice = Some(format!("\"{}\" is not a file.", name_of(&path)));
@@ -1604,7 +1608,7 @@ impl App {
             }
             Field::Folder => self.restore.folder = Some(path),
             Field::Client => self.tube.client = Some(path),
-            Field::Upload(site) => self.send_ready(site, vec![path]),
+            Field::Upload => self.send_ready(self.create.targets(), vec![path]),
         }
     }
 
@@ -1683,7 +1687,7 @@ impl App {
                 .background
                 .as_deref()
                 .or(self.create.background.as_deref()),
-            Field::Upload(_) => self.create.output.as_deref(),
+            Field::Upload => self.create.output.as_deref(),
             Field::Folder | Field::Client => None,
         };
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
@@ -1728,7 +1732,7 @@ impl App {
                     .add_filter("Videos", &VIDEO_EXTENSIONS)
                     .pick_file()
             ),
-            Field::Video | Field::AddVideo | Field::Upload(_) => wait_for!(
+            Field::Video | Field::AddVideo | Field::Upload => wait_for!(
                 dialog
                     .set_title("Choose videos")
                     .add_filter("Videos", &["mp4", "mkv", "webm"])
@@ -1867,7 +1871,9 @@ impl App {
         let nothing = Zeroizing::default();
         let (arguments, password) = match self.tab {
             _ if account.is_some() => match task {
-                Task::ConnectTo(_) => (account, &self.tube.secret),
+                Task::ConnectTo(site) => {
+                    (account, self.tube.secrets.get(&site).unwrap_or(&nothing))
+                }
                 _ => (account, &nothing),
             },
             Tab::Create => {
@@ -1942,7 +1948,7 @@ impl App {
 
     fn create_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
         // A job that was cancelled has no result to show them with.
-        self.uploaded_card(ui);
+        self.uploaded_cards(ui);
         let create = &mut self.create;
         let mut open = None;
         card(ui, "Files to store", |ui| {
@@ -2051,7 +2057,7 @@ impl App {
                 }
             }
             ui.add_enabled(
-                create.place().is_none(),
+                create.places().is_empty(),
                 egui::Checkbox::new(
                     &mut create.online,
                     "Survives YouTube and other sites that compress videos",
@@ -2182,16 +2188,17 @@ impl App {
                 "Check the video afterwards, by reading it back",
             )
             .on_hover_text("After that you can delete the file safely. It takes extra time.");
-            let own = create.site.unwrap_or(Site::YouTube);
-            if matches!(create.split, Some(Split::Site(site)) if site != own || !create.online && !site.keeps())
+            let places = create.places();
+            let limit = (!places.is_empty()).then_some(places);
+            let own = limit.unwrap_or(Site::YouTube.into());
+            if matches!(create.split, Some(Split::Sites(sites)) if sites != own || !create.online && !sites.keeps())
             {
                 create.split = None;
             }
             let before = create.split;
             // A website refuses files that are too large, so there one video is
             // no choice.
-            let limit = create.place();
-            create.split = create.split.or(limit.map(Split::Site));
+            create.split = create.split.or(limit.map(Split::Sites));
             ui.horizontal(|ui| {
                 ui.label("Spread a large file over");
                 egui::ComboBox::from_id_salt("split")
@@ -2203,7 +2210,9 @@ impl App {
                             .is_none()
                             .then_some(None)
                             .into_iter()
-                            .chain((create.online || own.keeps()).then_some(Some(Split::Site(own))))
+                            .chain(
+                                (create.online || own.keeps()).then_some(Some(Split::Sites(own))),
+                            )
                             .chain(sizes.map(|size| Some(Split::Size(size))));
                         for option in options {
                             ui.selectable_value(&mut create.split, option, split_text(option));
@@ -2365,9 +2374,10 @@ impl App {
             });
             return;
         }
-        let connecting = format!("Connecting {}", on_site.name());
-        let disconnecting = format!("Disconnecting {}", on_site.name());
-        let on_site = uploading(on_site);
+        let connecting = format!("Connecting {}", on_site.names());
+        let disconnecting = format!("Disconnecting {}", on_site.names());
+        let several = on_site.iter().count() > 1;
+        let on_site = uploading(on_site.names());
         let mut title = match self.task {
             Task::Create => "Creating your video",
             Task::Restore => "Restoring your file",
@@ -2450,8 +2460,9 @@ impl App {
             match phase {
                 Phase::Make => numbers(ui, job.main(), false),
                 Phase::Check => numbers(ui, job.check(), false),
+                Phase::Upload if several => {}
                 Phase::Upload => {
-                    if let Some(tube) = job.tube() {
+                    for tube in job.tubes().values() {
                         numbers(ui, &tube.work, false);
                     }
                 }
@@ -2489,8 +2500,9 @@ impl App {
             }
         });
         if let Some(job) = &self.job {
-            if let Some(tube) = job.tube().filter(|_| phase != Phase::Upload) {
-                card(ui, &on_site, |ui| {
+            let apart = several || phase != Phase::Upload;
+            for (site, tube) in job.tubes().iter().filter(|_| apart) {
+                card(ui, &uploading(site.name()), |ui| {
                     if let Some(fraction) = tube.fraction {
                         ui.add_space(4.0);
                         ui.add(
@@ -2548,7 +2560,7 @@ impl App {
                 }
             });
         }
-        let there = format!("Your video is on {}", self.uploads_to().name());
+        let there = format!("Your video is on {}", self.uploads_to().names());
         match outcome {
             Outcome::Done { paths, .. } => card(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
@@ -2610,10 +2622,10 @@ impl App {
                 card(ui, "", |ui| {
                     ui.label(RichText::new(title).heading().color(DANGER));
                     ui.label(text);
-                    if let Some((label, page)) = tube::cure(message)
-                        && ui.add(primary(ui, label)).clicked()
-                    {
-                        crate::web::show_page(&page);
+                    for (label, page) in uploads::problems(message).filter_map(tube::cure) {
+                        if ui.add(primary(ui, label)).clicked() {
+                            crate::web::show_page(&page);
+                        }
                     }
                     if !paths.is_empty() {
                         ui.label("These are ready:");
@@ -2637,8 +2649,8 @@ impl App {
         if let Some(Outcome::Done { paths, .. }) = &self.outcome {
             self.yourself_card(ui, paths);
         }
-        self.uploaded_card(ui);
-        self.left_card(ui);
+        self.uploaded_cards(ui);
+        self.left_cards(ui);
         if matches!(self.task, Task::Create | Task::Upload) && self.create.upload.is_some() {
             self.phone_card(ui);
         }
@@ -2819,6 +2831,23 @@ impl App {
 
 /// A title and advice for the errors people run into most.
 fn explain(message: &str) -> (&'static str, String) {
+    let mut all = uploads::problems(message).map(explain_one);
+    let (title, text) = all.next().unwrap_or_default();
+    let rest: Vec<_> = all.collect();
+    if rest.is_empty() {
+        return (title, text);
+    }
+    let all = std::iter::once((title, text)).chain(rest);
+    let all: Vec<String> = all
+        .map(|(title, text)| format!("{title}. {text}"))
+        .collect();
+    (
+        "Your video is ready, but look at more than one website",
+        all.join("\n\n"),
+    )
+}
+
+fn explain_one(message: &str) -> (&'static str, String) {
     if message.contains(crate::PASSWORD_NEEDED) {
         return (
             "This video has a password",
@@ -2868,13 +2897,15 @@ fn explain(message: &str) -> (&'static str, String) {
             Some((reason, Fate::Unknown)) => {
                 return (
                     "Your video is ready, but look whether it is on the website",
-                    format!("The video is safe on your computer. {reason}."),
+                    format!(
+                        "The video is safe on your computer, but may also be on {name}. {reason}."
+                    ),
                 );
             }
             Some((reason, Fate::There)) => {
                 return (
                     "Your video is on the website, but look at it there",
-                    format!("Do not upload it again. {reason}."),
+                    format!("Do not upload it to {name} again. {reason}."),
                 );
             }
             None => {}
@@ -2909,7 +2940,7 @@ fn explain(message: &str) -> (&'static str, String) {
     }
     if let Some((_, reason)) = message.split_once(youtube::NOT_THERE) {
         let (_, reason) = if tube::is_stuck(message) {
-            explain(reason)
+            explain_one(reason)
         } else {
             let reason = reason.trim_start_matches(": ");
             let reason = reason
@@ -2966,8 +2997,8 @@ impl eframe::App for App {
             let field = *field;
             self.dialog = None;
             if let Some(paths) = chosen {
-                if let Field::Upload(site) = field {
-                    self.send_ready(site, paths);
+                if field == Field::Upload {
+                    self.send_ready(self.create.targets(), paths);
                     self.start(Task::Upload, &ctx);
                 } else {
                     self.choose_all(field, paths);
@@ -3095,15 +3126,16 @@ impl eframe::App for App {
                 if self.tab == Tab::Create {
                     self.create.ask_about_lost(ui);
                 }
-                let to = self.create.site.filter(|_| self.create.send.is_some());
-                let to = to.filter(|site| !self.tube.accounts.contains(site));
-                let connect = to.map(|site| format!("Connect {}", site.name()));
-                let first = if let (Some(site), Some(text)) = (to, &connect) {
-                    Some((text.as_str(), Some(Task::ConnectTo(site))))
-                } else {
-                    self.tube.first().filter(|_| self.create.upload.is_some())
+                // One at a time, until every website has an account.
+                let lacking = self.create.targets();
+                let lacking = lacking.iter().find(|&site| !self.tube.has(site));
+                let connect = lacking.map(|site| format!("Connect {}", site.name()));
+                let first = match (lacking, &connect) {
+                    (Some(Site::YouTube), _) => self.tube.first(),
+                    (Some(site), Some(text)) => Some((text.as_str(), Some(Task::ConnectTo(site)))),
+                    _ => None,
                 };
-                let lacks = to.and_then(|site| self.tube.lacks(site));
+                let lacks = lacking.and_then(|site| self.tube.lacks(site));
                 let (label, missing) = match self.tab {
                     Tab::Create => (
                         if let Some((label, _)) = first {
@@ -3154,7 +3186,11 @@ impl eframe::App for App {
                             self.finished.clear();
                             let output = self.create.output.as_ref();
                             let sent = self.task == Task::Upload
-                                && self.tube.links.iter().any(|(path, _)| Some(path) == output);
+                                && self
+                                    .tube
+                                    .links
+                                    .iter()
+                                    .any(|(_, path, _)| Some(path) == output);
                             self.tube.forget();
                             self.shut_down_problem = None;
                             self.facts.forget();
@@ -3240,6 +3276,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::Visible;
     use clap::ValueEnum;
 
     #[cfg(unix)]
@@ -3324,7 +3361,7 @@ mod tests {
                     crate::Cli::try_parse_from(std::iter::once(program).chain(arguments)).unwrap();
                     if online {
                         app.create.upload = Some(Privacy::Private);
-                        app.create.split = Some(Split::Site(Site::YouTube));
+                        app.create.split = Some(Split::Sites(Site::YouTube.into()));
                         let arguments = app.create.arguments(&dir.join("calibration")).unwrap();
                         assert!(arguments.contains(&"--youtube=private".into()));
                         let program = std::iter::once("file2video".into());
@@ -3353,8 +3390,10 @@ mod tests {
         }
         app.tube.setup = Some(0);
         app.tube.client = Some(dir.join("client.json"));
-        app.tube
-            .send(vec![dir.join("game.mp4")], Some(Privacy::Private));
+        app.tube.send(
+            vec![dir.join("game.mp4")],
+            vec![(Site::YouTube, Privacy::Private)],
+        );
         for task in [Task::Connect, Task::Disconnect, Task::Upload] {
             let arguments = app.tube.arguments(task).unwrap();
             let client = arguments.contains(&"--client".into());
@@ -3412,7 +3451,7 @@ mod tests {
         let ctx = egui::Context::default();
         click(&mut app, &ctx, "YouTube");
         assert_eq!(app.create.upload, Some(Privacy::Unlisted));
-        assert!(app.create.online && app.create.split == Some(Split::Site(Site::YouTube)));
+        assert!(app.create.online && app.create.split == Some(Split::Sites(Site::YouTube.into())));
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Set up YouTube");
         app.tube.registered = true;
@@ -3428,9 +3467,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut app = app(temp.path());
         app.dropped(temp.path().join("notes.txt"));
-        app.create.choose_site(Some(Site::Rumble));
+        app.create.choose_sites(Site::Rumble.into());
         assert!(app.create.online);
-        assert_eq!(app.create.split, Some(Split::Site(Site::Rumble)));
+        assert_eq!(app.create.split, Some(Split::Sites(Site::Rumble.into())));
         let calibration = temp.path().join("calibration");
         let has = |app: &App, text: &str| {
             let arguments = app.create.arguments(&calibration).unwrap();
@@ -3456,13 +3495,13 @@ mod tests {
         app.outcome = None;
 
         // Odysee keeps the video, so the smallest kind is good.
-        app.create.choose_site(Some(Site::Odysee));
+        app.create.choose_sites(Site::Odysee.into());
         assert!(!app.create.online);
         assert!(has(&app, "--odysee=unlisted") && !has(&app, "--online"));
         frame(&mut app, &ctx, Vec::new());
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Type your email address at Odysee first");
-        assert_eq!(app.create.split, Some(Split::Site(Site::Odysee)));
+        assert_eq!(app.create.split, Some(Split::Sites(Site::Odysee.into())));
         app.tube.email = "me@example.com ".to_owned();
         assert_eq!(
             app.tube.arguments(Task::ConnectTo(Site::Odysee)).unwrap(),
@@ -3470,12 +3509,12 @@ mod tests {
         );
         app.tube.accounts.insert(Site::Odysee);
         find(&frame(&mut app, &ctx, Vec::new()), "Create video");
-        app.create.send = None;
+        app.create.sends = Sites::default();
         assert!(has(&app, "--site=odysee"));
 
         // A size that somebody chose stays, and YouTube takes over.
-        app.create.split = Some(Split::Site(Site::Odysee));
-        app.create.choose_site(None);
+        app.create.split = Some(Split::Sites(Site::Odysee.into()));
+        app.create.choose_sites(Sites::default());
         assert_eq!(app.create.split, None);
     }
 
@@ -3486,13 +3525,12 @@ mod tests {
         app.dropped(temp.path().join("notes.txt"));
         let ctx = egui::Context::default();
         let sites = Site::value_variants();
-        // Also while another one is chosen, YouTube too.
         for &site in sites {
             click(&mut app, &ctx, site.name());
-            assert_eq!(app.create.place(), Some(site));
+            assert_eq!(app.create.places(), site.into());
             assert_eq!(app.create.upload.is_some(), site == Site::YouTube);
             assert_eq!(app.create.online, !site.keeps());
-            assert_eq!(app.create.split, Some(Split::Site(site)));
+            assert_eq!(app.create.split, Some(Split::Sites(site.into())));
             frame_of(&mut app, &ctx, 3000.0, Vec::new());
             let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
             for other in sites {
@@ -3501,10 +3539,137 @@ mod tests {
             if site.uploads() {
                 find(&shapes, "file2video uploads it when it is ready");
             }
+            click(&mut app, &ctx, site.name());
+            assert!(app.create.places().is_empty() && app.create.targets().is_empty());
+            assert!(!app.create.online && app.create.split.is_none());
         }
-        click(&mut app, &ctx, "No website, only my computer");
-        assert_eq!(app.create.place(), None);
-        assert!(!app.create.online && app.create.split.is_none());
+    }
+
+    #[test]
+    fn one_video_can_go_to_several_websites() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.dropped(temp.path().join("notes.txt"));
+        let ctx = egui::Context::default();
+        for site in [Site::Odysee, Site::YouTube, Site::Rutube, Site::Rumble] {
+            click(&mut app, &ctx, site.name());
+        }
+        let places = app.create.places();
+        assert_eq!(places.names(), "YouTube, Odysee, Rumble and Rutube");
+        // Everybody would see it on Rumble, so somebody has to choose that.
+        assert_eq!(app.create.targets().names(), "YouTube and Odysee");
+        assert!(app.create.online && app.create.split == Some(Split::Sites(places)));
+        app.create.public = Site::Odysee.into();
+        let arguments = app.create.arguments(&temp.path().join("none")).unwrap();
+        for argument in [
+            "--youtube=unlisted",
+            "--odysee=public",
+            "--site=rumble",
+            "--site=rutube",
+            "youtube,odysee,rumble,rutube",
+        ] {
+            assert!(arguments.contains(&argument.into()), "{argument}");
+        }
+        let program = std::iter::once("file2video".into());
+        <crate::Cli as clap::Parser>::try_parse_from(program.chain(arguments)).unwrap();
+        // One account after the other.
+        app.tube.registered = true;
+        let shows = |app: &mut App, text: &str| {
+            frame_of(app, &ctx, 3000.0, Vec::new());
+            find(&frame_of(app, &ctx, 3000.0, Vec::new()), text);
+        };
+        shows(&mut app, "Connect YouTube");
+        app.tube.connected = true;
+        shows(&mut app, "Type your email address at Odysee first");
+        app.tube.accounts.insert(Site::Odysee);
+        shows(&mut app, "Create video");
+        shows(&mut app, "That one goes to YouTube and Odysee.");
+        app.choose(Field::Upload, temp.path().join("game.mp4"));
+        assert_eq!(
+            app.tube.arguments(Task::Upload).unwrap()[1],
+            "--to=youtube=unlisted,odysee=public"
+        );
+        // What somebody chose for one website stays when another one goes.
+        click(&mut app, &ctx, "YouTube");
+        assert_eq!(app.create.visible(Site::Odysee), Visible::Public);
+        assert!(app.create.online);
+        click(&mut app, &ctx, "Rumble");
+        click(&mut app, &ctx, "Rutube");
+        assert!(!app.create.online);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_website_that_fails_says_nothing_about_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = with_worker(temp.path(), "exit 1", &[]);
+        let [a, b] = ["a.mp4", "b.mp4"].map(|name| temp.path().join(name));
+        for site in [Site::Odysee, Site::Vk] {
+            app.tube.accounts.insert(site);
+        }
+        app.tube.connected = true;
+        let to = [Site::YouTube, Site::Odysee, Site::Vk];
+        app.send_ready(to.into_iter().collect(), vec![a.clone(), b.clone()]);
+        app.task = Task::Upload;
+        // These are everywhere, except for one website each.
+        app.tube.links = vec![
+            (
+                Site::YouTube,
+                a.clone(),
+                "https://youtu.be/abcdefghijk".into(),
+            ),
+            (
+                Site::YouTube,
+                b.clone(),
+                "https://youtu.be/bbcdefghijk".into(),
+            ),
+            (
+                Site::Odysee,
+                a.clone(),
+                "https://odysee.com/@me:1/a:1".into(),
+            ),
+        ];
+        let problem = |path: &Path, name: &str, why: &str| {
+            let path = path.display();
+            format!("{path} is ready, but is not on {name}: {why}. Upload it later with x")
+        };
+        let message = [
+            problem(&b, "Odysee", odysee::NO_CHANNEL),
+            problem(&a, "VK Video", "too short"),
+        ]
+        .join(". Another website: ");
+        let failed = Outcome::Failed {
+            message,
+            log: String::new(),
+            paths: Vec::new(),
+            details: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        let mut job = Job::start(&app.program, &[], None, &ctx).unwrap();
+        app.heard(&mut job, &failed);
+        assert!(app.tube.left(Site::YouTube).is_empty());
+        assert_eq!(app.tube.left(Site::Odysee), std::slice::from_ref(&b));
+        assert_eq!(app.tube.left(Site::Vk), [a, b]);
+        app.outcome = Some(failed);
+        frame_of(&mut app, &ctx, 3000.0, Vec::new());
+        let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
+        for text in [
+            "On YouTube",
+            "On Odysee",
+            "Not on Odysee yet",
+            "Not on VK Video yet",
+            "Make a channel",
+        ] {
+            find(&shapes, text);
+        }
+        let Some(Outcome::Failed { message, .. }) = &app.outcome else {
+            unreachable!()
+        };
+        let (_, text) = explain(message);
+        assert!(
+            text.contains("Odysee") && text.contains("too short"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3513,13 +3678,13 @@ mod tests {
         let mut app = app(temp.path());
         let ctx = egui::Context::default();
         for (site, to) in [
-            (Site::YouTube, "--privacy=unlisted"),
-            (Site::Odysee, "--to=odysee"),
-            (Site::Vk, "--to=vk"),
-            (Site::Rumble, "--to=rumble"),
+            (Site::YouTube, "--to=youtube=unlisted"),
+            (Site::Odysee, "--to=odysee=unlisted"),
+            (Site::Vk, "--to=vk=unlisted"),
+            (Site::Rumble, "--to=rumble=public"),
         ] {
-            app.create.choose_site(Some(site));
-            app.create.send = app.create.site.map(|_| Visible::Unlisted);
+            app.create.choose_sites(site.into());
+            app.create.sends = app.create.others;
             match site {
                 Site::YouTube => app.tube.connected = true,
                 site => assert!(app.tube.accounts.insert(site)),
@@ -3527,7 +3692,7 @@ mod tests {
             frame_of(&mut app, &ctx, 3000.0, Vec::new());
             let shapes = frame_of(&mut app, &ctx, 3000.0, Vec::new());
             find(&shapes, places::READY);
-            app.send_ready(site, vec!["a.mp4".into()]);
+            app.send_ready(site.into(), vec!["a.mp4".into()]);
             assert_eq!(app.tube.arguments(Task::Upload).unwrap()[1], to);
         }
         frame_of(&mut app, &ctx, 3000.0, Vec::new());
@@ -3552,12 +3717,14 @@ mod tests {
             frame_of(app, &ctx, 3000.0, Vec::new());
             find(&frame_of(app, &ctx, 3000.0, Vec::new()), text);
         };
-        app.create.choose_site(Some(Site::Vk));
+        app.create.choose_sites(Site::Vk.into());
         assert!(has(&app, "--vk=unlisted") && has(&app, "--online"));
         shows(&mut app, "Type the number of your VK app first");
         app.tube.app = "51234567".to_owned();
         shows(&mut app, "Paste the address of the page of VK first");
-        app.tube.secret = Zeroizing::new("secret".to_owned());
+        app.tube
+            .secrets
+            .insert(Site::Vk, Zeroizing::new("secret".to_owned()));
         shows(&mut app, "Connect VK Video");
         // The secret is not in the list of programs that everybody can see.
         assert_eq!(
@@ -3568,21 +3735,19 @@ mod tests {
         shows(&mut app, "Create video");
 
         // Everybody can see videos on Rumble, so it does not go by itself.
-        app.create.choose_site(Some(Site::Rumble));
-        assert!(app.create.send.is_none() && has(&app, "--site=rumble"));
-        app.create.send = Some(Visible::Unlisted);
-        app.tube.secret = Zeroizing::default();
+        app.create.choose_sites(Site::Rumble.into());
+        assert!(app.create.targets().is_empty() && has(&app, "--site=rumble"));
+        app.create.sends = Site::Rumble.into();
         shows(
             &mut app,
             "Everybody can see the video there, with the name of the file.",
         );
         assert!(has(&app, "--rumble"));
         shows(&mut app, "Paste your key from Rumble first");
-        app.tube
-            .send_to(Site::Rumble, vec!["a.mp4".into()], app.create.send);
+        app.send_ready(Site::Rumble.into(), vec!["a.mp4".into()]);
         assert_eq!(
-            app.tube.arguments(Task::Upload).unwrap()[1..3],
-            ["--to=rumble", "--privacy=public"]
+            app.tube.arguments(Task::Upload).unwrap()[1],
+            "--to=rumble=public"
         );
     }
 
@@ -3593,7 +3758,9 @@ mod tests {
         let seen = temp.path().join("seen");
         let script = format!("echo \"$password $*\" > '{}'", seen.display());
         let mut app = with_worker(temp.path(), &script, &[]);
-        app.tube.secret = Zeroizing::new("very-secret".to_owned());
+        app.tube
+            .secrets
+            .insert(Site::Rumble, Zeroizing::new("very-secret".to_owned()));
         let ctx = egui::Context::default();
         app.start(Task::ConnectTo(Site::Rumble), &ctx);
         frames_until(&mut app, &ctx, |app| app.job.is_none());
@@ -3636,14 +3803,17 @@ mod tests {
         );
         let mut app = with_worker(temp.path(), &script, &[]);
         app.tube.accounts.insert(Site::Odysee);
-        app.create.choose_site(Some(Site::Odysee));
-        app.create.send = Some(Visible::Public);
-        app.tube
-            .send_to(Site::Odysee, vec![video.clone()], app.create.send);
+        app.create.choose_sites(Site::Odysee.into());
+        app.create.public = Site::Odysee.into();
+        app.send_ready(Site::Odysee.into(), vec![video.clone()]);
         let ctx = egui::Context::default();
         app.start(Task::Upload, &ctx);
         frames_until(&mut app, &ctx, |app| app.job.is_none());
-        assert_eq!(app.tube.left(), std::slice::from_ref(&video));
+        assert_eq!(app.tube.left(Site::Odysee), std::slice::from_ref(&video));
+        // The links of another website say nothing about this one.
+        let link = "https://youtu.be/abcdefghijk".to_owned();
+        app.tube.links = vec![(Site::YouTube, video.clone(), link)];
+        assert_eq!(app.tube.left(Site::Odysee), std::slice::from_ref(&video));
         frame(&mut app, &ctx, Vec::new());
         find(
             &frame(&mut app, &ctx, Vec::new()),
@@ -3651,7 +3821,7 @@ mod tests {
         );
         find(&frame(&mut app, &ctx, Vec::new()), "Upload to Odysee");
         let arguments = app.tube.arguments(Task::Upload).unwrap();
-        assert_eq!(arguments[1..3], ["--to=odysee", "--privacy=public"]);
+        assert_eq!(arguments[1], "--to=odysee=public");
         for (problem, button) in [
             (odysee::NO_CHANNEL, "Make a channel"),
             (odysee::NO_ACCOUNT, "Make an account"),
@@ -3677,13 +3847,17 @@ mod tests {
             "read -r wait; exit 1".to_owned(),
         ] {
             let script = format!(
-                "printf '@there\\t%s\\n@progress\\t1\\t9\\n' '{}' >&2\n{end}",
+                "printf '@there\\todysee\\t%s\\n@progress\\t1\\t9\\n' '{}' >&2\n{end}",
                 there.display()
             );
             let mut app = with_worker(temp.path(), &script, &[]);
             app.tube.accounts.insert(Site::Odysee);
-            app.tube.left = [&videos[..], std::slice::from_ref(&there)].concat();
-            app.tube.send_to(Site::Odysee, app.tube.left.clone(), None);
+            let all = [&videos[..], std::slice::from_ref(&there)].concat();
+            app.tube.left = all
+                .iter()
+                .map(|path| (Site::Odysee, path.clone()))
+                .collect();
+            app.send_ready(Site::Odysee.into(), all);
             app.start(Task::Upload, &ctx);
             if end.starts_with("read") {
                 frames_until(&mut app, &ctx, |app| {
@@ -3692,7 +3866,7 @@ mod tests {
                 app.job.as_mut().unwrap().cancel();
             }
             frames_until(&mut app, &ctx, |app| app.job.is_none());
-            assert_eq!(app.tube.left(), videos);
+            assert_eq!(app.tube.left(Site::Odysee), videos);
         }
     }
 
@@ -3701,13 +3875,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut app = app(temp.path());
         app.dropped(temp.path().join("notes.txt"));
-        app.create.choose_site(Some(Site::Rumble));
-        app.create.send = Some(Visible::Public);
+        app.create.choose_sites(Site::Rumble.into());
+        app.create.sends = Site::Rumble.into();
         // The key stopped working after the video was made.
         let video = temp.path().join("notes.mp4");
         app.task = Task::Upload;
-        app.tube.to = Site::Rumble;
-        app.tube.left.push(video.clone());
+        app.tube.left.push((Site::Rumble, video.clone()));
         let failed = |message: &str| Outcome::Failed {
             message: message.to_owned(),
             log: String::new(),
@@ -3740,7 +3913,7 @@ mod tests {
         app.task = Task::ConnectTo(Site::Rumble);
         app.tube.accounts.insert(Site::Rumble);
         shows(&mut app, "Upload to Rumble");
-        assert_eq!(app.tube.left(), [video]);
+        assert_eq!(app.tube.left(Site::Rumble), [video]);
     }
 
     #[test]
@@ -3748,12 +3921,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut app = app(temp.path());
         app.dropped(temp.path().join("notes.txt"));
-        app.create.choose_site(Some(Site::Rumble));
+        app.create.choose_sites(Site::Rumble.into());
         app.create.split = None;
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, Vec::new());
-        assert_eq!(app.create.split, Some(Split::Site(Site::Rumble)));
-        app.create.choose_site(None);
+        assert_eq!(app.create.split, Some(Split::Sites(Site::Rumble.into())));
+        app.create.choose_sites(Sites::default());
         frame(&mut app, &ctx, Vec::new());
         assert_eq!(app.create.split, None);
     }
@@ -3873,16 +4046,19 @@ mod tests {
         let shapes = frame(&mut app, &ctx, Vec::new());
         find(&shapes, "Your video is ready, but not on YouTube yet");
         find(&shapes, "Make a channel");
-        let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\tVIDEO\\thttps://youtu.be/a\\n@done\\tVIDEO\\n' >&2";
+        let script = "#!/bin/sh\necho \"$@\" > asked\nprintf '@link\\tyoutube\\tVIDEO\\thttps://youtu.be/a\\n@done\\tVIDEO\\n' >&2";
         let script = script.replace("VIDEO", &video);
         let script = script.replace("asked", &dir.join("asked").display().to_string());
         crate::common::make_script(&app.program, script);
         click(&mut app, &ctx, "Upload to YouTube");
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         let asked = fs::read_to_string(dir.join("asked")).unwrap();
-        assert_eq!(asked.trim(), format!("upload --privacy=unlisted {video}"));
+        assert_eq!(
+            asked.trim(),
+            format!("upload --to=youtube=unlisted {video}")
+        );
         assert!(matches!(app.outcome, Some(Outcome::Done { .. })));
-        assert!(app.tube.left().is_empty());
+        assert!(app.tube.left(Site::YouTube).is_empty());
         // The second file still has to be made.
         click(&mut app, &ctx, "Back");
         assert_eq!(app.create.input, Some(dir.join("1.txt")));
@@ -4502,7 +4678,7 @@ esac"#;
     fn a_link_that_comes_after_a_cancel_is_not_lost() {
         let worker = r#"case "$2" in
 *0.txt) printf '@progress\t1\t9\n' >&2; read -r wait;;
-*1.txt) read -r wait; sleep 0.5; printf '@link\t/b.mp4\thttps://youtu.be/abcdefghijk\n' >&2;;
+*1.txt) read -r wait; sleep 0.5; printf '@link\tyoutube\t/b.mp4\thttps://youtu.be/abcdefghijk\n' >&2;;
 esac
 exit 1"#;
         let temp = tempfile::tempdir().unwrap();
@@ -4523,14 +4699,15 @@ exit 1"#;
     fn the_window_says_what_it_is_busy_with() {
         // Every step waits until the window showed the one before.
         let worker = r#"step() { while [ ! -e "$1" ]; do sleep 0.01; done; }
-printf '@phase\tmake\n@live\tFrames\t1 of 9\tSpeed now\t5 fps\n@tube\t9\t5\t10\tPieces\t1 of 2\n' >&2
+printf '@phase\tmake\n@live\tFrames\t1 of 9\tSpeed now\t5 fps\n@tube\tyoutube\t9\t5\t10\tPieces\t1 of 2\n' >&2
 step a; printf '@phase\tcheck\n@live\tFrames\t2 of 9\n' >&2
 step b; printf '@item\t2\t2\t/b.mp4\n@phase\tmake\n@live\tFrames\t3 of 9\n' >&2
-step c; printf '@phase\tcheck\n@live\tFrames\t4 of 9\n@phase\tupload\n@tube\t9\t7\t10\tPieces\t2 of 2\n' >&2
+step c; printf '@phase\tcheck\n@live\tFrames\t4 of 9\n@phase\tupload\n@tube\tyoutube\t9\t7\t10\tPieces\t2 of 2\n' >&2
 read -r wait; exit 1"#;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut app = with_worker(dir, &format!("cd '{}'\n{worker}", dir.display()), &[10]);
+        app.create.choose_sites(Site::YouTube.into());
         let ctx = egui::Context::default();
         app.start(Task::Create, &ctx);
         let shows = |app: &mut App, there: &[&str], gone: &[&str]| {
@@ -4577,18 +4754,18 @@ read -r wait; exit 1"#;
         let mut app = with_worker(temp.path(), &script, &[]);
         app.tube.connected = true;
         let video = temp.path().join("a.mp4");
-        app.tube.send(vec![video.clone()], None);
+        app.send_ready(Site::YouTube.into(), vec![video.clone()]);
         let ctx = egui::Context::default();
         app.start(Task::Upload, &ctx);
         frames_until(&mut app, &ctx, |app| app.job.is_none());
         assert!(!app.tube.connected);
-        assert_eq!(app.tube.left(), [video]);
+        assert_eq!(app.tube.left(Site::YouTube), [video]);
     }
 
     #[cfg(unix)]
     #[test]
     fn links_stay_after_a_cancel_and_a_lost_permission_can_come_back() {
-        let worker = r#"printf '@link\t/a.part1of2.mp4\thttps://youtu.be/abcdefghijk\n@progress\t1\t9\n' >&2
+        let worker = r#"printf '@link\tyoutube\t/a.part1of2.mp4\thttps://youtu.be/abcdefghijk\n@progress\t1\t9\n' >&2
 read -r wait; exit 1"#;
         let temp = tempfile::tempdir().unwrap();
         let mut app = with_worker(temp.path(), worker, &[10]);

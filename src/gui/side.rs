@@ -265,7 +265,7 @@ impl App {
     }
 
     pub fn show_sides(&self, ui: &mut egui::Ui) {
-        let on_site = super::uploading(self.uploads_to());
+        let on_site = super::uploading(self.uploads_to().names());
         if self.sides.is_empty() {
             return;
         }
@@ -298,8 +298,8 @@ impl App {
                             Phase::Upload => (side.job.main(), true),
                         };
                         numbers(ui, work, over);
-                        if let Some(tube) = side.job.tube() {
-                            ui.strong(&on_site);
+                        for (site, tube) in side.job.tubes() {
+                            ui.strong(super::uploading(site.name()));
                             numbers(ui, &tube.work, false);
                         }
                     });

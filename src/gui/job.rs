@@ -3,9 +3,12 @@
 
 use super::graph::Graph;
 use crate::look::Match;
+use crate::sites::Site;
 use crate::worker;
 use crate::worker::{Phase, Sent, unescape};
+use clap::ValueEnum;
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -50,7 +53,7 @@ pub struct Work {
     pub graph: Graph,
 }
 
-/// The upload that runs next to the rest.
+/// An upload, which can run next to the rest.
 #[derive(Default)]
 pub struct Tube {
     pub work: Work,
@@ -82,13 +85,13 @@ enum Event {
     /// A video of an earlier job is ready, but not here any more.
     Moved,
     /// A video is on YouTube, with this link.
-    Link(PathBuf, String),
+    Link(Site, PathBuf, String),
     /// A video is on a website, which gave no link.
-    There(PathBuf),
+    There(Site, PathBuf),
     /// Something else starts.
     Phase(Phase),
     /// How far the upload is, with its numbers.
-    Tube(Sent, Rows),
+    Tube(Site, Sent, Rows),
     /// A page that somebody has to visit.
     Page(String),
     /// Where the files of a video are for now.
@@ -132,12 +135,13 @@ fn parse(line: &str) -> Event {
             "live" => Event::Live(rows(fields)?),
             "phase" => Event::Phase(Phase::named(fields.next()?)?),
             "tube" => {
+                let site = site(fields.next()?)?;
                 let sent = Sent {
                     traffic: fields.next()?.parse().ok()?,
                     sent: fields.next()?.parse().ok()?,
                     size: fields.next()?.parse().ok()?,
                 };
-                Event::Tube(sent, rows(fields)?)
+                Event::Tube(site, sent, rows(fields)?)
             }
             "bytes" => Event::Bytes(fields.next()?.parse().ok()?),
             "step" => Event::Step(unescape(fields.next()?)),
@@ -168,10 +172,14 @@ fn parse(line: &str) -> Event {
             }),
             "open" => Event::Open(worker::path(&unescape(fields.next()?))),
             "link" => Event::Link(
+                site(fields.next()?)?,
                 worker::path(&unescape(fields.next()?)),
                 unescape(fields.next()?),
             ),
-            "there" => Event::There(worker::path(&unescape(fields.next()?))),
+            "there" => Event::There(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
             "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
             "done" => Event::Done(worker::path(&unescape(fields.next()?))),
@@ -179,6 +187,10 @@ fn parse(line: &str) -> Event {
         })
     };
     known().unwrap_or_else(|| Event::Log(line.to_owned()))
+}
+
+fn site(text: &str) -> Option<Site> {
+    Site::from_str(text, false).ok()
 }
 
 pub enum Stage {
@@ -247,9 +259,9 @@ pub struct Job {
     /// Somebody saw it.
     shown: bool,
     done: Vec<PathBuf>,
-    links: Vec<(PathBuf, String)>,
+    links: Vec<(Site, PathBuf, String)>,
     /// Videos that are on a website without a link.
-    there: Vec<PathBuf>,
+    there: Vec<(Site, PathBuf)>,
     page: Option<String>,
     moved: bool,
     details: Details,
@@ -258,7 +270,7 @@ pub struct Job {
     main: Work,
     /// Reading the new video back.
     check: Work,
-    tube: Option<Tube>,
+    tubes: BTreeMap<Site, Tube>,
     files: Vec<(String, u64)>,
     single: Option<(String, u64)>,
     found: Vec<Match>,
@@ -366,7 +378,7 @@ impl Job {
             phase: Phase::Make,
             main: Work::default(),
             check: Work::default(),
-            tube: None,
+            tubes: BTreeMap::new(),
             files: Vec::new(),
             single: None,
             found: Vec::new(),
@@ -409,9 +421,9 @@ impl Job {
         &self.check
     }
 
-    /// The upload to YouTube, if there is one.
-    pub fn tube(&self) -> Option<&Tube> {
-        self.tube.as_ref()
+    /// The uploads that are busy or ready.
+    pub fn tubes(&self) -> &BTreeMap<Site, Tube> {
+        &self.tubes
     }
 
     /// The numbers of what is busy now; the upload has its own.
@@ -432,12 +444,12 @@ impl Job {
         std::mem::take(&mut self.found)
     }
 
-    /// The videos that are on YouTube.
-    pub fn take_there(&mut self) -> Vec<PathBuf> {
+    /// The videos that are on a website.
+    pub fn take_there(&mut self) -> Vec<(Site, PathBuf)> {
         std::mem::take(&mut self.there)
     }
 
-    pub fn take_links(&mut self) -> Vec<(PathBuf, String)> {
+    pub fn take_links(&mut self) -> Vec<(Site, PathBuf, String)> {
         std::mem::take(&mut self.links)
     }
 
@@ -459,17 +471,23 @@ impl Job {
     }
 
     /// The speed graphs of everything that this job did, with a title.
-    pub fn take_graphs(&mut self) -> Vec<(&'static str, Graph)> {
-        let tube = self.tube.take().unwrap_or_default();
+    pub fn take_graphs(&mut self) -> Vec<(String, Graph)> {
+        let tubes = std::mem::take(&mut self.tubes).into_iter();
+        let tubes = tubes.map(|(site, tube)| {
+            let title = format!("Speed of the upload to {}", site.name());
+            (title, tube.work.graph)
+        });
         let all = [
-            ("Speed", std::mem::take(&mut self.main.graph)),
+            ("Speed".to_owned(), std::mem::take(&mut self.main.graph)),
             (
-                "Speed of reading it back",
+                "Speed of reading it back".to_owned(),
                 std::mem::take(&mut self.check.graph),
             ),
-            ("Speed of the upload to YouTube", tube.work.graph),
         ];
-        let ready = all.into_iter().filter(|(_, graph)| graph.is_ready());
+        let ready = all
+            .into_iter()
+            .chain(tubes)
+            .filter(|(_, graph)| graph.is_ready());
         ready.collect()
     }
 
@@ -546,11 +564,11 @@ impl Job {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
                 Event::Moved => self.moved = true,
-                Event::Link(path, link) => self.links.push((path, link)),
-                Event::There(path) => self.there.push(path),
-                Event::Tube(sent, rows) => {
+                Event::Link(site, path, link) => self.links.push((site, path, link)),
+                Event::There(site, path) => self.there.push((site, path)),
+                Event::Tube(site, sent, rows) => {
                     let at = self.running().as_secs_f64();
-                    let tube = self.tube.get_or_insert_with(|| {
+                    let tube = self.tubes.entry(site).or_insert_with(|| {
                         let mut tube = Tube::default();
                         tube.work.graph.resume(at);
                         tube
@@ -728,6 +746,7 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::{Detail, Event, Frames, Item, Phase, Question, Sent, parse, understand};
+    use crate::sites::Site;
     use std::path::PathBuf;
 
     #[test]
@@ -793,13 +812,18 @@ mod tests {
         );
         assert_eq!(parse("@moved\t/tmp/my video.mp4"), Event::Moved);
         assert_eq!(
-            parse("@link\t/tmp/a.mp4\thttps://youtu.be/x"),
-            Event::Link("/tmp/a.mp4".into(), "https://youtu.be/x".into())
+            parse("@link\todysee\t/tmp/a.mp4\thttps://youtu.be/x"),
+            Event::Link(
+                Site::Odysee,
+                "/tmp/a.mp4".into(),
+                "https://youtu.be/x".into()
+            )
         );
         assert_eq!(parse("@phase\tcheck"), Event::Phase(Phase::Check));
         assert_eq!(
-            parse("@tube\t9\t7\t0\tSent\t7 bytes"),
+            parse("@tube\tvk\t9\t7\t0\tSent\t7 bytes"),
             Event::Tube(
+                Site::Vk,
                 Sent {
                     traffic: 9,
                     sent: 7,

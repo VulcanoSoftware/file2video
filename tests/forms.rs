@@ -103,6 +103,7 @@ impl Server {
     /// Restores what arrived.
     fn restores(&self, video: usize) {
         fs::write(self.path("arrived.mp4"), &self.site().videos[video]).unwrap();
+        let _ = fs::remove_file(self.path("back.bin"));
         self.run(true, &["decode", "arrived.mp4", "back.bin"], "");
         let (back, right) = (self.path("back.bin"), self.path("my secret.bin"));
         assert!(fs::read(back).unwrap() == fs::read(right).unwrap());
@@ -305,7 +306,7 @@ fn a_link_that_came_just_in_time_is_not_lost() {
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
         assert!(
-            said.contains(&format!("@link\tmy secret.mp4\t{link}\n")),
+            said.contains(&format!("@link\t{site}\tmy secret.mp4\t{link}\n")),
             "{said}"
         );
         assert!(said.contains("cancelled"), "{said}");
@@ -379,6 +380,50 @@ fn a_video_goes_to_rumble_and_comes_back() {
     let said = server.run(false, &["upload", "--to", "rumble", "my secret.mp4"], "");
     assert!(said.contains("everybody can see"), "{said}");
     assert_eq!(server.site().videos.len(), 1);
+}
+
+#[test]
+fn a_video_goes_to_several_websites_at_once() {
+    let server = Server::start();
+    let said = server.encode(true, &["--vk=public", "--rumble", "--site", "rutube,vk"]);
+    let links = [
+        "https://rumble.com/v1abc-my-secret.html",
+        "https://vkvideo.ru/video-5_77",
+    ];
+    for link in links {
+        assert!(said.contains(link), "{said}");
+    }
+    // Only Rutube is left for the user.
+    assert!(said.contains("Upload to Rutube: "), "{said}");
+    assert!(!said.contains("Upload to VK Video: "), "{said}");
+    assert_eq!(server.site().videos.len(), 2);
+    server.restores(0);
+    server.restores(1);
+
+    // One that refuses does not stop the other.
+    server.site().refuses = Some(("video.save", 204));
+    let both = ["upload", "--to", "vk,rumble=public", "my secret.mp4"];
+    let said = server.run(false, &both, "");
+    assert!(said.contains(links[0]), "{said}");
+    assert!(said.contains("is ready, but is not on VK Video"), "{said}");
+    assert!(!said.contains("is not on Rumble"), "{said}");
+    assert_eq!(server.site().videos.len(), 3);
+
+    // With both, each has its own problem.
+    server.site().answers = vec![Reply::Text("403 No", "")];
+    let said = server.run(false, &both, "");
+    for name in ["VK Video", "Rumble"] {
+        assert!(said.contains(&format!("is ready, but is not on {name}")));
+    }
+
+    // Nothing starts when one of the accounts is missing, or is given twice.
+    let asked = server.site().videos.len();
+    server.run(false, &["upload", "--to", "vk,vk", "my secret.mp4"], "");
+    server.site().refuses = None;
+    server.run(true, &["rumble", "disconnect"], "");
+    let said = server.run(false, &both, "");
+    assert!(said.contains("not connected to Rumble"), "{said}");
+    assert_eq!(server.site().videos.len(), asked);
 }
 
 #[test]

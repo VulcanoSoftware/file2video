@@ -2,12 +2,11 @@
 //! other than YouTube.
 
 use super::tube::Tube;
-use super::{App, Create, DANGER, Field, SUCCESS, Task, card, choices, hint, name_of, primary};
+use super::{App, Create, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
 use crate::parts::Split;
-use crate::sites::{Browser, Link, Site, Visible};
+use crate::sites::{Browser, Link, Site, Sites, Visible};
 use crate::video::size_text;
 use crate::web::show_page;
-use crate::youtube::Privacy;
 use crate::{odysee, rumble, vk};
 use clap::ValueEnum;
 use eframe::egui::{self, RichText};
@@ -17,128 +16,160 @@ use std::path::PathBuf;
 pub const READY: &str = "Upload a video that is ready...";
 
 impl Create {
-    /// The website that the video is for.
-    pub fn place(&self) -> Option<Site> {
-        self.upload.map(|_| Site::YouTube).or(self.site)
+    /// All websites that the video is for.
+    pub fn places(&self) -> Sites {
+        self.others.set(Site::YouTube, self.upload.is_some())
     }
 
-    /// Chooses the website that the video is for, with what that needs.
-    pub fn choose_site(&mut self, site: Option<Site>) {
-        if self.place() == site {
+    /// Those that this program uploads it to.
+    pub fn targets(&self) -> Sites {
+        self.sends.set(Site::YouTube, self.upload.is_some())
+    }
+
+    /// Who can see the video on a website other than YouTube.
+    pub fn visible(&self, site: Site) -> Visible {
+        // A program can do nothing else on Rumble.
+        match site == Site::Rumble || self.public.contains(site) {
+            true => Visible::Public,
+            false => Visible::Unlisted,
+        }
+    }
+
+    /// Chooses the websites that the video is for, with what those need.
+    pub fn choose_sites(&mut self, sites: Sites) {
+        let before = self.places();
+        if before == sites {
             return;
         }
         // YouTube gets the video while it is being made.
-        self.upload = (site == Some(Site::YouTube)).then(Privacy::default);
-        self.site = site.filter(|&site| site != Site::YouTube);
-        // Everybody can see what this program puts on Rumble, so somebody has to
-        // choose that.
-        let sends = site.is_some_and(|site| site.uploads() && site != Site::Rumble);
-        self.send = sends.then(Visible::default);
-        self.online = site.is_some_and(|site| !site.keeps());
+        let youtube = sites.contains(Site::YouTube);
+        self.upload = youtube.then(|| self.upload.unwrap_or_default());
+        self.others = sites.set(Site::YouTube, false);
+        let others = || self.others.iter();
+        let stays = |chosen: Sites| others().filter(move |&site| chosen.contains(site));
+        // Everybody can see what this program puts on Rumble, so somebody has
+        // to choose that.
+        let new = others()
+            .filter(|&site| !before.contains(site) && site.uploads() && site != Site::Rumble);
+        let (sends, public) = (
+            new.chain(stays(self.sends)).collect(),
+            stays(self.public).collect(),
+        );
+        (self.sends, self.public) = (sends, public);
+        self.online = !sites.keeps();
         // Sizes that somebody chose stay.
         if !matches!(self.split, Some(Split::Size(_))) {
-            self.split = site.map(Split::Site);
+            self.split = (!sites.is_empty()).then_some(Split::Sites(sites));
             self.find_output();
         }
     }
 }
 
 impl App {
-    /// The website that the videos of this job go to by themselves.
-    pub fn uploads_to(&self) -> Site {
+    /// The websites that the videos of this job go to by themselves.
+    pub fn uploads_to(&self) -> Sites {
         match self.task {
-            Task::Upload => self.tube.to,
-            Task::ConnectTo(site) | Task::DisconnectFrom(site) => site,
-            _ => self
-                .create
-                .site
-                .filter(|_| self.create.send.is_some())
-                .unwrap_or(Site::YouTube),
+            Task::Upload => self.tube.to(),
+            Task::ConnectTo(site) | Task::DisconnectFrom(site) => site.into(),
+            _ => self.create.targets(),
         }
     }
 
-    /// Choosing where the video goes, with the account for that.
+    /// Choosing where the video goes, with the accounts for that.
     pub fn website_card(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
-        card(ui, "Website (optional)", |ui| {
-            let mut chosen = self.create.place();
-            choices(ui, &mut chosen, &[(None, "No website, only my computer")]);
+        card(ui, "Websites (optional)", |ui| {
+            hint(
+                ui,
+                "Tick every website where you want the video. One video can go to several of them at the same time.",
+            );
+            let mut chosen = self.create.places();
             let all = Site::value_variants().iter().copied();
             let (ours, yours): (Vec<Site>, Vec<Site>) =
                 all.partition(|&site| site == Site::YouTube || site.uploads());
             for (text, sites) in [
                 ("file2video can upload the video to:", ours),
-                ("Or make a video that you upload yourself to:", yours),
+                ("You can upload the video yourself to:", yours),
             ] {
-                hint(ui, text);
-                let sites = sites.into_iter().map(|site| (Some(site), site.name()));
-                choices(ui, &mut chosen, &sites.collect::<Vec<_>>());
+                ui.label(text);
+                ui.columns(4, |columns| {
+                    for (ui, site) in columns.iter_mut().zip(sites) {
+                        let mut on = chosen.contains(site);
+                        if ui.checkbox(&mut on, site.name()).changed() {
+                            chosen = chosen.set(site, on);
+                        }
+                    }
+                });
             }
-            if chosen != self.create.place() {
-                // It belongs to the other website.
-                self.tube.secret = Default::default();
-                self.create.choose_site(chosen);
-            }
+            self.create.choose_sites(chosen);
             let connected = self.connected();
             if !connected.is_empty() {
                 let text = format!("Connected: {}.", connected.join(", "));
                 ui.label(RichText::new(text).small().color(SUCCESS));
             }
-            match chosen {
-                None => {
-                    hint(
-                        ui,
-                        "From a website you get a link, and with that link you can restore your file later.",
-                    );
-                    (None, None)
-                }
-                Some(site) => {
-                    ui.separator();
-                    ui.strong(site.name());
-                    match site {
+            if chosen.is_empty() {
+                hint(
+                    ui,
+                    "Nothing ticked: the video stays on your computer. From a website you get a link, and with that link you can restore your file later. A large file can need several videos; then you need all their links.",
+                );
+                return (None, None);
+            }
+            let mut task = None;
+            for site in chosen.iter() {
+                ui.separator();
+                ui.strong(site.name());
+                // Every website has the same choices.
+                ui.push_id(site.name(), |ui| {
+                    task = task.or(match site {
                         Site::YouTube => self.youtube_choices(ui),
                         site => self.site_choices(ui, site),
-                    }
-                }
+                    });
+                });
             }
+            let targets = self.create.targets();
+            if targets.is_empty() || !targets.iter().all(|site| self.tube.has(site)) {
+                return (None, task);
+            }
+            ui.separator();
+            let ready = ui.button(READY).clicked();
+            hint(ui, &format!("That one goes to {}.", targets.names()));
+            (ready.then_some(Field::Upload), task)
         })
     }
 
     /// The names of the websites with an account.
     fn connected(&self) -> Vec<&'static str> {
-        let youtube = self.tube.connected.then_some(Site::YouTube);
-        let others = self.tube.accounts.iter().copied();
-        youtube.into_iter().chain(others).map(Site::name).collect()
+        let all = Site::value_variants().iter().copied();
+        let connected = all.filter(|&site| self.tube.has(site));
+        connected.map(Site::name).collect()
     }
 
     /// Everything about a website other than YouTube.
-    fn site_choices(&mut self, ui: &mut egui::Ui, site: Site) -> (Option<Field>, Option<Task>) {
+    fn site_choices(&mut self, ui: &mut egui::Ui, site: Site) -> Option<Task> {
         let (create, tube) = (&mut self.create, &mut self.tube);
         hint(ui, site.about().note);
+        let mut sends = create.sends.contains(site);
         if site.uploads() {
-            let mut sends = create.send.is_some();
             ui.radio_value(&mut sends, true, "file2video uploads it when it is ready");
             ui.radio_value(&mut sends, false, "I upload it myself");
-            if sends != create.send.is_some() {
-                create.send = sends.then(Visible::default);
-            }
+            create.sends = create.sends.set(site, sends);
         }
-        let Some(visible) = &mut create.send else {
+        if !sends {
             hint(
                 ui,
                 "When the video is ready, a button here opens the page where you upload it.",
             );
-            return (None, None);
-        };
+            return None;
+        }
         if site == Site::Rumble {
-            *visible = Visible::Public;
             let text = "Everybody can see the video there, with the name of the file.";
             ui.label(RichText::new(text).color(DANGER));
         } else {
-            who_sees_it(ui, visible);
+            let mut visible = create.visible(site);
+            who_sees_it(ui, &mut visible);
+            create.public = create.public.set(site, visible == Visible::Public);
         }
-        if !tube.accounts.contains(&site) {
-            let connects = connect(ui, tube, site);
-            return (None, connects.then_some(Task::ConnectTo(site)));
+        if !tube.has(site) {
+            return connect(ui, tube, site).then_some(Task::ConnectTo(site));
         }
         let mut task = None;
         ui.horizontal(|ui| {
@@ -151,45 +182,21 @@ impl App {
                 task = Some(Task::DisconnectFrom(site));
             }
         });
-        let ready = ui.button(READY).clicked();
-        (ready.then_some(Field::Upload(site)), task)
+        task
     }
 
     /// What to do with a video for a website that this program cannot upload
     /// to.
     pub fn yourself_card(&self, ui: &mut egui::Ui, videos: &[PathBuf]) {
-        let Some(site) = self.create.site.filter(|_| self.create.send.is_none()) else {
-            return;
-        };
         if self.task != Task::Create || videos.is_empty() {
             return;
         }
-        let about = site.about();
-        card(ui, &format!("Now upload it to {}", about.name), |ui| {
-            for video in videos {
-                let size = std::fs::metadata(video).map_or(0, |file| file.len());
-                if size > about.largest {
-                    let text = format!(
-                        "{} is larger than {}, which {} does not accept. Go back and spread the file over smaller videos.",
-                        name_of(video),
-                        size_text(about.largest),
-                        about.name
-                    );
-                    ui.label(RichText::new(text).color(DANGER));
-                }
+        let sends = self.create.sends;
+        for site in self.create.others.iter() {
+            if !sends.contains(site) {
+                upload_yourself(ui, site, videos);
             }
-            ui.label(about.note);
-            if ui
-                .add(primary(ui, &format!("Open {}", about.name)))
-                .clicked()
-            {
-                show_page(about.page);
-            }
-            hint(
-                ui,
-                "Later, paste the link to the video under \"Restore a file\" to get your file back. Try that once before you delete the file.",
-            );
-        });
+        }
     }
 
     /// Choosing a browser with a login, for websites where that helps.
@@ -310,7 +317,12 @@ fn vk_steps(ui: &mut egui::Ui, tube: &mut Tube) {
         }
     });
     ui.label("4. An empty page comes. Copy its whole address, and paste it here");
-    secret(ui, tube, "https://oauth.vk.com/blank.html#access_token=...");
+    secret(
+        ui,
+        tube,
+        Site::Vk,
+        "https://oauth.vk.com/blank.html#access_token=...",
+    );
     hint(
         ui,
         "That address is like a password. Do not give it to others.",
@@ -329,14 +341,44 @@ fn rumble_steps(ui: &mut egui::Ui, tube: &mut Tube) {
         show_page(rumble::ASK);
     }
     ui.label("Your key from Rumble");
-    secret(ui, tube, "40 letters and digits");
+    secret(ui, tube, Site::Rumble, "40 letters and digits");
 }
 
-fn secret(ui: &mut egui::Ui, tube: &mut Tube, example: &str) {
+fn secret(ui: &mut egui::Ui, tube: &mut Tube, site: Site, example: &str) {
     ui.add(
-        egui::TextEdit::singleline(&mut *tube.secret)
+        egui::TextEdit::singleline(&mut **tube.secrets.entry(site).or_default())
             .password(true)
             .hint_text(example)
             .desired_width(f32::INFINITY),
     );
+}
+
+/// How somebody puts the videos on a website without this program.
+fn upload_yourself(ui: &mut egui::Ui, site: Site, videos: &[PathBuf]) {
+    let about = site.about();
+    card(ui, &format!("Now upload it to {}", about.name), |ui| {
+        for video in videos {
+            let size = std::fs::metadata(video).map_or(0, |file| file.len());
+            if size > about.largest {
+                let text = format!(
+                    "{} is larger than {}, which {} does not accept. Go back and spread the file over smaller videos.",
+                    name_of(video),
+                    size_text(about.largest),
+                    about.name
+                );
+                ui.label(RichText::new(text).color(DANGER));
+            }
+        }
+        ui.label(about.note);
+        if ui
+            .add(primary(ui, &format!("Open {}", about.name)))
+            .clicked()
+        {
+            show_page(about.page);
+        }
+        hint(
+            ui,
+            "Later, paste the link to the video under \"Restore a file\" to get your file back. Try that once before you delete the file.",
+        );
+    });
 }

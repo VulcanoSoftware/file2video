@@ -4,19 +4,20 @@ use super::job::{Job, Outcome};
 use super::places;
 use super::{App, DANGER, Field, SUCCESS, Task, card, hint, name_of, primary};
 use crate::odysee;
-use crate::sites::{Link, Site, Visible};
+use crate::sites::{Site, Sites, Visible};
 use crate::youtube::setup::{self, STEPS};
 use crate::youtube::{self, Privacy, account};
 use crate::{uploads, vk};
 use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// What the window knows about YouTube.
+/// What the window knows about accounts and uploads.
+#[derive(Default)]
 pub struct Tube {
     pub connected: bool,
     /// The other websites with an account.
@@ -25,7 +26,7 @@ pub struct Tube {
     /// number of an app at VK, and what VK or Rumble gave.
     pub email: String,
     pub app: String,
-    pub secret: Zeroizing<String>,
+    pub secrets: BTreeMap<Site, Zeroizing<String>>,
     /// Whether the registration at Google of an earlier time is known.
     pub registered: bool,
     /// The step of the registration that is shown.
@@ -40,45 +41,37 @@ pub struct Tube {
     pub next: Option<Task>,
     /// When the window last looked for that file.
     looked: Option<Instant>,
-    /// Videos that are ready, but could not be uploaded.
-    pub left: Vec<PathBuf>,
-    /// The website for those, and for the videos to upload now.
-    pub to: Site,
-    /// The videos to upload now, and for whom.
-    sending: (Vec<PathBuf>, Privacy),
+    /// Videos that are ready, but could not be uploaded to this website.
+    pub left: Vec<(Site, PathBuf)>,
+    /// The videos to upload now, and where, for whom.
+    sending: (Vec<PathBuf>, Vec<(Site, Privacy)>),
     /// The videos that were uploaded, and their links.
-    pub links: Vec<(PathBuf, String)>,
-}
-
-impl Default for Tube {
-    fn default() -> Self {
-        Self {
-            connected: false,
-            accounts: BTreeSet::new(),
-            email: String::new(),
-            app: String::new(),
-            secret: Zeroizing::default(),
-            registered: false,
-            setup: None,
-            confirming: false,
-            client: None,
-            found: None,
-            next: None,
-            looked: None,
-            left: Vec::new(),
-            to: Site::YouTube,
-            sending: Default::default(),
-            links: Vec::new(),
-        }
-    }
+    pub links: Vec<(Site, PathBuf, String)>,
 }
 
 impl Tube {
-    /// The videos that are not on YouTube yet, but should be.
-    pub fn left(&self) -> Vec<PathBuf> {
-        let there = |path: &PathBuf| self.links.iter().any(|(done, _)| done == path);
-        let left = self.left.iter().filter(|path| !there(path));
-        left.cloned().collect()
+    /// The videos that are not on this website yet, but should be.
+    pub fn left(&self, site: Site) -> Vec<PathBuf> {
+        let there = |path: &PathBuf| {
+            let mut links = self.links.iter();
+            links.any(|(on, done, _)| *on == site && done == path)
+        };
+        let left = self.left.iter();
+        let left = left.filter(|(to, path)| *to == site && !there(path));
+        left.map(|(_, path)| path.clone()).collect()
+    }
+
+    /// Whether there is an account.
+    pub fn has(&self, site: Site) -> bool {
+        match site {
+            Site::YouTube => self.connected,
+            site => self.accounts.contains(&site),
+        }
+    }
+
+    /// Where `Task::Upload` sends videos.
+    pub fn to(&self) -> Sites {
+        self.sending.1.iter().map(|(site, _)| *site).collect()
     }
 
     /// What has to happen before the first upload: the name of a button, and
@@ -104,38 +97,23 @@ impl Tube {
     }
 
     /// Chooses what `Task::Upload` sends.
-    pub fn send(&mut self, videos: Vec<PathBuf>, privacy: Option<Privacy>) {
-        self.sending = (videos, privacy.unwrap_or_default());
-        self.to = Site::YouTube;
+    pub fn send(&mut self, videos: Vec<PathBuf>, to: Vec<(Site, Privacy)>) {
+        self.sending = (videos, to);
     }
 
     /// What somebody still has to type before `ConnectTo` can work.
     pub fn lacks(&self, site: Site) -> Option<&'static str> {
+        let secret = self.secrets.get(&site);
+        let empty = secret.is_none_or(|secret| secret.trim().is_empty());
         match site {
             Site::Odysee if !self.email.contains('@') => {
                 Some("Type your email address at Odysee first")
             }
             Site::Vk if !vk::is_app(&self.app) => Some("Type the number of your VK app first"),
-            Site::Vk if self.secret.trim().is_empty() => {
-                Some("Paste the address of the page of VK first")
-            }
-            Site::Rumble if self.secret.trim().is_empty() => {
-                Some("Paste your key from Rumble first")
-            }
+            Site::Vk if empty => Some("Paste the address of the page of VK first"),
+            Site::Rumble if empty => Some("Paste your key from Rumble first"),
             _ => None,
         }
-    }
-
-    /// Chooses the same for another website.
-    pub fn send_to(&mut self, site: Site, videos: Vec<PathBuf>, visible: Option<Visible>) {
-        let privacy = match visible.unwrap_or_default() {
-            // Rumble has nothing else, and the window said so.
-            _ if site == Site::Rumble => Privacy::Public,
-            Visible::Unlisted => Privacy::Unlisted,
-            Visible::Public => Privacy::Public,
-        };
-        self.sending = (videos, privacy);
-        self.to = site;
     }
 
     /// The result was seen.
@@ -162,12 +140,10 @@ impl Tube {
                 return Some(vec![site.to_string().into(), "disconnect".into()]);
             }
             Task::Upload => {
-                let (videos, privacy) = &self.sending;
-                let mut arguments = vec!["upload".into()];
-                if self.to != Site::YouTube {
-                    arguments.push(format!("--to={}", self.to).into());
-                }
-                arguments.push(format!("--privacy={privacy}").into());
+                let (videos, to) = &self.sending;
+                let to = to.iter().map(|(site, privacy)| format!("{site}={privacy}"));
+                let to = to.collect::<Vec<_>>().join(",");
+                let mut arguments = vec!["upload".into(), format!("--to={to}").into()];
                 arguments.extend(videos.iter().map(|path| path.clone().into()));
                 return Some(arguments);
             }
@@ -256,7 +232,7 @@ impl App {
             };
             if there {
                 self.tube.accounts.insert(site);
-                self.tube.secret = Zeroizing::default();
+                self.tube.secrets.remove(&site);
             } else {
                 self.tube.accounts.remove(&site);
             }
@@ -296,12 +272,12 @@ impl App {
         self.remember();
     }
 
-    /// Remembers what a worker did on YouTube, however it ended.
+    /// Remembers what a worker did on websites, however it ended.
     pub fn heard(&mut self, job: &mut Job, outcome: &Outcome) {
         self.tube.links.extend(job.take_links());
         // Nobody should send those again, also after another try.
         let there = job.take_there();
-        self.tube.left.retain(|path| !there.contains(path));
+        self.tube.left.retain(|left| !there.contains(left));
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
@@ -317,32 +293,35 @@ impl App {
             self.tube.connected = false;
             self.forget_phone();
         }
+        let all = Site::value_variants().iter().copied();
+        let refused = |site: Site| match site {
+            Site::YouTube => message.contains(youtube::NOT_THERE),
+            site => uploads::why_not(site, message).is_some(),
+        };
+        let mut failed: Sites = all.filter(|&site| refused(site)).collect();
         // Without an account, chosen videos do not even start.
-        let sites = Site::value_variants();
-        let made = message.contains(youtube::NOT_THERE)
-            || sites
-                .iter()
-                .any(|&site| uploads::why_not(site, message).is_some());
-        if made || lost && self.task == Task::Upload {
-            self.tube.to = self.uploads_to();
-            let videos = match self.task {
-                Task::Upload => &self.tube.sending.0,
-                _ => paths,
-            };
-            let new = videos.iter();
-            let new = new.filter(|path| !self.tube.left.contains(path) && !there.contains(path));
-            let new: Vec<PathBuf> = new.cloned().collect();
-            self.tube.left.extend(new);
+        if failed.is_empty() && lost && self.task == Task::Upload {
+            failed = self.uploads_to();
+        }
+        let videos = match self.task {
+            Task::Upload => &self.tube.sending.0,
+            _ => paths,
+        };
+        for site in failed.iter() {
+            for path in videos {
+                let new = (site, path.clone());
+                if !self.tube.left.contains(&new) && !there.contains(&new) {
+                    self.tube.left.push(new);
+                }
+            }
         }
     }
 
     /// Everything about uploading the video to YouTube.
-    pub fn youtube_choices(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
-        let (mut open, mut setup, mut task) = (None, false, None);
+    pub fn youtube_choices(&mut self, ui: &mut egui::Ui) -> Option<Task> {
+        let (mut setup, mut task) = (false, None);
         let (create, tube) = (&mut self.create, &self.tube);
-        let Some(privacy) = &mut create.upload else {
-            return (open, task);
-        };
+        let privacy = create.upload.as_mut()?;
         hint(
             ui,
             "The video is uploaded while it is being made. You get a link, and with that link you can restore your file later.",
@@ -370,9 +349,6 @@ impl App {
                     task = Some(Task::Disconnect);
                 }
             });
-            if ui.button(places::READY).clicked() {
-                open = Some(Field::Upload(Site::YouTube));
-            }
         } else if tube.registered {
             hint(
                 ui,
@@ -395,7 +371,7 @@ impl App {
             self.tube.set_up();
             self.notice = None;
         }
-        (open, task)
+        task
     }
 
     /// Asks to confirm the phone number, until the user did that. Google does
@@ -543,32 +519,37 @@ impl App {
     }
 
     /// Chooses what `Task::Upload` sends, as somebody wants it to be seen.
-    pub fn send_ready(&mut self, site: Site, videos: Vec<PathBuf>) {
-        match site {
-            Site::YouTube => self.tube.send(videos, self.create.upload),
-            site => self.tube.send_to(site, videos, self.create.send),
-        }
+    pub fn send_ready(&mut self, sites: Sites, videos: Vec<PathBuf>) {
+        let create = &self.create;
+        let privacy = |site| match (site, create.visible(site)) {
+            (Site::YouTube, _) => create.upload.unwrap_or_default(),
+            (_, Visible::Unlisted) => Privacy::Unlisted,
+            (_, Visible::Public) => Privacy::Public,
+        };
+        let to = sites.iter().map(|site| (site, privacy(site))).collect();
+        self.tube.send(videos, to);
     }
 
     /// Offers to send videos that are ready.
-    pub fn left_card(&mut self, ui: &mut egui::Ui) {
-        let videos = self.tube.left();
-        if videos.is_empty() {
-            return;
+    pub fn left_cards(&mut self, ui: &mut egui::Ui) {
+        for &site in Site::value_variants() {
+            let videos = self.tube.left(site);
+            if !videos.is_empty() {
+                ui.push_id(site.name(), |ui| self.left_card(ui, site, videos));
+            }
         }
-        let (site, name) = (self.tube.to, self.tube.to.name());
-        let connected = match site {
-            Site::YouTube => self.tube.connected,
-            site => self.tube.accounts.contains(&site),
-        };
+    }
+
+    fn left_card(&mut self, ui: &mut egui::Ui, site: Site, videos: Vec<PathBuf>) {
+        let name = site.name();
         card(ui, &format!("Not on {name} yet"), |ui| {
             for path in &videos {
                 ui.strong(name_of(path));
             }
-            if connected {
+            if self.tube.has(site) {
                 let text = format!("Upload to {name}");
                 if ui.add(primary(ui, &text)).clicked() {
-                    self.send_ready(site, videos);
+                    self.send_ready(site.into(), videos);
                     self.tube.next = Some(Task::Upload);
                 }
                 hint(ui, "The video does not have to be made again.");
@@ -609,33 +590,33 @@ impl App {
     }
 
     /// Shows the links of what was uploaded.
-    pub fn uploaded_card(&self, ui: &mut egui::Ui) {
-        if self.tube.links.is_empty() {
-            return;
+    pub fn uploaded_cards(&self, ui: &mut egui::Ui) {
+        let sites: Sites = self.tube.links.iter().map(|(site, ..)| *site).collect();
+        for site in sites.iter() {
+            let links = self.tube.links.iter().filter(|(on, ..)| *on == site);
+            let links: Vec<_> = links.map(|(_, path, link)| (path, link.as_str())).collect();
+            card(ui, &format!("On {}", site.name()), |ui| {
+                for (path, link) in &links {
+                    ui.strong(name_of(path));
+                    ui.horizontal(|ui| {
+                        ui.label(*link);
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text((*link).to_owned());
+                        }
+                        if ui.button("Open").clicked() {
+                            crate::web::show_page(link);
+                        }
+                    });
+                }
+                if links.len() > 1 && ui.button("Copy all links").clicked() {
+                    let links: Vec<_> = links.iter().map(|(_, link)| *link).collect();
+                    ui.ctx().copy_text(links.join("\n"));
+                }
+                hint(
+                    ui,
+                    "Restore your file from the link once before you delete it: a website can refuse or remove a video. It first needs some time to process it.",
+                );
+            });
         }
-        let site = |link: &str| Link::parse(link).map_or(Site::YouTube, |link| link.site);
-        let title = format!("On {}", site(&self.tube.links[0].1).name());
-        card(ui, &title, |ui| {
-            for (path, link) in &self.tube.links {
-                ui.strong(name_of(path));
-                ui.horizontal(|ui| {
-                    ui.label(link);
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(link.clone());
-                    }
-                    if ui.button("Open").clicked() {
-                        crate::web::show_page(link);
-                    }
-                });
-            }
-            if self.tube.links.len() > 1 && ui.button("Copy all links").clicked() {
-                let links = self.tube.links.iter().map(|(_, link)| link.as_str());
-                ui.ctx().copy_text(links.collect::<Vec<_>>().join("\n"));
-            }
-            hint(
-                ui,
-                "Restore your file from the link once before you delete it: a website can refuse or remove a video. It first needs some time to process it.",
-            );
-        });
     }
 }

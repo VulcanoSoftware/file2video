@@ -8,6 +8,7 @@
 //! tab-separated lines that start with `@`. Without the variable all of this
 //! is inactive.
 
+use crate::sites::Site;
 use anyhow::{Context, Result};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -271,7 +272,7 @@ pub fn phase(phase: Phase) {
     send("phase", &[&name.expect("all are there").1]);
 }
 
-/// How far the upload is that runs next to everything else.
+/// How far the upload to a website is, which can run next to everything else.
 #[derive(Debug, PartialEq)]
 pub struct Sent {
     /// Everything that went over the internet, also what had to go again.
@@ -281,8 +282,9 @@ pub struct Sent {
     pub size: u64,
 }
 
-pub fn tube(sent: &Sent, rows: &[(&'static str, String)]) {
-    let mut fields: Vec<&dyn std::fmt::Display> = vec![&sent.traffic, &sent.sent, &sent.size];
+pub fn tube(site: Site, sent: &Sent, rows: &[(&'static str, String)]) {
+    let mut fields: Vec<&dyn std::fmt::Display> =
+        vec![&site, &sent.traffic, &sent.sent, &sent.size];
     for (name, value) in rows {
         fields.extend([name as &dyn std::fmt::Display, value]);
     }

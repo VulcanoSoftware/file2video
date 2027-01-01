@@ -7,10 +7,11 @@
 
 use crate::online;
 use crate::web::{escape, unescape};
-use crate::youtube;
+use crate::youtube::{self, Privacy};
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use std::fmt::{self, Display, Formatter};
+use std::str::FromStr;
 
 /// How a video holds data that is not made for websites.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,6 +164,97 @@ impl Display for Site {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let value = self.to_possible_value().expect("no website is hidden");
         f.write_str(value.get_name())
+    }
+}
+
+/// Several websites, such as all those that one video goes to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sites(u8);
+
+impl Sites {
+    /// Always in the same order.
+    pub fn iter(self) -> impl Iterator<Item = Site> {
+        let all = Site::value_variants().iter().copied();
+        all.filter(move |&site| self.contains(site))
+    }
+
+    pub fn contains(self, site: Site) -> bool {
+        self.0 & (1 << site as u8) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The same websites, with or without this one.
+    pub fn set(self, site: Site, on: bool) -> Self {
+        let bit = Self::from(site).0;
+        Self(if on { self.0 | bit } else { self.0 & !bit })
+    }
+
+    /// Whether all of them keep a video exactly as it is.
+    pub fn keeps(self) -> bool {
+        self.iter().all(Site::keeps)
+    }
+
+    /// The longest video that all of them accept, in seconds.
+    pub fn longest(self) -> u64 {
+        let all = self.iter().map(|site| site.about().longest);
+        all.min().unwrap_or(u64::MAX)
+    }
+
+    /// The largest video that all of them accept, in bytes.
+    pub fn largest(self) -> u64 {
+        let all = self.iter().map(|site| site.about().largest);
+        all.min().unwrap_or(u64::MAX)
+    }
+
+    /// The shortest side of the largest picture that comes back from all.
+    pub fn side(self) -> usize {
+        let all = self.iter().map(|site| site.about().side);
+        all.min().unwrap_or(online::LARGEST)
+    }
+
+    /// Their names, as in a sentence.
+    pub fn names(self) -> String {
+        let mut names: Vec<&str> = self.iter().map(Site::name).collect();
+        let last = names.pop().unwrap_or_default();
+        match names.is_empty() {
+            true => last.to_owned(),
+            false => format!("{} and {last}", names.join(", ")),
+        }
+    }
+}
+
+impl From<Site> for Sites {
+    fn from(site: Site) -> Self {
+        Self(1 << site as u8)
+    }
+}
+
+impl FromIterator<Site> for Sites {
+    fn from_iter<T: IntoIterator<Item = Site>>(sites: T) -> Self {
+        let bits = sites.into_iter().map(|site| Self::from(site).0);
+        Self(bits.fold(0, |all, bit| all | bit))
+    }
+}
+
+impl Display for Sites {
+    /// As on the command line.
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let names: Vec<String> = self.iter().map(|site| site.to_string()).collect();
+        f.write_str(&names.join(","))
+    }
+}
+
+impl FromStr for Sites {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        let sites = text.split(',');
+        sites
+            .map(|site| Site::from_str(site.trim(), true))
+            .collect()
     }
 }
 
@@ -425,6 +517,32 @@ fn niconico(typed: &Typed) -> Option<String> {
     let digits = id.trim_start_matches(|letter: char| letter.is_ascii_lowercase());
     let known = is_number(digits) && matches!(id.len() - digits.len(), 0 | 2);
     known.then(|| format!("https://www.nicovideo.jp/watch/{id}"))
+}
+
+/// A website for `upload`, and who can see the videos there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct To {
+    pub site: Site,
+    /// What `--privacy` says when this is not there.
+    pub privacy: Option<Privacy>,
+}
+
+impl FromStr for To {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        let (site, privacy) = match text.split_once('=') {
+            Some((site, privacy)) => (site, Some(privacy)),
+            None => (text, None),
+        };
+        let wrong = |_| "give a website such as odysee, or odysee=public".to_owned();
+        Ok(Self {
+            site: Site::from_str(site, true).map_err(wrong)?,
+            privacy: privacy
+                .map(|privacy| Privacy::from_str(privacy, true).map_err(wrong))
+                .transpose()?,
+        })
+    }
 }
 
 /// A browser that somebody uses, for websites that only show a video to people

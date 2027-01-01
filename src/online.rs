@@ -26,7 +26,7 @@ use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, 
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
 use crate::sections::{Ordered, Section, Signals};
-use crate::sites::Site;
+use crate::sites::Sites;
 use crate::stealth::Background;
 use crate::video::{Encoder, Prefetch, Process, Progress, Take, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
@@ -248,16 +248,15 @@ impl Header {
         }
     }
 
-    /// How many bytes of a file fit in a video that this website accepts, when
+    /// How many bytes of a file fit in a video that these websites accept, when
     /// it is `growth` times as large as the file.
-    pub fn room_on(self, site: Site, fps: u8, largest: Option<usize>, growth: f64) -> u64 {
-        let about = site.about();
+    pub fn room_on(self, sites: Sites, fps: u8, largest: Option<usize>, growth: f64) -> u64 {
         // A little less than what is allowed.
-        let seconds = about.longest.min(LONGEST) - 600;
+        let seconds = sites.longest().min(LONGEST) - 600;
         let data = |parity: u8| f64::from(255 - parity);
         let parity = data(PARITY) / data(self.parity.max(PARITY));
         let grown = growth * parity * 1.25;
-        let bytes = (about.largest as f64 / grown) as u64;
+        let bytes = (sites.largest() as f64 / grown) as u64;
         self.room(fps, largest, seconds).min(bytes)
     }
 
@@ -2054,7 +2053,8 @@ mod tests {
         header.shorten(FPS, 1080);
         assert_eq!((header.width, header.height), (1080, 1920));
         // More repair data leaves less room.
-        let room = |header: Header| header.room_on(Site::Bilibili, FPS, None, 28.0);
+        let room =
+            |header: Header| header.room_on(crate::sites::Site::Bilibili.into(), FPS, None, 28.0);
         let usual = room(header);
         header.parity = 127;
         assert!(room(header) < usual * 6 / 10);

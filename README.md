@@ -61,8 +61,8 @@ The Linux builds run on every distribution with glibc 2.17 (2012) or newer, such
 Double-click `file2video` (or start it without arguments) to use it without a terminal:
 
 - **Create a video:** drop a file on the window, choose *Compact* (smallest and fastest, looks like noise) or *Stealth* (hidden in a video you choose, or in fire, rain, snow or northern lights that file2video draws) and click *Create video*. A password is optional here: without one, anyone with the video can restore the file.
-- **For a website:** press its name under *Website*: YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. The video then becomes one that the website accepts, and the window shows everything that website needs. You get a link, and pasting that link under *Restore a file* is enough to get the file back.
-  - **YouTube, Odysee, VK Video and Rumble:** file2video uploads the video itself. The first time, the window helps you to connect your account; after that it stays connected. *Upload a video that is ready* sends one that you made earlier. Rumble shows such a video to everybody, so there you first choose *file2video uploads it when it is ready*. See [Straight to and from YouTube](#straight-to-and-from-youtube) and [Other websites](#other-websites).
+- **For websites:** tick them under *Websites*: YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. You can tick several: one video then goes to all of them at the same time. It becomes a video that all of them accept, and the window shows everything that each website needs. You get a link from each, and pasting the link of one of them under *Restore a file* is enough to get the file back. A large file can need several videos; then you need the links of all its videos on that website, which the window shows together.
+  - **YouTube, Odysee, VK Video and Rumble:** file2video uploads the video itself. The first time, the window helps you to connect your account; after that it stays connected. *Upload a video that is ready* sends one that you made earlier. Rumble shows such a video to everybody, so there you first choose *file2video uploads it when it is ready*. When one website refuses the video, the others still get it, and a button sends it again to only that one. See [Straight to and from YouTube](#straight-to-and-from-youtube) and [Other websites](#other-websites).
   - **Rutube, Bilibili and Niconico:** when the video is ready, a button opens the page where you upload it.
   - **Another site?** Tick *Survives YouTube and other sites that compress videos*: those destroy the normal kinds.
 - **Restore a file:** drop the video on the window and click *Restore file*. The original name comes back, and existing files are never overwritten.
@@ -133,7 +133,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--intra` | off | All-intra encoding (`-g 1`): every frame is independent, which makes decoding 20–40% faster at the cost of a somewhat larger MP4. The quality cap drops to 5 (4 with `veryfast` and `veryslow`) to keep the error-correction margin. |
 | `--ecc-symbols` | `4` | Reed-Solomon parity bytes per 255-byte codeword (1–127). Half of them can be repaired. Other kinds of video have another default: 32 with `--cells` (or what `--compress` sets), 16 with `--online`, 48 with `--stealth`, 4 with `--stealth-dense` (16 together with `--h264`) and 64 for [block pairs](#block-pairs). |
 | `--compress` | off | Smaller-output profile: `light`, `medium` or `high`. |
-| `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or a website such as `youtube` or `rumble` for the longest and largest video that it accepts (with `--online`, except for `odysee`). See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
+| `--split <SIZE>` | off | Spread the file over several videos, each with at most this much of it: a size such as `500MB` or `4GB`, or a website such as `youtube` or `rumble` for the longest and largest video that it accepts (with `--online`, except for `odysee`). With several, such as `youtube,rumble`, all of them accept the videos. See [Several videos, and continuing a job](#several-videos-and-continuing-a-job). |
 | `--missing <WHAT>` | none | When a job with `--split` continues and videos that it made earlier are gone: `moved` when you put them somewhere else, or `again` to make them once more. Without this, the job does not end well. For some of the parts, give their numbers: `moved:1,3-5`. |
 | `--photos <BOOL>` | `true` | Make JPEG photos about 20% smaller, also inside a folder. They come back byte for byte. See [Photos](#photos). |
 | `--add` | off | `OUTPUT` is a video that exists: put the files in it too. See [Adding files to a video](#adding-files-to-a-video). |
@@ -146,7 +146,7 @@ Encrypts `INPUT` and writes the video to `OUTPUT`. `OUTPUT` must not exist yet, 
 | `--odysee[=<WHO>]` | off | Upload the video to Odysee when it is ready, as `unlisted` (the default) or `public`. Works with every kind of video, because Odysee keeps it as it is. Turns on `--split odysee`. See [Other websites](#other-websites). |
 | `--vk[=<WHO>]` | off | Upload the video to VK Video when it is ready, as `unlisted` (the default) or `public`. Turns on `--online` and `--split vk`. See [VK Video](#vk-video). |
 | `--rumble` | off | Upload the video to Rumble when it is ready. **Everybody can see it there**, with the name of the file. Turns on `--online` and `--split rumble`. See [Rumble](#rumble). |
-| `--site <WEBSITE>` | off | Make videos that a website accepts, to upload yourself: `youtube`, `odysee`, `rumble`, `vk`, `rutube`, `bilibili` or `niconico`. Turns on `--online` (not for `odysee`) and `--split <WEBSITE>`. See [Other websites](#other-websites). |
+| `--site <WEBSITE>` | off | Make videos that a website accepts, to upload yourself: `youtube`, `odysee`, `rumble`, `vk`, `rutube`, `bilibili` or `niconico`. Several with a comma: `rutube,bilibili`. Turns on `--online` (not for `odysee`) and `--split <WEBSITE>`. See [Other websites](#other-websites). |
 | `--stealth <VIDEO>` | off | Hide the data as a faint luma layer over a background video, or over a [background of file2video itself](#backgrounds-that-come-with-the-program), instead of storing cells; decoding is blind and does not need that video again. See [Stealth mode](#stealth-mode). |
 | `--stealth-block <PIXELS>` | none | Stealth mode only: use the older layer of block pairs, with this block size (even, 2–16). It is several times larger and slower than the default layer. See [Block pairs](#block-pairs). |
 | `--stealth-intensity <LUMA>` | `25` | Stealth mode only: the data layer's outer luma level (5–50). Higher values make the layer more visible, but the video survives a stronger second compression and usually gets smaller. See [Stealth mode](#stealth-mode). |
@@ -369,6 +369,18 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 ./file2video decode https://rumble.com/v1abcd-notes.html notes.zip
 ```
 
+**Several websites at once.** All these options work together, and with `--youtube`:
+
+```sh
+./file2video encode notes.zip notes.mp4 --youtube --odysee --rumble --site rutube
+./file2video upload notes.mp4 --to youtube,odysee,rumble=public        # a video that is ready
+```
+
+- There is one video for all of them, so it follows the strictest: it is as long and as large as all of them accept, and as soon as one of them compresses videos, it is an `--online` video. For Odysee alone it would be much smaller. Give two commands when that matters.
+- The uploads run at the same time, YouTube already while the video is being made. Together they share your internet connection.
+- All accounts are checked first. After that, a website that refuses the video does not stop the others: you get the links of those that worked, and for the rest a command to try only that website again. The same `encode` command would upload everything again.
+- A file in several videos can be restored with the links of all its videos on one of these websites.
+
 | | Uploading | Keeps the video as it is | At most, per video | Restoring from a link |
 | --- | --- | --- | --- | --- |
 | [Odysee](https://odysee.com) | by file2video | **yes** | 16 GB | yes |
@@ -564,7 +576,7 @@ Recovers the original file from the video, or from a link to a video on [YouTube
 
 Puts videos on your YouTube channel that `encode --online` made before, and prints their links. `--privacy` is `unlisted` (the default), `private` or `public`. It refuses compact videos, cells and `--stealth-dense`, which YouTube would destroy, and warns about other stealth videos, which only survive a little compression. See [Straight to and from YouTube](#straight-to-and-from-youtube).
 
-With `--to odysee`, `--to vk` or `--to rumble`, they go to your account there. Odysee takes every kind of video. None of these has `private`, and Rumble needs `--privacy public`. See [Other websites](#other-websites).
+With `--to odysee`, `--to vk` or `--to rumble`, they go to your account there, and with a comma to several websites at the same time: `--to youtube,odysee`. `--to odysee=public` is a `--privacy` for only that website. Odysee takes every kind of video. None of these has `private`, and Rumble needs `--privacy public`. See [Other websites](#other-websites).
 
 ### `odysee connect`, `odysee disconnect` and `odysee status`
 

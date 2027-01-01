@@ -100,10 +100,10 @@ class BuilderTests(unittest.TestCase):
 
         self.assertEqual(size(b_online=True), ("3840", "2160"))
         self.assertEqual(size(b_youtube="unlisted"), ("3840", "2160"))
-        self.assertEqual(size(b_site="rumble"), ("1920", "1080"))
-        self.assertEqual(size(b_site="vk=public"), ("1920", "1080"))
+        self.assertEqual(size(b_rumble="rumble"), ("1920", "1080"))
+        self.assertEqual(size(b_vk="vk=public"), ("1920", "1080"))
         # Chosen sizes stay.
-        self.assertEqual(size(b_site="rumble", b_width="3840", b_height="2160"), ("3840", "2160"))
+        self.assertEqual(size(b_rumble="rumble", b_width="3840", b_height="2160"), ("3840", "2160"))
 
     def test_an_upload_implies_what_youtube_needs(self):
         plain, unlisted, private, split = self.commands(
@@ -120,13 +120,12 @@ class BuilderTests(unittest.TestCase):
         self.assertIn("--split 1GB", split)
 
     def test_other_websites_get_the_video_that_they_need(self):
-        unlisted, public, rumble, sizes, both, dense = self.commands(
-            {"b-site": "odysee=unlisted", "b-youtube": ""},
-            {"b-site": "odysee=public"},
-            {"b-site": "rumble"},
-            {"b-site": "rumble", "b-split": "1GB"},
-            {"b-site": "rumble", "b-split": "", "b-youtube": "unlisted"},
-            {"b-site": "odysee=unlisted", "b-youtube": "", "b-stealth-toggle": "on", "b-stealth-dense": True},
+        unlisted, public, rumble, sizes, dense = self.commands(
+            {"b-odysee": "odysee=unlisted", "b-youtube": ""},
+            {"b-odysee": "odysee=public"},
+            {"b-odysee": "", "b-rumble": "rumble"},
+            {"b-split": "1GB"},
+            {"b-rumble": "", "b-split": "", "b-odysee": "odysee=unlisted", "b-stealth-toggle": "on", "b-stealth-dense": True},
         )
         self.assertRegex(unlisted, r"--odysee\s")
         self.assertNotIn("--online", unlisted)
@@ -137,8 +136,9 @@ class BuilderTests(unittest.TestCase):
         for implied in ("--online", "--split"):
             self.assertNotIn(implied, rumble)
         self.assertIn("--split 1GB", sizes)
+        self.assertIn("--stealth-dense", dense)
         vk, everybody, sent = self.commands(
-            {"b-site": "vk=unlisted"}, {"b-site": "vk=public"}, {"b-site": "rumble=public"}
+            {"b-vk": "vk=unlisted"}, {"b-vk": "vk=public"}, {"b-vk": "", "b-rumble": "rumble=public"}
         )
         self.assertRegex(vk, r"--vk\s")
         self.assertIn("--vk=public", everybody)
@@ -147,9 +147,17 @@ class BuilderTests(unittest.TestCase):
             self.assertIn("decode <the link that encode prints>", command)
             for implied in ("--online", "--split", "--site"):
                 self.assertNotIn(implied, command)
-        self.assertIn("--youtube", both)
-        self.assertNotIn("--site", both)
-        self.assertIn("--stealth-dense", dense)
+
+    def test_a_video_can_go_to_several_websites(self):
+        fields = {"b-youtube": "unlisted", "b-odysee": "odysee=public", "b-rumble": "rumble", "b-rutube": "rutube"}
+        several, sizes = self.commands({**fields, "b-online": True, "b-stealth-dense": True}, {"b-split": "1GB"})
+        for option in ("--youtube", "--odysee=public", "--site rumble,rutube"):
+            self.assertIn(option, several)
+        # One of them destroys every other kind of video.
+        for implied in ("--online", "--split", "--stealth-dense"):
+            self.assertNotIn(implied, several)
+        self.assertIn("decode <the link that encode prints>", several)
+        self.assertIn("--split 1GB", sizes)
 
     def test_photos_can_stay_as_they_are(self):
         plain, off = self.commands({"b-photos": False}, {"b-photos": True})

@@ -8,10 +8,9 @@
 use crate::crypto::{self, Kdf};
 use crate::format::{MAX_PARTS, Part};
 use crate::payload::Source;
-use crate::sites::Site;
+use crate::sites::Sites;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
-use clap::ValueEnum;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
@@ -25,8 +24,8 @@ use tempfile::NamedTempFile;
 /// How much of the file goes into every video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
-    /// As much as this website accepts in one video.
-    Site(Site),
+    /// As much as all these websites accept in one video.
+    Sites(Sites),
     Size(u64),
 }
 
@@ -153,8 +152,8 @@ impl FromStr for Split {
     type Err = String;
 
     fn from_str(text: &str) -> std::result::Result<Self, String> {
-        if let Ok(site) = Site::from_str(text.trim(), true) {
-            return Ok(Self::Site(site));
+        if let Ok(sites) = text.parse() {
+            return Ok(Self::Sites(sites));
         }
         let text = text.trim().to_ascii_uppercase();
         let digits = text.trim_end_matches(|letter: char| letter.is_ascii_alphabetic());
@@ -181,7 +180,7 @@ impl FromStr for Split {
 impl Display for Split {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let size = match self {
-            Self::Site(site) => return site.fmt(f),
+            Self::Sites(sites) => return sites.fmt(f),
             Self::Size(size) => size,
         };
         match UNITS.iter().find(|(_, unit)| size.is_multiple_of(*unit)) {
@@ -946,6 +945,7 @@ pub fn videos(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::Site;
 
     #[test]
     fn an_answer_is_only_about_the_parts_that_were_asked() {
@@ -1012,8 +1012,13 @@ mod tests {
     #[test]
     fn sizes_are_read_and_written() {
         for (text, split, again) in [
-            ("youtube", Split::Site(Site::YouTube), "youtube"),
-            (" Rumble", Split::Site(Site::Rumble), "rumble"),
+            ("youtube", Split::Sites(Site::YouTube.into()), "youtube"),
+            (" Rumble", Split::Sites(Site::Rumble.into()), "rumble"),
+            (
+                "rumble, youtube",
+                Split::Sites([Site::YouTube, Site::Rumble].into_iter().collect()),
+                "youtube,rumble",
+            ),
             ("2GB", Split::Size(2 << 30), "2GB"),
             ("1500 mb", Split::Size(1500 << 20), "1500MB"),
             ("4g", Split::Size(4 << 30), "4GB"),

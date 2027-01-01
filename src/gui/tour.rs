@@ -26,9 +26,9 @@ const STEPS: [Step; 8] = [
     },
     Step {
         tab: Tab::Create,
-        card: "Website (optional)",
-        title: "Put it on a website",
-        text: "Press the name of a website, such as YouTube or Odysee. file2video makes a video that fits there, and can upload it to four of them. The first time, it helps you to connect your account. Later, the link is enough to get your file back.",
+        card: "Websites (optional)",
+        title: "Put it on websites",
+        text: "Tick one or more websites, such as YouTube and Odysee. file2video makes one video that fits on all of them, and can upload it to four of them at the same time. The first time, it helps you to connect your account. Later, the link is enough to get your file back.",
     },
     Step {
         tab: Tab::Create,

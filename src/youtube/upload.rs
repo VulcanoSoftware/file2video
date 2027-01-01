@@ -10,6 +10,7 @@ use super::account::{self, Account};
 use super::meter::{Doing, Meter, Reporter};
 use super::{Privacy, link, setup, web};
 use crate::mp4::read_at;
+use crate::sites::Site;
 use crate::video::size_text;
 use crate::{details, report, worker};
 use anyhow::{Context, Result, bail, ensure};
@@ -221,6 +222,8 @@ struct Counts {
     stop: AtomicBool,
     meter: Arc<Meter>,
     answer: Mutex<Answer>,
+    /// The video also goes to other websites, so it is never useless.
+    others: bool,
     answered: Condvar,
 }
 
@@ -231,7 +234,10 @@ impl Counts {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn tell(&self, answer: Answer) {
+    fn tell(&self, mut answer: Answer) {
+        if self.others && matches!(answer, Answer::Refused(_)) {
+            answer = Answer::Good;
+        }
         if let Answer::Refused(problem) = &answer {
             // Before `current`, because `follow` looks in the other order.
             *self.answer() = answer.clone();
@@ -287,11 +293,15 @@ pub struct Uploads {
 
 impl Uploads {
     /// Fails when no account is connected, before any other work is done.
-    pub fn start(privacy: Privacy) -> Result<Self> {
+    /// With `others`, the video is also for other websites.
+    pub fn start(privacy: Privacy, others: bool) -> Result<Self> {
         let account = Account::open()?;
         let connection = account.connection.clone();
         let (videos, waiting) = channel();
-        let counts = Arc::new(Counts::default());
+        let counts = Arc::new(Counts {
+            others,
+            ..Counts::default()
+        });
         let reporter = Reporter::start(counts.meter.clone())?;
         let sender = Uploader {
             account,
@@ -380,14 +390,14 @@ impl Uploads {
             std::thread::sleep(Duration::from_millis(200));
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
             let (sent, all) = (count(&self.counts.sent), count(&self.counts.ready));
-            if all > sent {
+            if all > sent && !self.counts.others {
                 worker::progress(sent, all);
             }
             if told.elapsed() > Duration::from_secs(5) && all > 0 {
                 told = Instant::now();
                 let speed = sent.saturating_sub(already) as f64 / started.elapsed().as_secs_f64();
                 eprintln!(
-                    "Upload: {} of {} ({:.1}%), {}/s",
+                    "Upload to YouTube: {} of {} ({:.1}%), {}/s",
                     size_text(sent),
                     size_text(all),
                     100.0 * sent as f64 / all as f64,
@@ -432,11 +442,12 @@ impl Drop for Uploads {
 
 fn tell(path: &Path, link: &str, privacy: Privacy) {
     eprintln!("{} is on YouTube ({privacy}): {link}", path.display());
-    worker::send("link", &[&worker::exact(path), &link]);
+    worker::send("link", &[&Site::YouTube, &worker::exact(path), &link]);
     report::add(
         "uploads",
         vec![
             ("path", path.into()),
+            ("website", Site::YouTube.to_string().into()),
             ("link", link.into()),
             ("privacy", privacy.name().into()),
         ],
