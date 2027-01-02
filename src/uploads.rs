@@ -303,7 +303,7 @@ pub fn afterwards(site: Site) -> String {
         return format!("It can take some time before a new video on {name} can be downloaded.");
     }
     format!(
-        "The upload is ready, but {name} is still working on the video. That can take hours for a long video, and happens at {name}: you can close file2video and turn off your computer. The file can be restored from the link when the quality of the original can be chosen on {name}."
+        "The upload is ready, but {name} is still working on the video. That happens at {name}, also without this computer, and can take hours for a long video. The file can be restored from the link when the quality of the original can be chosen on {name}."
     )
 }
 
