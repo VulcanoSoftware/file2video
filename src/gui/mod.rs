@@ -552,6 +552,19 @@ fn stage_text(job: &Job) -> (Option<f32>, String) {
             let left = left.map_or(String::new(), |left| format!("  -  {}", time_text(left)));
             (Some(*fraction), format!("{:.0}%{left}", fraction * 100.0))
         }
+        Stage::Waiting(wait) => match wait.usual {
+            None => (None, "Waiting for YouTube".to_owned()),
+            Some(usual) => match usual.checked_sub(wait.passed) {
+                None => (
+                    None,
+                    "Longer than usual, so it can be ready any moment".to_owned(),
+                ),
+                Some(left) => (
+                    Some(wait.passed.as_secs_f32() / usual.as_secs_f32()),
+                    format!("{} (an estimate)", time_text(left)),
+                ),
+            },
+        },
         Stage::Installing => (
             None,
             "Installing, this can take several minutes...".to_owned(),
@@ -2413,7 +2426,19 @@ impl App {
             Phase::Check => "Reading back your video".clone_into(&mut title),
             Phase::Upload => title.clone_from(&on_site),
         }
+        let wait = match job.stage() {
+            Stage::Waiting(wait) => Some(wait.clone()),
+            _ => None,
+        };
+        if wait.is_some() {
+            "YouTube is still working on this video".clone_into(&mut title);
+        }
         card(ui, &title, |ui| {
+            if wait.is_some() {
+                ui.label(
+                    "YouTube needs time for a new video, and only has a small version now, which cannot give your file back. The download starts by itself as soon as the full quality is there. Leave file2video open until then.",
+                );
+            }
             if phase == Phase::Check {
                 hint(
                     ui,
@@ -2457,7 +2482,19 @@ impl App {
                     }
                 });
             }
+            if let Some(wait) = &wait {
+                let rows = wait.rows.iter();
+                table(
+                    ui,
+                    rows.map(|(name, value)| (name.as_str(), value.as_str())),
+                );
+                hint(
+                    ui,
+                    "YouTube does not tell how far it is. The time is estimated from the length and the size of the video, and from how long it took the last times.",
+                );
+            }
             match phase {
+                Phase::Make if wait.is_some() => {}
                 Phase::Make => numbers(ui, job.main(), false),
                 Phase::Check => numbers(ui, job.check(), false),
                 Phase::Upload if several => {}
@@ -2479,6 +2516,16 @@ impl App {
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
                     job.cancel();
+                }
+                if wait.is_some()
+                    && ui
+                        .button("Do not wait")
+                        .on_hover_text(
+                            "Downloads the version that is there now. It probably does not give your file back.",
+                        )
+                        .clicked()
+                {
+                    job.hurry();
                 }
             });
             if !matches!(
@@ -3858,6 +3905,50 @@ mod tests {
         app.restore.links = "https://youtu.be/abcdefghijk".to_owned();
         frame(&mut app, &ctx, Vec::new());
         assert_eq!(app.restore.login, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_window_waits_for_youtube() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app(temp.path());
+        app.program = temp.path().join("worker");
+        let script = "#!/bin/sh\nread password\nprintf '@wait\\t3600\\t9000\\tYouTube has now\\t360p\\n' >&2\nread line\necho \"Error: $line\" >&2\nexit 1\n";
+        crate::common::make_script(&app.program, script);
+        let ctx = egui::Context::default();
+        app.task = Task::Restore;
+        app.job = Some(Job::start(&app.program, &[], None, &ctx).unwrap());
+        let waiting = |app: &App| {
+            let job = app.job.as_ref().unwrap();
+            matches!(job.stage(), Stage::Waiting(_))
+        };
+        let since = Instant::now();
+        while !waiting(&app) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            assert!(app.job.as_mut().unwrap().poll().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        frame_of(&mut app, &ctx, 2000.0, Vec::new());
+        let shapes = frame_of(&mut app, &ctx, 2000.0, Vec::new());
+        for text in [
+            "YouTube is still working on this video",
+            "360p",
+            "Do not wait",
+        ] {
+            find(&shapes, text);
+        }
+        let (fraction, text) = stage_text(app.job.as_ref().unwrap());
+        assert_eq!(fraction, Some(0.4));
+        assert_eq!(text, "about 1 h 30 min left (an estimate)");
+        app.job.as_mut().unwrap().hurry();
+        let outcome = loop {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            if let Some(outcome) = app.job.as_mut().unwrap().poll() {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(outcome, Outcome::Failed { message, .. } if message == "now"));
     }
 
     #[cfg(unix)]

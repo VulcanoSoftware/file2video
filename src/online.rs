@@ -77,7 +77,7 @@ pub const FPS: u8 = 30;
 /// Videos that take more seconds get larger pictures: up to 1080p, and up to
 /// 2160p. The sound and the background then take fewer bytes as well, but
 /// the largest sizes have to be downloaded in one of those.
-const LONG: [u64; 2] = [600, 3600];
+pub const LONG: [u64; 2] = [600, 3600];
 /// The shortest side of the largest pictures.
 pub const LARGEST: usize = 2160;
 /// The longest video that YouTube accepts, in seconds.

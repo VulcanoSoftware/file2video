@@ -339,7 +339,7 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 4. [Turn on YouTube](https://console.cloud.google.com/apis/library/youtube.googleapis.com): press *Enable*, for the project of step 3.
 5. Press *Connect YouTube* in the window, or run `youtube connect`, and log in with the same account. file2video finds the file in your Downloads folder by itself; otherwise drop it on the window, or use `--client <FILE>`.
 
-file2video then checks at once whether your account is ready, and says what is missing. That puts no video on your channel. Step 3 uses the "Personal mode" of Google: only you can use the registration, and nobody has to review it. You can also make a normal *Desktop app* client in the [Google Cloud Console](https://console.cloud.google.com/auth/clients), for example in a project that you already have. Then press *Publish app* under *Audience*, because Google otherwise ends the login after 7 days, and go on with *Advanced* when Google says that it has not verified the app.
+file2video then checks at once whether your account is ready, and says what is missing. What it does not notice then, the first upload tells before the video is made. The check puts no video on your channel. Step 3 uses the "Personal mode" of Google: only you can use the registration, and nobody has to review it. You can also make a normal *Desktop app* client in the [Google Cloud Console](https://console.cloud.google.com/auth/clients), for example in a project that you already have. Then press *Publish app* under *Audience*, because Google otherwise ends the login after 7 days, and go on with *Advanced* when Google says that it has not verified the app.
 
 Google allows about 100 uploads per day for your registration, and YouTube has its own daily limit for a channel. A video counts as one upload, however large it is. When a limit is reached, the video is still made and stays on your computer: send it later with the button *Upload to YouTube*, or with [`upload`](#upload-video).
 
@@ -351,8 +351,10 @@ Google allows about 100 uploads per day for your registration, and YouTube has i
 - [`upload`](#upload-video) sends a video that you made before.
 - When your account cannot upload yet, for example without a channel, file2video says so before it makes the video.
 
-**Restoring.** Give the link instead of a video to `decode`, `verify` or `open`; give the links of all videos when the file was spread over several. YouTube first shows a new video in low quality, which is not enough. Wait until 1080p or higher (the size of your video) can be chosen; for a long video that takes hours. YouTube does that by itself: you can close file2video and turn off your computer.
+**Restoring.** Give the link instead of a video to `decode`, `verify` or `open`; give the links of all videos when the file was spread over several. YouTube first shows a new video in low quality, which is not enough, and can take hours for the full quality of a long video. It does that by itself: you can turn off your computer after the upload. file2video looks whether YouTube is ready. If not, it says so, shows an estimate of the time that is left, and starts the download by itself when the full quality is there.
 
+- YouTube does not tell how far it is, or how large the original was. Every picture of a video for websites says that, and file2video can usually read it in the small versions too. The time is estimated from the length and the size of the video and from earlier waits, so it can be wrong. When YouTube still has no larger version after three times the longest estimate (and at least two hours), file2video tries the one that is there.
+- *Do not wait* in the window, or `--no-wait`, downloads the version that is there now.
 - YouTube has no official way to download. file2video uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), which needs [Deno](https://deno.com). The first time, it gets both from their official releases on GitHub, about 80 MB together, checks their SHA-256, and keeps them in its cache folder. It keeps yt-dlp up to date, because YouTube changes often.
 - The downloaded video is put next to the result, and removed when the file is back. After a wrong password or another failure it stays, so that the next try needs no download.
 
@@ -571,6 +573,7 @@ Recovers the original file from the video, or from a link to a video on [YouTube
 | `--width`, `--height` | Override resolution detection (both required together). |
 | `--block-size` | Override block-size detection. |
 | `--login-from <BROWSER>` | For a link: use your login in this browser (`firefox`, `chrome`, `edge`, `brave`, `chromium`, `opera`, `safari` or `vivaldi`). See [Other websites](#other-websites). Also for `verify` and `open`. |
+| `--no-wait` | For a YouTube link: download what is there now, also when YouTube is still working on the video. Smaller versions have often lost the file. Also for `verify` and `open`. |
 
 ### `upload <VIDEO>...`
 

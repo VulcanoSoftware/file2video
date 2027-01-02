@@ -4,7 +4,7 @@
 //! `FILE2VIDEO_WORKER` set. The first line on the worker's stdin is the
 //! password (so it never shows up in a process list); closing stdin cancels
 //! the job, also when the window crashes. Later lines answer questions
-//! (`yes` or `no`), or are `pause` and `continue`. The worker reports on stderr with
+//! (`yes` or `no`), or are `pause`, `continue` and `now` (stop waiting). The worker reports on stderr with
 //! tab-separated lines that start with `@`. Without the variable all of this
 //! is inactive.
 
@@ -24,6 +24,8 @@ static PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static MEASURING: AtomicBool = AtomicBool::new(false);
+/// Somebody does not want to wait any more.
+static HURRY: AtomicBool = AtomicBool::new(false);
 static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
 
 fn answer() -> MutexGuard<'static, Option<bool>> {
@@ -73,6 +75,7 @@ pub fn attach() -> Result<()> {
                     }
                     PAUSED.store(false, Ordering::Relaxed);
                 }
+                "now" => HURRY.store(true, Ordering::Relaxed),
                 line => *answer() = Some(line == "yes"),
             }
         }
@@ -241,6 +244,21 @@ pub fn live(rows: &[(&'static str, String)]) {
             .collect();
         send("live", &fields);
     }
+}
+
+/// Whether somebody asked to stop waiting since the last call.
+pub fn hurried() -> bool {
+    HURRY.swap(false, Ordering::Relaxed)
+}
+
+/// Waiting for a website, which takes about `usual` from the upload on.
+pub fn waiting(passed: Duration, usual: Option<Duration>, rows: &[(&'static str, String)]) {
+    let (passed, usual) = (passed.as_secs(), usual.map_or(0, |usual| usual.as_secs()));
+    let mut fields: Vec<&dyn std::fmt::Display> = vec![&passed, &usual];
+    for (name, value) in rows {
+        fields.extend([name as &dyn std::fmt::Display, value]);
+    }
+    send("wait", &fields);
 }
 
 /// What a job that makes a video is busy with.

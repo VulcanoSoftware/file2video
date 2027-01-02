@@ -598,7 +598,7 @@ impl App {
             self.login_choice(ui);
             hint(
                 ui,
-                "From YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. A website needs some time for a new video: wait until its full quality can be chosen there. The first time, file2video downloads yt-dlp to get videos, and Deno for YouTube (about 80 MB together).",
+                "From YouTube, Odysee, Rumble, VK Video, Rutube, Bilibili or Niconico. A website needs some time for a new video. file2video waits by itself until YouTube is ready; at the others, first look whether the full quality can be chosen. The first time, file2video downloads yt-dlp to get videos, and Deno for YouTube (about 80 MB together).",
             );
         });
         let restore = &mut self.restore;

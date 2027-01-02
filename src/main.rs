@@ -45,6 +45,7 @@ mod payload;
 mod photos;
 mod play;
 mod preview;
+mod processing;
 mod report;
 mod rights;
 mod rumble;
@@ -311,6 +312,10 @@ enum Operation {
         /// website.
         #[arg(long, value_enum, value_name = "BROWSER")]
         login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
         /// Override resolution detection (requires --height).
         #[arg(long, requires = "height")]
         width: Option<usize>,
@@ -336,6 +341,10 @@ enum Operation {
         /// website.
         #[arg(long, value_enum, value_name = "BROWSER")]
         login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Check that a video can be restored, without writing the file.
     Verify {
@@ -352,6 +361,10 @@ enum Operation {
         /// website.
         #[arg(long, value_enum, value_name = "BROWSER")]
         login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Show what a video contains, and whether it has a password.
     Info {
@@ -4004,6 +4017,23 @@ fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
 /// Gets the videos that somebody gave the link of.
 fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
     let is_link = |input: &PathBuf| input.to_str().is_some_and(sites::is_address);
+    let wait = match &cli.command {
+        Operation::Decode {
+            inputs, no_wait, ..
+        }
+        | Operation::Open {
+            inputs, no_wait, ..
+        }
+        | Operation::Verify {
+            inputs, no_wait, ..
+        } if !no_wait && inputs.iter().any(is_link) => Some(video::Tools {
+            ffmpeg: pick_ffmpeg(cli, video::Gpu::Off)?,
+            ffprobe: cli.ffprobe.clone(),
+            threads: cli.threads.unwrap_or(0),
+            gpu: video::Gpu::Off,
+        }),
+        _ => None,
+    };
     let (inputs, folder, login) = match &mut cli.command {
         // On the disk with room for what comes out of it.
         Operation::Decode {
@@ -4034,7 +4064,12 @@ fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
         Some(folder) => folder,
         None => fetch::waiting_room()?,
     };
-    fetch::Downloads::get(inputs, &folder, !cli.no_download, login)
+    let choices = fetch::Choices {
+        may_download: !cli.no_download,
+        login,
+        wait,
+    };
+    fetch::Downloads::get(inputs, &folder, &choices)
 }
 
 /// Does what somebody asked.
@@ -4179,6 +4214,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             height,
             block_size,
             login_from: _,
+            no_wait: _,
         } => {
             let job = Restoring {
                 password: &password,
@@ -4232,6 +4268,7 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
             original,
             password,
             login_from: _,
+            no_wait: _,
         } => {
             let package = original
                 .as_ref()

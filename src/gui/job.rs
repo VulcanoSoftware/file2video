@@ -70,6 +70,7 @@ enum Event {
     /// How many bytes are ready.
     Bytes(u64),
     Step(String),
+    Waiting(Wait),
     Measuring {
         step: u32,
         steps: u32,
@@ -133,6 +134,15 @@ fn parse(line: &str) -> Event {
                 value: unescape(fields.next()?),
             }),
             "live" => Event::Live(rows(fields)?),
+            "wait" => {
+                let mut number = || fields.next()?.parse().ok().map(Duration::from_secs);
+                let (passed, usual) = (number()?, number()?);
+                Event::Waiting(Wait {
+                    passed,
+                    usual: Some(usual).filter(|usual| !usual.is_zero()),
+                    rows: rows(fields)?,
+                })
+            }
             "phase" => Event::Phase(Phase::named(fields.next()?)?),
             "tube" => {
                 let site = site(fields.next()?)?;
@@ -207,9 +217,21 @@ pub enum Stage {
         fraction: f32,
         left: Option<Duration>,
     },
+    /// For a website.
+    Waiting(Wait),
     Installing,
     Finishing,
     Cancelling,
+}
+
+/// How long a website is busy with a video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    /// Since the upload.
+    pub passed: Duration,
+    /// How long it takes in all, if somebody can say that.
+    pub usual: Option<Duration>,
+    pub rows: Vec<(String, String)>,
 }
 
 /// A property of the job, such as the hardware it runs on.
@@ -525,6 +547,11 @@ impl Job {
         }
     }
 
+    /// Goes on without waiting for a website.
+    pub fn hurry(&mut self) {
+        self.tell("now\n");
+    }
+
     pub fn question(&self) -> Option<&Question> {
         self.question.as_ref()
     }
@@ -624,6 +651,10 @@ impl Job {
                 Event::Measuring { step, steps } => {
                     self.slowed = true;
                     self.stage = Stage::Measuring { step, steps };
+                }
+                Event::Waiting(wait) => {
+                    self.slowed = true;
+                    self.stage = Stage::Waiting(wait);
                 }
                 Event::Detail(detail) => {
                     let same = |known: &&mut Detail| {

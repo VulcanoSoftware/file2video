@@ -961,3 +961,129 @@ fn a_link_is_downloaded_and_restored() {
         "{said}"
     );
 }
+
+/// Like YouTube while it works on a new video: every look at it takes the next
+/// of these versions, and the last one stays.
+#[cfg(unix)]
+fn slow_imitation(server: &Server, looks: &[&str]) -> PathBuf {
+    let path = server.path("yt-dlp");
+    for (number, look) in looks.iter().enumerate() {
+        fs::write(server.path(&format!("look{number}")), look).unwrap();
+    }
+    let folder = server.folder.path().display();
+    let last = looks.len() - 1;
+    let script = format!(
+        r#"#!/bin/sh
+here="{folder}"
+case " $* " in
+*" --dump-json "*)
+    number=$(cat "$here/looks" 2>/dev/null || echo 0)
+    echo "look $number" >> "$here/asked"
+    [ "$number" -lt {last} ] && echo $((number + 1)) > "$here/looks"
+    look=$(cat "$here/look$number")
+    case "$look" in ERROR*) echo "$look" >&2; exit 1;; esac
+    echo "$look";;
+*" --output=start."*)
+    echo "start" >> "$here/asked"
+    cp "$here/small.mp4" start.mp4;;
+*)
+    echo "download" >> "$here/asked"
+    cp "$here/a.mp4" file2video-x.mp4
+    echo "@ready 1920x1080 vp9 file2video-x.mp4";;
+esac
+"#
+    );
+    common::make_script(&path, script);
+    path
+}
+
+#[cfg(unix)]
+const BUSY: &str = "ERROR: [youtube] x: Video unavailable. We're processing this video.";
+#[cfg(unix)]
+const SMALL: &str = r#"{"duration":60,"formats":[{"format_id":"18","width":640,"height":360,"vcodec":"avc1","tbr":500}]}"#;
+#[cfg(unix)]
+const LARGE: &str = r#"{"duration":60,"formats":[{"format_id":"18","width":640,"height":360,"vcodec":"avc1"},{"format_id":"248","width":1920,"height":1080,"vcodec":"vp9"}]}"#;
+
+#[cfg(unix)]
+#[test]
+fn restoring_waits_until_youtube_is_ready() {
+    let server = Server::start();
+    let data = server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--online", "--no-password"]);
+    let small = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", "a.mp4", "-vf", "scale=-2:360"])
+        .args(["-c:v", "libx264", "-b:v", "500k", "small.mp4"])
+        .current_dir(server.folder.path())
+        .status();
+    assert!(small.unwrap().success());
+    let program = slow_imitation(&server, &[BUSY, SMALL, SMALL, LARGE]);
+    let run = |arguments: &[&str]| {
+        let mut command = server.command(arguments);
+        let output = command.env("FILE2VIDEO_YT_DLP", &program).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{said}");
+        let asked = fs::read_to_string(server.path("asked")).unwrap();
+        fs::remove_file(server.path("asked")).unwrap();
+        (said, asked)
+    };
+    let link = "https://youtu.be/abcdefghijk";
+    let (said, asked) = run(&["decode", link, "b.bin"]);
+    // The small version was enough to know how large the original is, once.
+    assert_eq!(asked, "look 0\nlook 1\nstart\nlook 2\nlook 3\ndownload\n");
+    for text in [
+        "YouTube is still working on this video",
+        "YouTube has now: nothing yet",
+        "YouTube has now: 360p. Your file needs: 1080p",
+        "min left; this is an estimate",
+        "YouTube is ready with the video",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    assert!(fs::read(server.path("b.bin")).unwrap() == data);
+    // It is ready now, so nobody has to wait.
+    let (said, asked) = run(&["decode", link, "c.bin"]);
+    assert!(!said.contains("still working"), "{said}");
+    assert!(asked.ends_with("download\n"), "{asked}");
+    fs::remove_file(server.path("looks")).unwrap();
+    let (said, asked) = run(&["decode", link, "d.bin", "--no-wait"]);
+    assert_eq!(asked, "download\n", "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn somebody_can_stop_waiting() {
+    let server = Server::start();
+    server.file("data.bin", 50_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--online", "--no-password"]);
+    let program = slow_imitation(&server, &[BUSY]);
+    let start = || {
+        server
+            .command(&["verify", "https://youtu.be/abcdefghijk"])
+            .env("FILE2VIDEO_YT_DLP", &program)
+            .env("FILE2VIDEO_WORKER", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for goes_on in [true, false] {
+        let mut child = start();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"\n").unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        lines
+            .find(|line| line.as_ref().is_ok_and(|line| line.starts_with("@wait\t")))
+            .unwrap()
+            .unwrap();
+        if goes_on {
+            stdin.write_all(b"now\n").unwrap();
+        } else {
+            drop(stdin);
+        }
+        let said: Vec<String> = lines.map(Result::unwrap).collect();
+        assert_eq!(child.wait().unwrap().success(), goes_on, "{said:?}");
+        let asked = fs::read_to_string(server.path("asked")).unwrap();
+        assert_eq!(asked.contains("download"), goes_on, "{asked}");
+        fs::remove_file(server.path("asked")).unwrap();
+    }
+}

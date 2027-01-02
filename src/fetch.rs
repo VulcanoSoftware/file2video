@@ -5,8 +5,9 @@
 //! needed. For YouTube it needs Deno, which runs a script of YouTube.
 
 use crate::download::{cache_dir, ensure_safe_cache, executable, make_folder};
+use crate::processing::Waiter;
 use crate::sites::{self, Browser, Link, Site};
-use crate::{details, web, worker};
+use crate::{details, video, web, worker};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -64,7 +65,8 @@ fn deno_name() -> Option<String> {
     (!is_musl()).then(|| format!("deno-{}-{system}.zip", std::env::consts::ARCH))
 }
 
-fn tools() -> PathBuf {
+/// Where the programs are.
+pub fn tools() -> PathBuf {
     cache_dir().join("youtube")
 }
 
@@ -208,22 +210,29 @@ fn known(folder: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// The programs that get videos.
-struct Tools {
+pub struct Programs {
     yt_dlp: PathBuf,
     /// What yt-dlp should use for the script of YouTube.
     script: Option<String>,
+    login: Option<Browser>,
 }
 
-impl Tools {
+impl Programs {
     /// Only YouTube needs Deno. `now` also looks for a new yt-dlp when it is
     /// recent.
-    fn find(may_download: bool, now: bool, youtube: bool) -> Result<Self> {
+    fn find(choices: &Choices, now: bool, youtube: bool) -> Result<Self> {
+        let &Choices {
+            may_download,
+            login,
+            ..
+        } = choices;
         let folder = tools();
         // One that somebody chose, for example in a test.
         if let Some(yt_dlp) = std::env::var_os("FILE2VIDEO_YT_DLP") {
             return Ok(Self {
                 yt_dlp: yt_dlp.into(),
                 script: youtube.then(|| "node".into()),
+                login,
             });
         }
         ensure_safe_cache()?;
@@ -235,6 +244,7 @@ impl Tools {
                 )?,
                 script: youtube
                     .then(|| known("deno").map_or("node".into(), |deno| script(&deno))),
+                login,
             });
         }
         details::step("Getting yt-dlp, which downloads videos");
@@ -255,6 +265,7 @@ impl Tools {
             return Ok(Self {
                 yt_dlp,
                 script: None,
+                login,
             });
         }
         let deno = get_deno(&folder);
@@ -269,8 +280,123 @@ impl Tools {
         Ok(Self {
             yt_dlp,
             script: Some(script),
+            login,
         })
     }
+
+    /// What yt-dlp always has to know, without what it has to do.
+    pub fn arguments(&self, link: &Link) -> Vec<String> {
+        let mut arguments: Vec<String> = [
+            "--ignore-config",
+            "--no-playlist",
+            "--no-colors",
+            "--newline",
+            "--progress",
+            "--no-mtime",
+        ]
+        .map(str::to_owned)
+        .into();
+        if let Some(script) = self.script.as_ref().filter(|_| link.site == Site::YouTube) {
+            arguments.push(format!("--js-runtimes={script}"));
+        }
+        if let Some(browser) = self.login {
+            arguments.push(format!("--cookies-from-browser={browser}"));
+        }
+        arguments.push(format!(
+            "--progress-template=download:{PROGRESS}%(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
+        ));
+        arguments
+    }
+
+    /// Runs yt-dlp for a link, and gives every line that it writes to `heard`.
+    /// That says whether it should go on.
+    pub fn run(
+        &self,
+        link: &Link,
+        mut arguments: Vec<String>,
+        folder: &Path,
+        mut heard: impl FnMut(&str) -> bool,
+    ) -> std::result::Result<Run, Failure> {
+        // After this, nothing can be an option.
+        arguments.extend(["--".into(), link.address.clone()]);
+        let mut command = Command::new(&self.yt_dlp);
+        command
+            .args(arguments)
+            .current_dir(folder)
+            // Names can have any letter, also on Windows.
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::log::command(&command);
+        let child = command
+            .spawn()
+            .with_context(|| format!("could not run {}", self.yt_dlp.display()));
+        let mut child = child.map_err(Failure::Other)?;
+        let (sender, lines) = channel();
+        let (output, errors) = (child.stdout.take(), child.stderr.take());
+        let errors = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            for line in BufReader::new(errors.expect("stderr is piped")).split(b'\n') {
+                let Ok(line) = line else { break };
+                let line = String::from_utf8_lossy(&line).trim().to_owned();
+                crate::log::note(format_args!("yt-dlp: {line}"));
+                said.push(line);
+            }
+            said
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(output.expect("stdout is piped")).split(b'\n') {
+                let Ok(line) = line else { break };
+                if sender
+                    .send(String::from_utf8_lossy(&line).trim().to_owned())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        loop {
+            if let Err(error) = worker::check() {
+                // It continues here the next time.
+                stop(&mut child);
+                return Err(Failure::Final(error.into()));
+            }
+            let line = match lines.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if !heard(&line) {
+                stop(&mut child);
+                return Ok(Run {
+                    worked: false,
+                    said: Vec::new(),
+                });
+            }
+        }
+        let worked = child.wait().is_ok_and(|status| status.success());
+        let said = errors.join().unwrap_or_default();
+        Ok(Run { worked, said })
+    }
+}
+
+/// How yt-dlp ended.
+pub struct Run {
+    pub worked: bool,
+    /// Its messages.
+    pub said: Vec<String>,
+}
+
+/// How somebody wants to get videos.
+pub struct Choices {
+    /// Whether programs may be downloaded.
+    pub may_download: bool,
+    /// The browser with a login for the website.
+    pub login: Option<Browser>,
+    /// Reads the small versions of a video that YouTube is still working on.
+    /// Without it, this does not wait for the large one.
+    pub wait: Option<video::Tools>,
 }
 
 fn script(deno: &Path) -> String {
@@ -285,12 +411,7 @@ pub struct Downloads {
 impl Downloads {
     /// Replaces every link by a video in `folder`. That video stays when the
     /// job fails, because getting it can take hours.
-    pub fn get(
-        inputs: &mut [PathBuf],
-        folder: &Path,
-        may_download: bool,
-        login: Option<Browser>,
-    ) -> Result<Option<Self>> {
+    pub fn get(inputs: &mut [PathBuf], folder: &Path, choices: &Choices) -> Result<Option<Self>> {
         let links = inputs
             .iter_mut()
             .filter(|input| input.to_str().is_some_and(sites::is_address));
@@ -307,7 +428,7 @@ impl Downloads {
             folder.display()
         );
         let youtube = links.iter().any(|(link, _)| link.site == Site::YouTube);
-        let mut tools = Tools::find(may_download, false, youtube)?;
+        let mut programs = Programs::find(choices, false, youtube)?;
         let mut files: Vec<(Site, PathBuf)> = Vec::new();
         let count = links.len();
         for (index, (link, input)) in links.iter_mut().enumerate() {
@@ -316,20 +437,31 @@ impl Downloads {
                 _ => format!(" {} of {count}", index + 1),
             };
             let site = link.site.name();
-            details::step(&format!("Downloading video{number} from {site}"));
-            eprintln!("Downloading video{number} from {}...", link.address);
-            let found = match get(&tools, link, folder, login) {
+            let get = |programs: &Programs| {
+                if let Some(tools) = choices.wait.as_ref().filter(|_| link.site == Site::YouTube) {
+                    Waiter {
+                        programs,
+                        link,
+                        tools,
+                    }
+                    .wait()?;
+                }
+                details::step(&format!("Downloading video{number} from {site}"));
+                eprintln!("Downloading video{number} from {}...", link.address);
+                get(programs, link, folder)
+            };
+            let found = match get(&programs) {
                 Ok(found) => found,
                 Err(Failure::Final(error)) => return Err(error),
                 Err(Failure::Other(error)) => {
-                    if !may_download {
+                    if !choices.may_download {
                         return Err(error);
                     }
                     // Websites often change something, and then there is a new
                     // yt-dlp soon.
                     eprintln!("{error:#}\nTrying again with the newest yt-dlp...");
-                    tools = Tools::find(may_download, true, youtube)?;
-                    get(&tools, link, folder, login).map_err(Failure::into_error)?
+                    programs = Programs::find(choices, true, youtube)?;
+                    get(&programs).map_err(Failure::into_error)?
                 }
             };
             **input = found.clone();
@@ -375,14 +507,15 @@ impl Downloads {
     }
 }
 
-enum Failure {
+/// Why there is no video.
+pub enum Failure {
     /// Another yt-dlp will not help.
     Final(anyhow::Error),
     Other(anyhow::Error),
 }
 
 impl Failure {
-    fn into_error(self) -> anyhow::Error {
+    pub fn into_error(self) -> anyhow::Error {
         match self {
             Self::Final(error) | Self::Other(error) => error,
         }
@@ -390,50 +523,36 @@ impl Failure {
 }
 
 /// Lines of yt-dlp that are for us start with these.
-const PROGRESS: &str = "@progress ";
+pub const PROGRESS: &str = "@progress ";
 const READY: &str = "@ready ";
 
 /// What yt-dlp has to do for this video.
-fn arguments(tools: &Tools, link: &Link, login: Option<Browser>) -> Vec<String> {
-    let mut arguments: Vec<String> = [
-        "--ignore-config",
-        "--no-playlist",
-        "--no-colors",
-        "--newline",
-        "--progress",
-        "--no-simulate",
-        "--no-mtime",
-        "--retries=20",
-        "--fragment-retries=20",
-        "--concurrent-fragments=4",
-        // Otherwise a video with a hole looks ready, and the next try uses it
-        // again.
-        "--abort-on-unavailable-fragments",
-        // What was uploaded, if the website gives that: Odysee does. Otherwise
-        // only the pictures matter. A video in VP9 came back from YouTube
-        // without a single error, so that goes before others of the same size.
-        "--format=original/bv/b",
-        "--format-sort=res,fps,vcodec:vp9",
-    ]
-    .map(str::to_owned)
-    .into();
-    if let Some(script) = tools.script.as_ref().filter(|_| link.site == Site::YouTube) {
-        arguments.push(format!("--js-runtimes={script}"));
-    }
-    if let Some(browser) = login {
-        arguments.push(format!("--cookies-from-browser={browser}"));
-    }
-    arguments.push(format!(
-        "--progress-template=download:{PROGRESS}%(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
-    ));
+fn arguments(programs: &Programs, link: &Link) -> Vec<String> {
+    let mut arguments = programs.arguments(link);
+    arguments.extend(
+        [
+            "--no-simulate",
+            "--retries=20",
+            "--fragment-retries=20",
+            "--concurrent-fragments=4",
+            // Otherwise a video with a hole looks ready, and the next try uses
+            // it again.
+            "--abort-on-unavailable-fragments",
+            // What was uploaded, if the website gives that: Odysee does.
+            // Otherwise only the pictures matter. A video in VP9 came back from
+            // YouTube without a single error, so that goes before others of the
+            // same size.
+            "--format=original/bv/b",
+            "--format-sort=res,fps,vcodec:vp9",
+        ]
+        .map(str::to_owned),
+    );
     arguments.push(format!(
         "--print=after_move:{READY}%(width)sx%(height)s %(vcodec)s %(filepath)s"
     ));
     // Another version gets another name, so that a job that failed with a
     // small one does not use it again.
     arguments.push("--output=file2video-%(id)s-%(height)sp-%(format_id)s.%(ext)s".into());
-    arguments.push("--".into());
-    arguments.push(link.address.clone());
     arguments
 }
 
@@ -456,66 +575,11 @@ fn stop(child: &mut Child) {
 }
 
 /// Downloads one video.
-fn get(
-    tools: &Tools,
-    link: &Link,
-    folder: &Path,
-    login: Option<Browser>,
-) -> std::result::Result<PathBuf, Failure> {
+fn get(programs: &Programs, link: &Link, folder: &Path) -> std::result::Result<PathBuf, Failure> {
     let site = link.site.name();
-    let mut command = Command::new(&tools.yt_dlp);
-    command
-        .args(arguments(tools, link, login))
-        .current_dir(folder)
-        // Names can have any letter, also on Windows.
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::log::command(&command);
-    let start = || -> Result<Child> {
-        command
-            .spawn()
-            .with_context(|| format!("could not run {}", tools.yt_dlp.display()))
-    };
-    let mut start = start;
-    let mut child = start().map_err(Failure::Other)?;
-    let (sender, lines) = channel();
-    let (output, errors) = (child.stdout.take(), child.stderr.take());
-    let errors = std::thread::spawn(move || {
-        let mut said = Vec::new();
-        for line in BufReader::new(errors.expect("stderr is piped")).split(b'\n') {
-            let Ok(line) = line else { break };
-            let line = String::from_utf8_lossy(&line).trim().to_owned();
-            crate::log::note(format_args!("yt-dlp: {line}"));
-            said.push(line);
-        }
-        said
-    });
-    std::thread::spawn(move || {
-        for line in BufReader::new(output.expect("stdout is piped")).split(b'\n') {
-            let Ok(line) = line else { break };
-            if sender
-                .send(String::from_utf8_lossy(&line).trim().to_owned())
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
     let mut ready = None;
     let mut told = std::time::Instant::now();
-    loop {
-        if let Err(error) = worker::check() {
-            // It continues here the next time.
-            stop(&mut child);
-            return Err(Failure::Final(error.into()));
-        }
-        let line = match lines.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+    let run = programs.run(link, arguments(programs, link), folder, |line| {
         if let Some((done, all)) = line.strip_prefix(PROGRESS).and_then(progress) {
             if all > 1 {
                 worker::progress(done.min(all - 1), all);
@@ -531,15 +595,14 @@ fn get(
         } else {
             crate::log::note(format_args!("yt-dlp: {line}"));
         }
-    }
-    let status = child.wait();
-    let said = errors.join().unwrap_or_default();
+        true
+    })?;
     let found = ready.as_deref().and_then(|line| {
         let mut words = line.splitn(3, ' ');
         Some((words.next()?, words.next()?, words.next()?))
     });
     if let Some((size, codec, file)) = found
-        && status.is_ok_and(|status| status.success())
+        && run.worked
     {
         let file = folder.join(file);
         if file.is_file() {
@@ -550,11 +613,11 @@ fn get(
             return Ok(file);
         }
     }
-    Err(problem(&said, link.site))
+    Err(problem(&run.said, link.site))
 }
 
 /// The bytes that are here, and all of them.
-fn progress(line: &str) -> Option<(u64, u64)> {
+pub fn progress(line: &str) -> Option<(u64, u64)> {
     let mut numbers = line
         .split(' ')
         .map(|number| number.parse::<f64>().ok().map(|number| number as u64));
@@ -564,7 +627,7 @@ fn progress(line: &str) -> Option<(u64, u64)> {
 }
 
 /// What went wrong, from the messages of yt-dlp.
-fn problem(said: &[String], site: Site) -> Failure {
+pub fn problem(said: &[String], site: Site) -> Failure {
     let name = site.name();
     let error = said
         .iter()
@@ -673,26 +736,39 @@ mod tests {
         assert!(text.contains("Niconico only gives"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_cannot_become_an_option() {
-        let tools = Tools {
-            yt_dlp: "yt-dlp".into(),
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("yt-dlp");
+        crate::common::make_script(&program, "#!/bin/sh\nfor one; do echo \"$one\"; done\n");
+        let programs = Programs {
+            yt_dlp: program,
             script: Some("node".into()),
+            login: None,
         };
         let link = Link::parse("https://youtu.be/-----------").unwrap();
-        let arguments = arguments(&tools, &link, None);
-        assert_eq!(arguments[arguments.len() - 2], "--");
-        assert!(arguments[arguments.len() - 1].starts_with("https://"));
+        let mut got = Vec::new();
+        let run = programs.run(&link, arguments(&programs, &link), temp.path(), |line| {
+            got.push(line.to_owned());
+            true
+        });
+        assert!(run.is_ok_and(|run| run.worked));
+        let [.., end, address] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(end == "--" && address.starts_with("https://"), "{got:?}");
     }
 
     #[test]
     fn only_youtube_needs_a_script_and_only_a_choice_uses_a_login() {
-        let tools = Tools {
-            yt_dlp: "yt-dlp".into(),
-            script: Some("node".into()),
-        };
         let asked = |link: &str, login| {
-            let arguments = arguments(&tools, &Link::parse(link).unwrap(), login);
+            let programs = Programs {
+                yt_dlp: "yt-dlp".into(),
+                script: Some("node".into()),
+                login,
+            };
+            let arguments = arguments(&programs, &Link::parse(link).unwrap());
             let has = |start: &str| arguments.iter().any(|text| text.starts_with(start));
             (has("--js-runtimes"), has("--cookies-from-browser=firefox"))
         };
