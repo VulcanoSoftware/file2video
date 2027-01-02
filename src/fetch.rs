@@ -370,7 +370,7 @@ impl Programs {
             if !heard(&line) {
                 stop(&mut child);
                 return Ok(Run {
-                    worked: false,
+                    worked: true,
                     said: Vec::new(),
                 });
             }
@@ -383,6 +383,7 @@ impl Programs {
 
 /// How yt-dlp ended.
 pub struct Run {
+    /// Also when it was told to stop.
     pub worked: bool,
     /// Its messages.
     pub said: Vec<String>,
@@ -437,14 +438,19 @@ impl Downloads {
                 _ => format!(" {} of {count}", index + 1),
             };
             let site = link.site.name();
-            let get = |programs: &Programs| {
-                if let Some(tools) = choices.wait.as_ref().filter(|_| link.site == Site::YouTube) {
-                    Waiter {
+            let mut wait = choices.wait.as_ref();
+            wait = wait.filter(|_| link.site == Site::YouTube);
+            let mut get = |programs: &Programs| {
+                if let Some(tools) = wait {
+                    let waiter = Waiter {
                         programs,
                         link,
                         tools,
+                    };
+                    // Another try does not have to wait again.
+                    if waiter.wait()? {
+                        wait = None;
                     }
-                    .wait()?;
                 }
                 details::step(&format!("Downloading video{number} from {site}"));
                 eprintln!("Downloading video{number} from {}...", link.address);

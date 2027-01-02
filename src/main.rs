@@ -3854,7 +3854,14 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    let downloads = download_links(&mut cli)?;
+    let threads = threads(&cli, &config);
+    // Before anything uses the threads, which the wait for a website does.
+    if threads != 0 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()?;
+    }
+    let downloads = download_links(&mut cli, threads)?;
     let restored = work(cli, &config);
     if let Some(downloads) = downloads {
         match restored {
@@ -4014,8 +4021,22 @@ fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
     }
 }
 
+/// How many threads may work; 0 for all.
+fn threads(cli: &Cli, config: &Config) -> usize {
+    let gentle = || cli.gentle.then(gentle::threads);
+    cli.threads.or_else(gentle).or(config.threads).unwrap_or(0)
+}
+
+/// Whether one of these is a link to YouTube.
+fn from_youtube(inputs: &[PathBuf]) -> bool {
+    let links = inputs.iter().filter_map(|input| input.to_str());
+    links
+        .filter(|input| sites::is_address(input))
+        .any(|link| sites::Link::parse(link).is_ok_and(|link| link.site == Site::YouTube))
+}
+
 /// Gets the videos that somebody gave the link of.
-fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
+fn download_links(cli: &mut Cli, threads: usize) -> Result<Option<fetch::Downloads>> {
     let is_link = |input: &PathBuf| input.to_str().is_some_and(sites::is_address);
     let wait = match &cli.command {
         Operation::Decode {
@@ -4026,10 +4047,10 @@ fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
         }
         | Operation::Verify {
             inputs, no_wait, ..
-        } if !no_wait && inputs.iter().any(is_link) => Some(video::Tools {
+        } if !no_wait && from_youtube(inputs) => Some(video::Tools {
             ffmpeg: pick_ffmpeg(cli, video::Gpu::Off)?,
             ffprobe: cli.ffprobe.clone(),
-            threads: cli.threads.unwrap_or(0),
+            threads,
             gpu: video::Gpu::Off,
         }),
         _ => None,
@@ -4074,8 +4095,7 @@ fn download_links(cli: &mut Cli) -> Result<Option<fetch::Downloads>> {
 
 /// Does what somebody asked.
 fn work(cli: Cli, config: &Config) -> Result<()> {
-    let gentle = || cli.gentle.then(gentle::threads);
-    let threads = cli.threads.or_else(gentle).or(config.threads).unwrap_or(0);
+    let threads = threads(&cli, config);
     let calibration = cli
         .calibration
         .clone()
@@ -4085,12 +4105,6 @@ fn work(cli: Cli, config: &Config) -> Result<()> {
         calibration: &calibration,
         quiet: false,
     };
-    // Before anything uses the threads.
-    if threads != 0 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()?;
-    }
     let alone = needs_no_ffmpeg(&cli, config)?;
     // An upload only looks at some frames.
     let with_video = uses_video(&cli) && !alone && !matches!(cli.command, Operation::Upload { .. });
@@ -5200,6 +5214,18 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_youtube_makes_restoring_wait() {
+        let is = |inputs: &[&str]| {
+            let inputs: Vec<_> = inputs.iter().map(PathBuf::from).collect();
+            from_youtube(&inputs)
+        };
+        assert!(is(&["a.mp4", "https://youtu.be/abcdefghijk"]));
+        // These may need no FFmpeg at all.
+        assert!(!is(&["a.mp4", "https://rumble.com/v1abcd-notes.html"]));
+        assert!(!is(&["youtube.mp4"]));
+    }
 
     #[test]
     fn the_window_always_finds_a_safe_name() {

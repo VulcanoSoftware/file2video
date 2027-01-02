@@ -29,6 +29,8 @@ const START: f64 = 12.0;
 /// After a longer time without a look, for example because the computer slept,
 /// nobody knows when YouTube was ready.
 const BLIND: Duration = Duration::from_secs(900);
+/// How often reading the start of a version may fail.
+const READS: u32 = 3;
 /// How often looking may fail before this gives up.
 const TRIES: u32 = 10;
 
@@ -213,7 +215,8 @@ pub struct Waiter<'a> {
 
 impl Waiter<'_> {
     /// Returns when the video can be downloaded, or when waiting has no use.
-    pub fn wait(&self) -> Result<(), Failure> {
+    /// False when this could not find out anything.
+    pub fn wait(&self) -> Result<bool, Failure> {
         worker::hurried();
         details::step("Looking whether YouTube is ready with the video");
         let mut look = match self.look() {
@@ -222,7 +225,7 @@ impl Waiter<'_> {
                 worker::check().map_err(|error| Failure::Final(error.into()))?;
                 crate::log::note(format_args!("No look at YouTube: {:#}", error.into_error()));
                 // The download says what is wrong.
-                return Ok(());
+                return Ok(false);
             }
         };
         let (started, pace) = (Instant::now(), Pace::read());
@@ -234,8 +237,16 @@ impl Waiter<'_> {
             // Nobody waits for a video that is there for a long time.
             let most = (3 * usual(look.length, LARGEST, pace)).max(Duration::from_secs(2 * 3600));
             if needed.is_none() && side > read && side < LARGEST && age <= most {
-                read = side;
-                needed = self.original(&look)?;
+                match self.original(&look) {
+                    Ok(side_of_original) => (needed, read) = (side_of_original, side),
+                    // A larger version comes, and otherwise the next look
+                    // tries it again.
+                    Err(Failure::Other(error)) if side < USEFUL => {
+                        crate::log::note(format_args!("Could not read the start: {error:#}"));
+                    }
+                    // Without it, nobody knows whether this version is enough.
+                    Err(error) => return Err(error),
+                }
             }
             let usual = (look.length > 0.0).then(|| {
                 let long = look.length > online::LONG[1] as f64;
@@ -252,7 +263,7 @@ impl Waiter<'_> {
                             Pace::learn(age, usual);
                         }
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 Next::GiveUp => {
                     if let Some(needed) = needed {
@@ -260,7 +271,7 @@ impl Waiter<'_> {
                             "Warning: YouTube has {side}p after all this time, and not the {needed}p of the original. Trying it with that."
                         );
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 Next::Wait => {}
             }
@@ -272,7 +283,7 @@ impl Waiter<'_> {
             }
             if !self.rest(&look, needed, age, usual)? {
                 eprintln!("Not waiting for YouTube any longer.");
-                return Ok(());
+                return Ok(true);
             }
             last = age;
             match self.look() {
@@ -348,23 +359,38 @@ impl Waiter<'_> {
 
     /// The shortest side of the original, when the best version tells that.
     fn original(&self, look: &Look) -> Result<Option<usize>, Failure> {
+        let mut tries = 1;
+        loop {
+            match self.read(look) {
+                Err(Failure::Other(error)) if tries < READS => {
+                    crate::log::note(format_args!("Could not read the start: {error:#}"));
+                    tries += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn read(&self, look: &Look) -> Result<Option<usize>, Failure> {
         let Some((width, height, name)) = &look.best else {
             return Ok(None);
         };
-        let Ok(folder) = tempfile::tempdir() else {
-            return Ok(None);
-        };
+        let folder = tempfile::tempdir().map_err(|error| Failure::Other(error.into()))?;
         let mut arguments = self.programs.arguments(self.link);
         arguments.extend([
             format!("--format={name}"),
             "--no-part".into(),
             "--output=start.%(ext)s".into(),
         ]);
-        self.programs
+        let run = self
+            .programs
             .run(self.link, arguments, folder.path(), |line| {
                 let done = line.strip_prefix(PROGRESS).and_then(fetch::progress);
                 done.is_none_or(|(done, _)| done < look.start)
             })?;
+        if !run.worked {
+            return Err(fetch::problem(&run.said, self.link.site));
+        }
         let files = fs::read_dir(folder.path()).into_iter().flatten().flatten();
         let mut files = files.map(|file| file.path());
         let found = files.find_map(|file| {

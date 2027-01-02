@@ -985,9 +985,11 @@ case " $* " in
     echo "$look";;
 *" --output=start."*)
     echo "start" >> "$here/asked"
+    if rm "$here/broken" 2>/dev/null; then echo "ERROR: HTTP Error 403" >&2; exit 1; fi
     cp "$here/small.mp4" start.mp4;;
 *)
     echo "download" >> "$here/asked"
+    if rm "$here/broken" 2>/dev/null; then echo "ERROR: HTTP Error 403" >&2; exit 1; fi
     cp "$here/a.mp4" file2video-x.mp4
     echo "@ready 1920x1080 vp9 file2video-x.mp4";;
 esac
@@ -1040,10 +1042,12 @@ fn restoring_waits_until_youtube_is_ready() {
         assert!(said.contains(text), "{text}: {said}");
     }
     assert!(fs::read(server.path("b.bin")).unwrap() == data);
-    // It is ready now, so nobody has to wait.
-    let (said, asked) = run(&["decode", link, "c.bin"]);
+    // It is ready now, so nobody has to wait. Reading the start fails once,
+    // which says nothing about the size. The wait and the work share threads.
+    fs::write(server.path("broken"), "").unwrap();
+    let (said, asked) = run(&["decode", link, "c.bin", "--threads", "2"]);
     assert!(!said.contains("still working"), "{said}");
-    assert!(asked.ends_with("download\n"), "{asked}");
+    assert_eq!(asked, "look 3\nstart\nstart\ndownload\n");
     fs::remove_file(server.path("looks")).unwrap();
     let (said, asked) = run(&["decode", link, "d.bin", "--no-wait"]);
     assert_eq!(asked, "download\n", "{said}");
@@ -1076,6 +1080,8 @@ fn somebody_can_stop_waiting() {
             .unwrap()
             .unwrap();
         if goes_on {
+            // The first download fails, and the next one does not wait again.
+            fs::write(server.path("broken"), "").unwrap();
             stdin.write_all(b"now\n").unwrap();
         } else {
             drop(stdin);
@@ -1083,7 +1089,9 @@ fn somebody_can_stop_waiting() {
         let said: Vec<String> = lines.map(Result::unwrap).collect();
         assert_eq!(child.wait().unwrap().success(), goes_on, "{said:?}");
         let asked = fs::read_to_string(server.path("asked")).unwrap();
-        assert_eq!(asked.contains("download"), goes_on, "{asked}");
+        let downloads = if goes_on { "download\ndownload\n" } else { "" };
+        let looks = asked.strip_suffix(downloads).unwrap();
+        assert!(looks.lines().all(|line| line == "look 0"), "{asked}");
         fs::remove_file(server.path("asked")).unwrap();
     }
 }
