@@ -24,6 +24,7 @@ pub const HARDWARE_ENCODERS: [&str; 5] = [
 // Returns the cached downloaded full build when one already exists, without
 // downloading anything (used by commands that must not touch the network).
 pub fn cached() -> Option<PathBuf> {
+    ensure_safe_cache().ok()?;
     let ffmpeg = cache_dir().join(executable("ffmpeg"));
     (fs::metadata(&ffmpeg).is_ok() && ffmpeg_works(&ffmpeg)).then_some(ffmpeg)
 }
@@ -143,6 +144,7 @@ pub fn install() -> Result<PathBuf> {
     let cache = cache_dir();
     let ffmpeg = cache.join(executable("ffmpeg"));
     let ffprobe = cache.join(executable("ffprobe"));
+    ensure_safe_cache()?;
     if is_installed(&ffmpeg, &ffprobe) {
         return Ok(ffmpeg);
     }
@@ -293,7 +295,43 @@ fn find_binary(root: &Path, name: &str) -> Result<PathBuf> {
     found.with_context(|| format!("no {name} binary found in the downloaded archives"))
 }
 
+/// Where downloads are kept. Programs in it also start from other folders, so
+/// this never depends on the current one.
 pub fn cache_dir() -> PathBuf {
+    let place = cache_place();
+    std::path::absolute(&place).unwrap_or(place)
+}
+
+/// Where the cache is when nothing says where it should be.
+fn shared_place() -> PathBuf {
+    std::env::temp_dir().join("file2video")
+}
+
+/// Fails when somebody else can put programs in the cache. Without a home, it
+/// is in a folder of everybody, where others can make it first. Any other
+/// place is the choice of the user.
+pub fn ensure_safe_cache() -> Result<()> {
+    if cache_place() == shared_place() {
+        ensure_ours(&cache_dir())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_ours(folder: &Path) -> Result<()> {
+    // First, or somebody else can still make it after this looked.
+    make_folder(folder).with_context(|| format!("could not make {}", folder.display()))?;
+    crate::disk::ensure_no_link(folder)?;
+    crate::disk::ensure_only_we_change(folder, false)
+}
+
+/// Windows has a temporary folder for every user.
+#[cfg(not(unix))]
+fn ensure_ours(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn cache_place() -> PathBuf {
     if let Some(dir) = std::env::var_os("FILE2VIDEO_CACHE") {
         return PathBuf::from(dir);
     }
@@ -309,7 +347,7 @@ pub fn cache_dir() -> PathBuf {
             return base.join("file2video");
         }
     }
-    std::env::temp_dir().join("file2video")
+    shared_place()
 }
 
 /// Makes a folder of the cache. Also where new folders are open to a group,
@@ -342,10 +380,30 @@ fn sources() -> &'static [Source] {
     }
 }
 
+/// Where accounts are remembered: not in the cache, which somebody may
+/// clean up.
+pub fn settings_dir() -> PathBuf {
+    if let Some(folder) = std::env::var_os("FILE2VIDEO_SETTINGS") {
+        return folder.into();
+    }
+    let variable = |name: &str| {
+        let value = std::env::var_os(name).filter(|value| !value.is_empty());
+        value.map(PathBuf::from)
+    };
+    let home = |path: &str| variable("HOME").map(|home| home.join(path));
+    let base = if cfg!(windows) {
+        variable("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home("Library/Application Support")
+    } else {
+        variable("XDG_CONFIG_HOME").or_else(|| home(".config"))
+    };
+    base.map_or_else(cache_dir, |base| base.join("file2video"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cache_dir, executable, sources};
-    use std::path::PathBuf;
 
     #[test]
     fn sources_are_well_formed_and_unique() {
@@ -362,12 +420,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn half_an_installation_does_not_count() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let paths = ["ffmpeg", "ffprobe"].map(|name| temp.path().join(name));
         for (path, complete) in paths.iter().zip([false, true]) {
-            std::fs::write(path, "#!/bin/sh\necho version\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::common::make_script(path, "#!/bin/sh\necho version\n");
             assert_eq!(super::is_installed(&paths[0], &paths[1]), complete);
         }
     }
@@ -375,15 +431,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_chosen_ffprobe_counts() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let [ffmpeg, other] = ["ffmpeg", "other"].map(|name| temp.path().join(name));
         for path in [&ffmpeg, &other] {
-            std::fs::write(path, "#!/bin/sh\necho libx264\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::common::make_script(path, "#!/bin/sh\necho libx264\n");
         }
         assert!(super::is_complete(&ffmpeg, Some(&other), false));
         assert!(!super::is_complete(&ffmpeg, None, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_only_start_from_a_folder_of_our_own() {
+        use super::ensure_ours;
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("file2video");
+        // Nobody else can make it any more after this.
+        ensure_ours(&folder).unwrap();
+        assert!(folder.is_dir());
+        let open = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+        open(0o755).unwrap();
+        ensure_ours(&folder).unwrap();
+        open(0o777).unwrap();
+        assert!(ensure_ours(&folder).is_err());
+        open(0o755).unwrap();
+        let link = temp.path().join("link");
+        symlink(&folder, &link).unwrap();
+        assert!(ensure_ours(&link).is_err());
+        fs::remove_dir(&folder).unwrap();
+        assert!(ensure_ours(&link).is_err());
     }
 
     #[test]
@@ -391,7 +469,18 @@ mod tests {
         unsafe {
             std::env::set_var("FILE2VIDEO_CACHE", "/tmp/file2video-test-cache");
         }
-        assert_eq!(cache_dir(), PathBuf::from("/tmp/file2video-test-cache"));
+        assert_eq!(
+            cache_dir(),
+            std::path::absolute("/tmp/file2video-test-cache").unwrap()
+        );
+        // Programs in it start from other folders.
+        unsafe {
+            std::env::set_var("FILE2VIDEO_CACHE", "some-cache");
+        }
+        assert_eq!(
+            cache_dir(),
+            std::env::current_dir().unwrap().join("some-cache")
+        );
         unsafe {
             std::env::remove_var("FILE2VIDEO_CACHE");
         }

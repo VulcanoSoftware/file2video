@@ -4,12 +4,14 @@
 //! `FILE2VIDEO_WORKER` set. The first line on the worker's stdin is the
 //! password (so it never shows up in a process list); closing stdin cancels
 //! the job, also when the window crashes. Later lines answer questions
-//! (`yes` or `no`), or are `pause` and `continue`. The worker reports on stderr with
+//! (`yes` or `no`), or are `pause`, `continue` and `now` (stop waiting). The worker reports on stderr with
 //! tab-separated lines that start with `@`. Without the variable all of this
 //! is inactive.
 
+use crate::sites::Site;
 use anyhow::{Context, Result};
 use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +24,8 @@ static PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static MEASURING: AtomicBool = AtomicBool::new(false);
+/// Somebody does not want to wait any more.
+static HURRY: AtomicBool = AtomicBool::new(false);
 static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
 
 fn answer() -> MutexGuard<'static, Option<bool>> {
@@ -71,6 +75,7 @@ pub fn attach() -> Result<()> {
                     }
                     PAUSED.store(false, Ordering::Relaxed);
                 }
+                "now" => HURRY.store(true, Ordering::Relaxed),
                 line => *answer() = Some(line == "yes"),
             }
         }
@@ -93,10 +98,35 @@ pub fn cancelled() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
+/// Why the rest of the work is not needed any more.
+static USELESS: Mutex<Option<String>> = Mutex::new(None);
+/// Whether there is such a reason, because `check` is called very often.
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+fn useless() -> MutexGuard<'static, Option<String>> {
+    USELESS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Stops the job like a cancellation, but with a problem to show.
+pub fn give_up(problem: &str) {
+    *useless() = Some(problem.to_owned());
+    GIVEN_UP.store(true, Ordering::Release);
+}
+
+/// The work was ready before it could stop, so the rest goes on.
+pub fn go_on() {
+    GIVEN_UP.store(false, Ordering::Release);
+}
+
 /// Fails once the job is cancelled. Long loops call this, so that the normal
 /// error path stops FFmpeg and removes temporary files. During a pause they
 /// wait here, and FFmpeg waits for them.
 pub fn check() -> io::Result<()> {
+    if GIVEN_UP.load(Ordering::Acquire)
+        && let Some(problem) = &*useless()
+    {
+        return Err(io::Error::other(problem.as_str()));
+    }
     while PAUSED.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -133,6 +163,46 @@ pub fn unescape(field: &str) -> String {
         });
     }
     out
+}
+
+/// A path for `send`. `display` would change a name that is no proper text,
+/// and then the window cannot find that file. Bytes that are no text become a
+/// zero, which no path has, and their number.
+pub fn exact(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for part in path.as_os_str().as_bytes().utf8_chunks() {
+            out.push_str(part.valid());
+            for byte in part.invalid() {
+                out.push_str(&format!("\0{byte:02x}"));
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    path.display().to_string()
+}
+
+/// Undoes `exact`.
+pub fn path(text: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut parts = text.split('\0');
+        let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+        for part in parts {
+            let byte = part.get(..2).map(|code| u8::from_str_radix(code, 16));
+            if let Some(Ok(byte)) = byte {
+                out.push(byte);
+                out.extend_from_slice(&part.as_bytes()[2..]);
+            }
+        }
+        std::ffi::OsString::from_vec(out).into()
+    }
+    #[cfg(not(unix))]
+    PathBuf::from(text)
 }
 
 pub fn send(kind: &str, fields: &[&dyn std::fmt::Display]) {
@@ -176,6 +246,73 @@ pub fn live(rows: &[(&'static str, String)]) {
     }
 }
 
+/// Whether somebody asked to stop waiting since the last call.
+pub fn hurried() -> bool {
+    HURRY.swap(false, Ordering::Relaxed)
+}
+
+/// Waiting for a website, which takes about `usual` from the upload on.
+pub fn waiting(passed: Duration, usual: Option<Duration>, rows: &[(&'static str, String)]) {
+    let (passed, usual) = (passed.as_secs(), usual.map_or(0, |usual| usual.as_secs()));
+    let mut fields: Vec<&dyn std::fmt::Display> = vec![&passed, &usual];
+    for (name, value) in rows {
+        fields.extend([name as &dyn std::fmt::Display, value]);
+    }
+    send("wait", &fields);
+}
+
+/// What a job that makes a video is busy with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Make,
+    /// Reading the new video back.
+    Check,
+    /// Only the upload is not ready yet.
+    Upload,
+}
+
+impl Phase {
+    const ALL: [(Self, &str); 3] = [
+        (Self::Make, "make"),
+        (Self::Check, "check"),
+        (Self::Upload, "upload"),
+    ];
+
+    pub fn named(name: &str) -> Option<Self> {
+        let mut all = Self::ALL.into_iter();
+        all.find_map(|(phase, own)| (own == name).then_some(phase))
+    }
+}
+
+/// Tells that something else starts, which has its own title in the window.
+pub fn phase(phase: Phase) {
+    let name = Phase::ALL.into_iter().find(|(known, _)| *known == phase);
+    send("phase", &[&name.expect("all are there").1]);
+}
+
+/// How far the upload to a website is, which can run next to everything else.
+#[derive(Debug, PartialEq)]
+pub struct Sent {
+    /// Everything that went over the internet, also what had to go again.
+    pub traffic: u64,
+    /// Of this video. The size is zero as long as nobody knows it.
+    pub sent: u64,
+    pub size: u64,
+}
+
+pub fn tube(site: Site, sent: &Sent, rows: &[(&'static str, String)]) {
+    let mut fields: Vec<&dyn std::fmt::Display> =
+        vec![&site, &sent.traffic, &sent.sent, &sent.size];
+    for (name, value) in rows {
+        fields.extend([name as &dyn std::fmt::Display, value]);
+    }
+    send("tube", &fields);
+}
+
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
 /// Marks everything until it is dropped as trial encodes.
 pub struct Measuring;
 
@@ -212,6 +349,23 @@ mod tests {
             let escaped = escape(text);
             assert!(!escaped.contains(['\t', '\n', '\r']));
             assert_eq!(unescape(&escaped), text);
+            assert_eq!(path(&exact(Path::new(text))), Path::new(text));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_no_text_stays_the_same() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let names = [
+            &b"/tmp/\xff\xfe1.mp4"[..],
+            b"/tmp/\xe9\t.mp4",
+            b"/tmp/\xc3\xa9.mp4",
+        ];
+        for name in names {
+            let name = Path::new(OsStr::from_bytes(name));
+            assert_eq!(path(&unescape(&escape(&exact(name)))), name);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! What people see about a running and a finished job: the speed, the
 //! hardware and driver it runs on, and the properties of the video.
 
+use crate::space::{self, Processor};
 use crate::video::{Gpu, Stream, human_duration, size_text};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Group {
     Result,
+    YouTube,
     Restored,
     Output,
     Input,
@@ -25,8 +27,9 @@ pub enum Group {
 
 impl Group {
     /// In the order in which the window shows them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Result,
+        Self::YouTube,
         Self::Restored,
         Self::Output,
         Self::Input,
@@ -41,6 +44,7 @@ impl Group {
     pub fn title(self) -> &'static str {
         match self {
             Self::Result => "Result",
+            Self::YouTube => "YouTube",
             Self::Restored => "Restored file",
             Self::Output => "New video",
             Self::Input => "Your file",
@@ -59,6 +63,8 @@ struct Run {
     /// Size of the file itself, without error correction and padding.
     bytes: Option<u64>,
     frames: u64,
+    /// Which part of all frames that is.
+    part: f64,
     /// The video that is being written.
     output: Option<PathBuf>,
     /// Frames that were ready at some moments in the last few seconds.
@@ -66,6 +72,13 @@ struct Run {
 }
 
 impl Run {
+    /// Forgets the frames, but not when the job began.
+    fn restart(&mut self) {
+        self.frames = 0;
+        self.part = 0.0;
+        self.recent.clear();
+    }
+
     /// Seconds and frames of the last few seconds.
     fn recent(&self) -> Option<(f64, u64)> {
         let ((from, first), (to, last)) = (self.recent.front()?, self.recent.back()?);
@@ -197,9 +210,18 @@ pub fn begin(bytes: Option<u64>) {
         started: Instant::now(),
         bytes,
         frames: 0,
+        part: 0.0,
         output: None,
         recent: VecDeque::new(),
     });
+    *repairs() = NO_REPAIRS;
+}
+
+/// The same job starts again from the first frame. The time goes on.
+pub fn again() {
+    if let Some(run) = &mut *run() {
+        run.restart();
+    }
     *repairs() = NO_REPAIRS;
 }
 
@@ -252,6 +274,7 @@ pub fn advance(frame: u64, frames: u64, coded: u64) -> Status {
         }
     }
     let part = (frame as f64 / frames.max(1) as f64).min(1.0);
+    run.part = part;
     Status {
         seconds: run.started.elapsed().as_secs_f64(),
         bytes: run
@@ -277,12 +300,46 @@ impl Watch {
     }
 }
 
+/// The end of the names of numbers that only say something about this moment.
+pub const NOW: &str = " now";
+
+/// How busy the computer is, and the memory that it still has.
+fn computer() -> Option<String> {
+    struct Last {
+        at: Instant,
+        processor: Option<Processor>,
+        text: Option<String>,
+    }
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    // A shorter time says little.
+    if let Some(last) = &*last
+        && last.at.elapsed() < Duration::from_secs(1)
+    {
+        return last.text.clone();
+    }
+    let processor = Processor::now();
+    let before = last.as_ref().and_then(|last| last.processor);
+    let busy = processor
+        .zip(before)
+        .and_then(|(now, before)| now.since(before))
+        .map(|part| format!("{:.0}% of the processor in use", 100.0 * part));
+    let memory = space::memory().map(|free| format!("{} memory free", size_text(free)));
+    let parts: Vec<String> = busy.into_iter().chain(memory).collect();
+    let text = (!parts.is_empty()).then(|| parts.join(", "));
+    *last = Some(Last {
+        at: Instant::now(),
+        processor,
+        text: text.clone(),
+    });
+    text
+}
+
 /// The numbers of a running job, as names and values.
 pub fn live(frame: u64, frames: u64, status: &Status) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let run = run();
     let Some(run) = &*run else { return rows };
-    let part = (frame as f64 / frames.max(1) as f64).min(1.0);
     rows.push((
         "Data",
         match run.bytes {
@@ -308,16 +365,43 @@ pub fn live(frame: u64, frames: u64, status: &Status) -> Vec<(&'static str, Stri
         "Average speed",
         speeds(status.bytes, frame, status.seconds, fps),
     ));
+    rows.push(("Busy for", human_duration(status.seconds as u64)));
+    let each = |bytes: u64| size_text(bytes / frame.max(1));
+    let mut frame_size = format!("{} of data", each(status.bytes));
     if let Some(written) = run.written() {
         rows.push((
             "Video so far",
-            if part > 0.05 {
-                let whole = size_text((written as f64 / part) as u64);
-                format!("{}, about {whole} when ready", size_text(written))
-            } else {
-                size_text(written)
+            match run.expected(written) {
+                Some(whole) => format!(
+                    "{}, about {} when ready",
+                    size_text(written),
+                    size_text(whole)
+                ),
+                None => size_text(written),
             },
         ));
+        if status.bytes > 0 {
+            let times = written as f64 / status.bytes as f64;
+            rows.push(("Compared", format!("{times:.2}x the size of the data")));
+        }
+        if fps > 0.0 && frame > 0 {
+            rows.push(("Bit rate", bit_rate(written, frame as f64 / fps)));
+        }
+        frame_size.push_str(&format!(", {} of video", each(written)));
+    }
+    if frame > 0 {
+        rows.push(("Every frame", frame_size));
+    }
+    if let Some(text) = computer() {
+        rows.push(("Computer now", text));
+    }
+    if let Some(free) = run
+        .output
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(space::free)
+    {
+        rows.push(("Disk now", format!("{} free", size_text(free))));
     }
     let repairs = repairs();
     if let Some(bits) = &repairs.bits {
@@ -329,12 +413,24 @@ pub fn live(frame: u64, frames: u64, status: &Status) -> Vec<(&'static str, Stri
     rows
 }
 
+/// How large the video will be that is being made, as soon as that is clear.
+pub fn expected() -> Option<u64> {
+    let run = run();
+    let run = run.as_ref()?;
+    run.expected(run.written()?)
+}
+
 /// The size of the video that is being written, for the terminal.
 pub fn written() -> Option<u64> {
     run().as_ref()?.written()
 }
 
 impl Run {
+    /// The size of the whole video, when this much is there.
+    fn expected(&self, written: u64) -> Option<u64> {
+        (self.part > 0.05).then(|| (written as f64 / self.part) as u64)
+    }
+
     fn written(&self) -> Option<u64> {
         let length = std::fs::metadata(self.output.as_ref()?).ok()?.len();
         (length > 0).then_some(length)
@@ -389,7 +485,9 @@ pub fn show(name: &str, value: &str) {
 
 /// Shows what only the window does not have yet.
 pub fn window(group: Group, name: &str, value: &str) {
-    crate::worker::send("detail", &[&group.title(), &name, &value]);
+    if !crate::worker::measuring() {
+        crate::worker::send("detail", &[&group.title(), &name, &value]);
+    }
 }
 
 /// The name, place, size and age of a file.
@@ -565,6 +663,27 @@ mod tests {
         );
         // A job that takes no time at all must not show "inf".
         assert!(!rate(5, 0.0).contains("inf"));
+    }
+
+    #[test]
+    fn a_second_attempt_does_not_show_the_first() {
+        let start = Instant::now();
+        let mut run = Run {
+            started: start,
+            bytes: None,
+            frames: 900,
+            part: 0.5,
+            output: None,
+            recent: VecDeque::from([(start, 900)]),
+        };
+        run.restart();
+        run.recent.push_back((start, 8));
+        run.recent.push_back((start + Duration::from_secs(1), 38));
+        assert_eq!(run.recent(), Some((1.0, 30)));
+        assert_eq!(run.started, start);
+        assert_eq!(run.expected(100), None);
+        run.part = 0.25;
+        assert_eq!(run.expected(100), Some(400));
     }
 
     #[test]

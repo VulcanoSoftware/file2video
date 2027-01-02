@@ -11,6 +11,9 @@ mod ask;
 mod avc;
 mod bundle;
 mod calibrate;
+#[cfg(all(test, unix))]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod config;
 mod crypto;
 mod details;
@@ -21,6 +24,7 @@ mod download;
 mod driver;
 mod ecc;
 mod extend;
+mod fetch;
 mod format;
 mod gentle;
 mod gui;
@@ -32,6 +36,7 @@ mod linux;
 mod log;
 mod look;
 mod mp4;
+mod odysee;
 mod online;
 mod overlay;
 mod package;
@@ -40,15 +45,23 @@ mod payload;
 mod photos;
 mod play;
 mod preview;
+mod processing;
 mod report;
 mod rights;
+mod rumble;
 mod scenery;
+mod sections;
+mod sites;
 mod space;
 mod stealth;
 mod turn;
+mod uploads;
 mod video;
+mod vk;
 mod vp9;
+mod web;
 mod worker;
+mod youtube;
 
 use calibrate::{Calibration, Target};
 use config::{Config, Profile};
@@ -57,12 +70,13 @@ use journal::Journal;
 use video::speed;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use crypto::Kdf;
 use format::{CRYPTO_SIZE, ECC_SIZE, Grid, Layout, MAX_KDF, TRANSPORT_SIZE, video_dimension};
 use parts::Split;
 use payload::{Effort, Original, Payload, Restorer, Source, Target as Destination, file_size};
 use sha2::{Digest, Sha256};
+use sites::{Site, Sites, To, Visible};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -142,6 +156,7 @@ struct Cli {
 enum Operation {
     /// Turn a file into an error-corrected H.264/MP4 video
     /// (password-encrypted by default; see --no-password).
+    #[command(group(ArgGroup::new("several").args(["split", "youtube", "odysee", "vk", "rumble", "site"]).multiple(true)))]
     Encode {
         /// The file, or a folder, or several files and folders that go into
         /// one video together.
@@ -194,16 +209,16 @@ enum Operation {
         #[arg(long)]
         stealth_no_audio: bool,
         /// Spread the file over several videos, each with at most this much of
-        /// it: a size such as 500MB or 4GB, or "youtube" for the 12 hours that
-        /// YouTube accepts (with --online). Give the same command again to
-        /// continue after an interruption.
+        /// it: a size such as 500MB or 4GB, or a website such as "youtube" for
+        /// the longest and largest video that it accepts (see --site). Give the
+        /// same command again to continue after an interruption.
         #[arg(long, value_name = "SIZE")]
         split: Option<Split>,
         /// When a job with --split continues and videos that it made earlier
         /// are gone: "moved" when you put them somewhere else, or "again" to
         /// make them once more. Without this, the job does not end well. For
         /// some of the parts, give their numbers: moved:1,3-5.
-        #[arg(long, value_name = "WHAT", requires = "split")]
+        #[arg(long, value_name = "WHAT", requires = "several")]
         missing: Option<parts::Missing>,
         /// Read the finished video back and compare it with the file, so that
         /// the file can be deleted safely.
@@ -214,6 +229,61 @@ enum Operation {
         /// the place of the old one.
         #[arg(long, conflicts_with_all = ["split", "preview"])]
         add: bool,
+        /// Upload the video to YouTube while it is being made, and give the
+        /// link. This turns on --online and --split youtube. Connect your
+        /// account once with "file2video youtube connect". Without a choice,
+        /// only people with the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview", "stealth_block", "stealth_dense", "stealth_gaps", "chroma", "intra"]
+        )]
+        youtube: Option<youtube::Privacy>,
+        /// Upload the video to Odysee when it is ready, and give the link.
+        /// Odysee does not compress it again, so any kind of video is good.
+        /// Connect your account once with "file2video odysee connect". Without
+        /// a choice, only people with the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview"]
+        )]
+        odysee: Option<Visible>,
+        /// Upload the video to VK Video when it is ready, and give the link.
+        /// This turns on --online and --split vk. Connect your account once
+        /// with "file2video vk connect". Without a choice, only people with
+        /// the link can see the video.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "WHO",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "unlisted",
+            conflicts_with_all = ["add", "preview"]
+        )]
+        vk: Option<Visible>,
+        /// Upload the video to Rumble when it is ready, and give the link.
+        /// Everybody can see it there, with the name of the file. This turns
+        /// on --online and --split rumble. Give your key from Rumble once with
+        /// "file2video rumble connect".
+        #[arg(long, conflicts_with_all = ["add", "preview"])]
+        rumble: bool,
+        /// Make videos that this website accepts, which you upload yourself.
+        /// This turns on --online (not for odysee, which does not compress
+        /// videos) and spreads a large file over several videos. All options
+        /// for websites work together, and this one also takes a list:
+        /// --site rutube,bilibili.
+        #[arg(long, value_enum, value_name = "WEBSITE", value_delimiter = ',', conflicts_with_all = ["add", "preview"])]
+        site: Vec<Site>,
         /// Only write a picture with a piece of the background, without and
         /// with the data (used by the window).
         #[arg(long, hide = true, requires = "stealth", conflicts_with_all = ["split", "verify"])]
@@ -221,9 +291,10 @@ enum Operation {
     },
     /// Recover and authenticate an original file from an MP4 video.
     Decode {
-        /// The video. For a file in several videos: one of them when they are
-        /// in the same folder and kept their names, or all of them in any
-        /// order, or a folder with videos.
+        /// The video, or a link to it on YouTube, Odysee, Rumble, VK Video,
+        /// Rutube, Bilibili or Niconico. For a file in several
+        /// videos: one of them when they are in the same folder and kept their
+        /// names, or all of them in any order, or a folder with videos.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         output: PathBuf,
@@ -236,6 +307,15 @@ enum Operation {
         /// Restore the original filename in the specified directory (or the output's parent).
         #[arg(long)]
         restore_name: bool,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
         /// Override resolution detection (requires --height).
         #[arg(long, requires = "height")]
         width: Option<usize>,
@@ -250,15 +330,25 @@ enum Operation {
     /// they get a drive letter, elsewhere a folder. They are unpacked in the
     /// cache folder in the meantime, and removed afterwards.
     Open {
-        /// The video, or all videos of a file in several videos.
+        /// The video or its link on a website, or all videos of a file in
+        /// several videos.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         #[command(flatten)]
         password: Password,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Check that a video can be restored, without writing the file.
     Verify {
-        /// The video, or several.
+        /// The video or its link on a website, or several.
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         /// Also compare every byte with this file or folder.
@@ -266,6 +356,15 @@ enum Operation {
         original: Option<PathBuf>,
         #[command(flatten)]
         password: Password,
+        /// The browser in which you are logged in, for videos that a website
+        /// only shows to people it knows. Its login goes to yt-dlp, and to that
+        /// website.
+        #[arg(long, value_enum, value_name = "BROWSER")]
+        login_from: Option<sites::Browser>,
+        /// Do not wait until YouTube is ready with a new video. Smaller versions
+        /// have often lost the file.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Show what a video contains, and whether it has a password.
     Info {
@@ -311,6 +410,47 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
+    /// Upload videos that are ready to YouTube, Odysee, Rumble or VK Video, and
+    /// give their links. Only videos made with --online survive that, except
+    /// on Odysee.
+    Upload {
+        #[arg(required = true, value_name = "VIDEO")]
+        videos: Vec<PathBuf>,
+        /// Where they go: youtube, odysee, rumble or vk. Several at the same
+        /// time with a comma, and each with its own choice who can see them
+        /// when needed: --to youtube,rumble=public.
+        #[arg(
+            long,
+            value_name = "WEBSITE",
+            default_value = "youtube",
+            value_delimiter = ','
+        )]
+        to: Vec<To>,
+        /// Who can see them. Only YouTube has private videos, and Rumble only
+        /// takes public ones.
+        #[arg(long, value_enum, value_name = "WHO", default_value_t)]
+        privacy: youtube::Privacy,
+    },
+    /// Connect your YouTube account, which --youtube and upload need.
+    Youtube {
+        #[command(subcommand)]
+        action: Account,
+    },
+    /// Connect your Odysee account, which --odysee and upload --to odysee need.
+    Odysee {
+        #[command(subcommand)]
+        action: OdyseeAccount,
+    },
+    /// Connect your VK account, which --vk and upload --to vk need.
+    Vk {
+        #[command(subcommand)]
+        action: VkAccount,
+    },
+    /// Give your key for uploads, which --rumble and upload --to rumble need.
+    Rumble {
+        #[command(subcommand)]
+        action: RumbleAccount,
+    },
     /// Check whether every GPU can encode, and offer to install the driver it needs.
     Drivers,
     /// Benchmark encode/decode configurations on this machine (backend x mode).
@@ -323,6 +463,78 @@ enum Operation {
         #[command(flatten)]
         settings: Encoding,
     },
+}
+
+#[derive(Subcommand)]
+enum Account {
+    /// Log in with Google in your browser. file2video only gets permission to
+    /// upload videos, and remembers it.
+    Connect {
+        /// The file of your own "Desktop app" client from Google, only needed
+        /// the first time. Without it, file2video looks in your Downloads
+        /// folder, or shows the steps to get it.
+        #[arg(long, value_name = "FILE")]
+        client: Option<PathBuf>,
+        /// Only show the link to log in, and open no browser. Use the link on
+        /// this computer, in any browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget the account, here and at Google.
+    Disconnect,
+    /// Tell whether an account is connected and still works.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum OdyseeAccount {
+    /// Log in with a link that Odysee sends you by email. file2video never
+    /// sees your password.
+    Connect {
+        /// The email address of your account; otherwise file2video asks.
+        #[arg(long, value_name = "ADDRESS")]
+        email: Option<String>,
+        /// The channel for your videos, when you have several. Without
+        /// --email, this changes it for the account that is connected.
+        #[arg(long, value_name = "NAME")]
+        channel: Option<String>,
+    },
+    /// Forget the account, here and at Odysee.
+    Disconnect,
+    /// Tell whether an account is connected, and which channel gets the videos.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum VkAccount {
+    /// Log in at VK in your browser. Then file2video asks for the address of
+    /// the empty page that comes after it.
+    Connect {
+        /// The number of your own app of the kind "Standalone", which you make
+        /// for free at https://dev.vk.com/ru/admin/create-app. Only needed the
+        /// first time.
+        #[arg(long, value_name = "NUMBER")]
+        app: Option<u64>,
+    },
+    /// Forget the account on this computer.
+    Disconnect,
+    /// Tell whether an account is connected and still works.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum RumbleAccount {
+    /// Remember the key that Rumble gave you; file2video asks for it. Rumble
+    /// gives one to people who ask for it at bd@rumble.com.
+    Connect {
+        /// The number of the channel for your videos, when you have several.
+        #[arg(long, value_name = "NUMBER")]
+        channel: Option<u64>,
+    },
+    /// Forget the key on this computer.
+    Disconnect,
+    /// Tell whether there is a key.
+    Status,
 }
 
 /// A password, and how it becomes a key.
@@ -424,6 +636,9 @@ struct Encoding {
     block_size: Option<usize>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=60))]
     fps: Option<u8>,
+    /// The websites that the video is for, when those are known.
+    #[arg(skip)]
+    sites: Sites,
     /// Use a smaller-output profile (can reduce recovery margin).
     #[arg(long, value_enum)]
     compress: Option<Profile>,
@@ -486,9 +701,11 @@ impl Encoding {
         self.photos.or(config.photos).unwrap_or(true)
     }
 
-    /// Whether nobody chose a size for the video.
-    fn any_size(&self, config: &Config) -> bool {
-        self.width.or(config.width).is_none() && self.height.or(config.height).is_none()
+    /// The shortest side of the largest pictures that a long video for
+    /// websites may get. `None` when somebody chose a size.
+    fn largest(&self, config: &Config) -> Option<usize> {
+        let free = self.width.or(config.width).is_none() && self.height.or(config.height).is_none();
+        free.then(|| self.sites.side())
     }
 
     /// What to optimise for: an explicit flag wins over the config file.
@@ -1113,8 +1330,8 @@ fn encode_online(
     let (size, plain_size) = (payload.original, payload.size);
     let layout = Layout::compact(plain_size + CRYPTO_SIZE as u64, usize::from(parity))?;
     header.words = layout.words;
-    if options.any_size(config) {
-        header.shorten(fps);
+    if let Some(side) = options.largest(config) {
+        header.shorten(fps, side);
     }
     header.check()?;
     let (width, height) = (header.width, header.height);
@@ -1171,9 +1388,16 @@ fn encode_online(
             video::human_duration(frames.div_ceil(u64::from(fps)))
         );
     }
-    if frames.div_ceil(u64::from(fps)) > online::LONGEST {
+    let sites = match options.sites.is_empty() {
+        true => Site::YouTube.into(),
+        false => options.sites,
+    };
+    let longest = sites.longest();
+    if frames.div_ceil(u64::from(fps)) > longest {
         eprintln!(
-            "Warning: YouTube accepts videos of at most 12 hours. Use --split youtube, or leave out --online if no website has to compress this video: that is far smaller and faster."
+            "Warning: {} accepts videos of at most {}. Use --split {sites}, or leave out --online if no website has to compress this video: that is far smaller and faster.",
+            sites.names(),
+            video::human_duration(longest)
         );
     }
     show_output(
@@ -2436,24 +2660,53 @@ fn decode_online(
         ),
         usize::from(header.parity),
     );
+    // Only the start is needed to say what is in it.
+    let whole = !matches!(job.goal, Goal::Describe | Goal::Look { .. });
+    let plan = whole.then(|| online::Plan::new(tools, input, &header));
+    if let Some(plan) = plan.flatten() {
+        let mut reader = online::Reader::sections(plan, header);
+        let restored = restore_online(&mut reader, &header, job);
+        // The times in a strange video may be wrong, or the computer cannot
+        // run so many programs. Reading from start to end needs neither.
+        if restored.is_ok() || !reader.may_differ() || worker::cancelled() {
+            let restored = restored?;
+            drop(reader);
+            // That may have taken a moment.
+            worker::check()?;
+            return job.keep(restored);
+        }
+        // Ends the other programs first.
+        drop(reader);
+        details::again();
+        eprintln!("Trying again, from start to end...");
+    }
     let size = (header.width, header.height);
-    let every = if tools.repeats(input, header.hold) {
-        header.hold
-    } else {
-        1
-    };
-    let mut process = tools.decode_scaled(input, size, None, every)?;
+    let every = online::every(tools, input, &header);
+    let mut process = tools.decode_scaled(input, size, video::Take::Every(every))?;
     let pipe = process
         .child
         .stdout
         .take()
         .context("missing FFmpeg stdout")?;
     let mut reader = online::Reader::new(video::Prefetch::new(pipe), header, every);
+    let restored = restore_online(&mut reader, &header, job)?;
+    drop(reader);
+    drop(process);
+    // That may have taken a moment too.
+    worker::check()?;
+    job.keep(restored)
+}
+
+fn restore_online(
+    reader: &mut online::Reader,
+    header: &online::Header,
+    job: &Restoring,
+) -> Result<(Option<NamedTempFile>, Restored)> {
     let parity = usize::from(header.parity);
     let codec = ecc::Codec::new(parity);
     let restored = (|| {
         let plain = u64::from(header.words) * (255 - parity) as u64;
-        let mut stream = codec.reader(&mut reader, plain);
+        let mut stream = codec.reader(&mut *reader, plain);
         let mut ecc_header = [0; ECC_SIZE];
         stream.read_exact(&mut ecc_header)?;
         let layout = Layout::parse(&ecc_header, parity, header.protected(), true)?;
@@ -2466,10 +2719,7 @@ fn decode_online(
             reader.broken()
         );
     }
-    let restored = restored?;
-    drop(reader);
-    drop(process);
-    job.keep(restored)
+    restored
 }
 
 fn cells_text(bits: u8, chroma: bool) -> String {
@@ -3192,7 +3442,7 @@ fn benchmark(
     Ok(())
 }
 
-// The estimate command never touches FFmpeg; encode and decode do.
+// The estimate command never touches FFmpeg.
 fn uses_video(cli: &Cli) -> bool {
     !matches!(cli.command, Operation::Estimate { .. })
 }
@@ -3228,8 +3478,24 @@ fn needs_no_ffmpeg(cli: &Cli, config: &Config) -> Result<bool> {
         Operation::Info { input, .. }
         | Operation::View { input, .. }
         | Operation::Search { input, .. } => direct::Reader::open_file(input)?.is_some(),
+        // Others first look whether the website destroys the video. That needs
+        // nothing for compact ones, which it does.
+        Operation::Upload { videos, to, .. } => {
+            let cannot = |to: &To| !to.site.uploads() && to.site != Site::YouTube;
+            to.iter().all(|to| to.site.keeps()) || to.iter().any(cannot) || any_direct(videos)?
+        }
         _ => false,
     })
+}
+
+fn any_direct(videos: &[PathBuf]) -> Result<bool> {
+    for video in videos {
+        file_size(video)?;
+        if direct::Reader::open_file(video)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether file2video can read all these videos without FFmpeg.
@@ -3351,11 +3617,14 @@ fn files(cli: &Cli) -> Vec<&Path> {
             password,
             ..
         } => (inputs, Some(output), None, Some(password)),
-        Operation::Open { inputs, password } => (inputs, None, None, Some(password)),
+        Operation::Open {
+            inputs, password, ..
+        } => (inputs, None, None, Some(password)),
         Operation::Verify {
             inputs,
             original,
             password,
+            ..
         } => (inputs, None, original.as_ref(), Some(password)),
         Operation::Info { input, password }
         | Operation::View {
@@ -3367,7 +3636,15 @@ fn files(cli: &Cli) -> Vec<&Path> {
         Operation::Play { input, .. } => (std::slice::from_ref(input), None, None, None),
         Operation::Estimate { inputs, .. } => (inputs, None, None, None),
         Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
-        Operation::Drivers => (&[], None, None, None),
+        Operation::Upload { videos, .. } => (videos, None, None, None),
+        Operation::Youtube { action } => match action {
+            Account::Connect { client, .. } => (client.as_slice(), None, None, None),
+            _ => (&[], None, None, None),
+        },
+        Operation::Odysee { .. }
+        | Operation::Vk { .. }
+        | Operation::Rumble { .. }
+        | Operation::Drivers => (&[], None, None, None),
     };
     [
         output,
@@ -3491,7 +3768,7 @@ fn is_in_folder(file: &Path, folder: &Path) -> bool {
     })
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(mut cli: Cli) -> Result<()> {
     if cli.gentle {
         gentle::lower_priority();
     }
@@ -3505,25 +3782,341 @@ fn run(cli: Cli) -> Result<()> {
         log::open(path)?;
     }
     let config = Config::load(cli.config.as_deref())?;
-    let gentle = || cli.gentle.then(gentle::threads);
-    let threads = cli.threads.or_else(gentle).or(config.threads).unwrap_or(0);
-    let calibration = cli
-        .calibration
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(calibrate::FILE_NAME));
-    let ctx = Ctx {
-        config: &config,
-        calibration: &calibration,
-        quiet: false,
-    };
-    // Before anything uses the threads.
+    match &mut cli.command {
+        Operation::Encode {
+            youtube,
+            odysee,
+            vk,
+            rumble,
+            site,
+            online,
+            split,
+            settings,
+            stealth_block,
+            stealth_dense,
+            stealth_gaps,
+            ..
+        } => {
+            let sends = targets(*odysee, *vk, *rumble);
+            let sends = sends.iter().map(|(site, _)| *site);
+            let youtube = youtube.map(|_| Site::YouTube);
+            let chosen: Sites = sends.chain(youtube).chain(site.iter().copied()).collect();
+            if !chosen.is_empty() {
+                // Most websites destroy all others, and all refuse long or
+                // large ones.
+                if !chosen.keeps() {
+                    ensure!(
+                        stealth_block.is_none()
+                            && !*stealth_dense
+                            && !*stealth_gaps
+                            && settings.chroma != Some(true)
+                            && settings.intra != Some(true),
+                        "{} compresses every video again, and only --online survives that; leave out --stealth-block, --stealth-dense, --stealth-gaps, --chroma and --intra",
+                        chosen
+                            .iter()
+                            .find(|site| !site.keeps())
+                            .map_or("", Site::name)
+                    );
+                    *online = true;
+                }
+                *split = Some(split.map_or(Split::Sites(chosen), |split| split.with(chosen)));
+            }
+            settings.sites = match split {
+                Some(Split::Sites(sites)) => *sites,
+                _ => chosen,
+            };
+        }
+        Operation::Odysee { action } => {
+            return match action {
+                OdyseeAccount::Connect { email, channel } => {
+                    odysee::account::connect(email.as_deref(), channel.as_deref())
+                }
+                OdyseeAccount::Disconnect => odysee::account::disconnect(),
+                OdyseeAccount::Status => odysee::account::status(),
+            };
+        }
+        Operation::Vk { action } => {
+            return match action {
+                VkAccount::Connect { app } => vk::connect(*app),
+                VkAccount::Disconnect => vk::disconnect(),
+                VkAccount::Status => vk::status(),
+            };
+        }
+        Operation::Rumble { action } => {
+            return match action {
+                RumbleAccount::Connect { channel } => rumble::connect(*channel),
+                RumbleAccount::Disconnect => rumble::disconnect(),
+                RumbleAccount::Status => rumble::status(),
+            };
+        }
+        Operation::Youtube { action } => {
+            return match action {
+                Account::Connect { client, no_browser } => {
+                    if *no_browser {
+                        web::open_by_hand();
+                    }
+                    youtube::account::connect(client.as_deref())
+                }
+                Account::Disconnect => youtube::account::disconnect(),
+                Account::Status => youtube::account::status(),
+            };
+        }
+        _ => {}
+    }
+    let threads = threads(&cli, &config);
+    // Before anything uses the threads, which the wait for a website does.
     if threads != 0 {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global()?;
     }
-    let alone = needs_no_ffmpeg(&cli, &config)?;
-    let with_video = uses_video(&cli) && !alone;
+    let downloads = download_links(&mut cli, threads)?;
+    let restored = work(cli, &config);
+    if let Some(downloads) = downloads {
+        match restored {
+            Ok(()) => downloads.remove(),
+            Err(_) => downloads.explain(),
+        }
+    }
+    restored
+}
+
+/// Where the video goes when it is ready, and who can see it there.
+fn targets(odysee: Option<Visible>, vk: Option<Visible>, rumble: bool) -> Vec<(Site, Visible)> {
+    let all = [
+        (Site::Odysee, odysee),
+        (Site::Rumble, rumble.then_some(Visible::Public)),
+        (Site::Vk, vk),
+    ];
+    let chosen = all.into_iter();
+    chosen
+        .filter_map(|(site, visible)| Some((site, visible?)))
+        .collect()
+}
+
+/// Uploads videos that are ready.
+fn upload(
+    tools: &video::Tools,
+    videos: &[PathBuf],
+    to: &[To],
+    privacy: youtube::Privacy,
+) -> Result<()> {
+    let mut chosen = Sites::default();
+    let (mut youtube, mut others) = (None, Vec::new());
+    for to in to {
+        let (site, privacy) = (to.site, to.privacy.unwrap_or(privacy));
+        ensure!(!chosen.contains(site), "--to has {} twice", site.name());
+        chosen = chosen.set(site, true);
+        if site == Site::YouTube {
+            youtube = Some(privacy);
+            continue;
+        }
+        ensure!(
+            site.uploads(),
+            "file2video cannot upload to {} by itself; do that at {}",
+            site.name(),
+            site.about().page
+        );
+        let visible = match privacy {
+            youtube::Privacy::Unlisted => Visible::Unlisted,
+            youtube::Privacy::Public => Visible::Public,
+            youtube::Privacy::Private => bail!(
+                "file2video makes no private videos on {}; choose another --privacy, and use a password",
+                site.name()
+            ),
+        };
+        uploads::check_visible(site, visible)?;
+        others.push((site, visible));
+    }
+    for video in videos {
+        for site in chosen.iter() {
+            survives(tools, video, site)?;
+        }
+    }
+    // Nothing goes anywhere before all accounts are there.
+    for &(site, visible) in &others {
+        uploads::check(site, visible)?;
+    }
+    let uploads = youtube
+        .map(|privacy| youtube::Uploads::start(privacy, !others.is_empty()))
+        .transpose()?;
+    if let Some(uploads) = &uploads {
+        for video in videos {
+            uploads.upload(video)?;
+        }
+    }
+    uploads::together(uploads, &others, videos)?;
+    for video in videos {
+        worker::send("done", &[&worker::exact(video)]);
+    }
+    Ok(())
+}
+
+/// Fails when a website would destroy this video.
+fn survives(tools: &video::Tools, video: &Path, site: Site) -> Result<()> {
+    file_size(video)?;
+    if site.keeps() {
+        return Ok(());
+    }
+    let (video_name, name) = (video.display(), site.name());
+    match strength(tools, video)? {
+        Strength::None => bail!(
+            "{video_name} does not survive {name}, which compresses every video again; make one with --online, or with --{site} to upload it right away"
+        ),
+        Strength::Some => eprintln!(
+            "Warning: {name} compresses every video again, often more than {video_name} survives. Restore the file from the link before you delete anything, or make a video with --online."
+        ),
+        Strength::Enough => {}
+    }
+    Ok(())
+}
+
+/// How well a video survives being compressed again.
+enum Strength {
+    None,
+    Some,
+    /// Also for videos that file2video does not know.
+    Enough,
+}
+
+/// Looks at the first frames, in the same order as restoring does.
+fn strength(tools: &video::Tools, video: &Path) -> Result<Strength> {
+    if direct::Reader::open_file(video)?.is_some() {
+        return Ok(Strength::None);
+    }
+    // It is not a video of file2video, or nobody could look.
+    let unknown = || {
+        worker::check()?;
+        ensure!(
+            download::ffmpeg_works(&tools.ffmpeg),
+            "without FFmpeg, file2video cannot see whether {} survives being compressed again. Install FFmpeg, or pass its location with --ffmpeg",
+            video.display()
+        );
+        Ok(Strength::Enough)
+    };
+    let Ok(video::Stream { width, height, .. }) = describe(tools, video) else {
+        return unknown();
+    };
+    let online = online::detect(tools, video, width, height, true);
+    worker::check()?;
+    if let Ok(Some(_)) = online {
+        return Ok(Strength::Enough);
+    }
+    let start = || -> Result<_> {
+        let mut process = tools.decode(video)?;
+        let pipe = process.child.stdout.take();
+        let pipe = video::Prefetch::new(pipe.context("missing FFmpeg stdout")?);
+        Ok((process, pipe))
+    };
+    let exact = start().and_then(|(_process, pipe)| {
+        let direct = direct::Reader::open(direct::Pictures::Pipe(pipe), width, height)?;
+        Ok(direct.is_some())
+    });
+    let cells = || {
+        start()
+            .and_then(|(_process, pipe)| video::Source::open(pipe, width, height, None).map(drop))
+    };
+    if matches!(exact, Ok(true)) || cells().is_ok() {
+        return Ok(Strength::None);
+    }
+    let stealth = start().and_then(|(_process, pipe)| {
+        Ok(stealth::AnyReader::open(pipe, width, height)?.is_fragile())
+    });
+    worker::check()?;
+    match stealth {
+        Ok(true) => Ok(Strength::None),
+        Ok(false) => Ok(Strength::Some),
+        Err(_) => unknown(),
+    }
+}
+
+/// How many threads may work; 0 for all.
+fn threads(cli: &Cli, config: &Config) -> usize {
+    let gentle = || cli.gentle.then(gentle::threads);
+    cli.threads.or_else(gentle).or(config.threads).unwrap_or(0)
+}
+
+/// Whether one of these is a link to YouTube.
+fn from_youtube(inputs: &[PathBuf]) -> bool {
+    let links = inputs.iter().filter_map(|input| input.to_str());
+    links
+        .filter(|input| sites::is_address(input))
+        .any(|link| sites::Link::parse(link).is_ok_and(|link| link.site == Site::YouTube))
+}
+
+/// Gets the videos that somebody gave the link of.
+fn download_links(cli: &mut Cli, threads: usize) -> Result<Option<fetch::Downloads>> {
+    let is_link = |input: &PathBuf| input.to_str().is_some_and(sites::is_address);
+    let wait = match &cli.command {
+        Operation::Decode {
+            inputs, no_wait, ..
+        }
+        | Operation::Open {
+            inputs, no_wait, ..
+        }
+        | Operation::Verify {
+            inputs, no_wait, ..
+        } if !no_wait && from_youtube(inputs) => Some(video::Tools {
+            ffmpeg: pick_ffmpeg(cli, video::Gpu::Off)?,
+            ffprobe: cli.ffprobe.clone(),
+            threads,
+            gpu: video::Gpu::Off,
+        }),
+        _ => None,
+    };
+    let (inputs, folder, login) = match &mut cli.command {
+        // On the disk with room for what comes out of it.
+        Operation::Decode {
+            inputs,
+            output,
+            login_from,
+            ..
+        } => {
+            let folder = if output.is_dir() {
+                output.as_path()
+            } else {
+                parent(output)
+            };
+            (inputs, Some(folder.to_owned()), *login_from)
+        }
+        Operation::Open {
+            inputs, login_from, ..
+        }
+        | Operation::Verify {
+            inputs, login_from, ..
+        } => (inputs, None, *login_from),
+        _ => return Ok(None),
+    };
+    if !inputs.iter().any(is_link) {
+        return Ok(None);
+    }
+    let folder = match folder {
+        Some(folder) => folder,
+        None => fetch::waiting_room()?,
+    };
+    let choices = fetch::Choices {
+        may_download: !cli.no_download,
+        login,
+        wait,
+    };
+    fetch::Downloads::get(inputs, &folder, &choices)
+}
+
+/// Does what somebody asked.
+fn work(cli: Cli, config: &Config) -> Result<()> {
+    let threads = threads(&cli, config);
+    let calibration = cli
+        .calibration
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(calibrate::FILE_NAME));
+    let ctx = Ctx {
+        config,
+        calibration: &calibration,
+        quiet: false,
+    };
+    let alone = needs_no_ffmpeg(&cli, config)?;
+    // An upload only looks at some frames.
+    let with_video = uses_video(&cli) && !alone && !matches!(cli.command, Operation::Upload { .. });
     let tools = video::Tools {
         ffmpeg: match &cli.ffmpeg {
             None if alone => PathBuf::from(video::default_ffmpeg()),
@@ -3567,8 +4160,23 @@ fn run(cli: Cli) -> Result<()> {
             missing,
             verify,
             add,
+            youtube,
+            odysee,
+            vk,
+            rumble,
+            site,
             preview,
         } => {
+            let targets = targets(odysee, vk, rumble);
+            // Before work that would be for nothing.
+            for &(site, visible) in &targets {
+                uploads::check(site, visible)?;
+            }
+            // Also those where the user uploads it.
+            let others = !targets.is_empty() || site.iter().any(|&site| site != Site::YouTube);
+            let uploads = youtube
+                .map(|privacy| youtube::Uploads::start(privacy, others))
+                .transpose()?;
             let stealth = stealth
                 .map(|path| scenery::background(&tools, path))
                 .transpose()?;
@@ -3591,7 +4199,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             if preview {
                 preview::make(&job, &output)?;
-                worker::send("done", &[&output.display()]);
+                worker::send("done", &[&worker::exact(&output)]);
             } else if add {
                 job.add(&inputs, &output)?;
             } else {
@@ -3608,7 +4216,15 @@ fn run(cli: Cli) -> Result<()> {
                         video::size_text(package.size)
                     );
                 }
-                job.all(source, &output, split, missing, verify)?;
+                let to = (uploads, &targets[..]);
+                let (videos, result) = job.all(source, &output, split, missing, verify, to)?;
+                worker::check()?;
+                let sent = targets.iter().map(|(site, _)| *site).collect::<Sites>();
+                let site: Sites = site.into_iter().collect();
+                for site in site.iter().filter(|&site| !sent.contains(site)) {
+                    explain_upload(site, &videos);
+                }
+                result?;
             }
         }
         Operation::Decode {
@@ -3620,6 +4236,8 @@ fn run(cli: Cli) -> Result<()> {
             width,
             height,
             block_size,
+            login_from: _,
+            no_wait: _,
         } => {
             let job = Restoring {
                 password: &password,
@@ -3638,7 +4256,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job, true)?;
         }
-        Operation::Open { inputs, password } => {
+        Operation::Open {
+            inputs, password, ..
+        } => {
             ensure!(
                 !report::active(),
                 "--json does not go together with open, which waits until you close it"
@@ -3656,7 +4276,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             restore_all(&tools, &parts::videos(&inputs)?, &job, false)?;
             let path = disk.show()?;
-            worker::send("open", &[&path.display()]);
+            worker::send("open", &[&worker::exact(&path)]);
             if !worker::active() {
                 let mut out = std::io::stdout().lock();
                 writeln!(out, "{}", path.display()).and_then(|()| out.flush())?;
@@ -3670,6 +4290,8 @@ fn run(cli: Cli) -> Result<()> {
             inputs,
             original,
             password,
+            login_from: _,
+            no_wait: _,
         } => {
             let package = original
                 .as_ref()
@@ -3720,7 +4342,7 @@ fn run(cli: Cli) -> Result<()> {
                     ],
                 );
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::View {
             input,
@@ -3764,7 +4386,7 @@ fn run(cli: Cli) -> Result<()> {
                 let mut out = std::io::stdout().lock();
                 out.write_all(data).and_then(|()| out.flush())?;
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::Search {
             input,
@@ -3796,7 +4418,7 @@ fn run(cli: Cli) -> Result<()> {
             } else if search.more {
                 eprintln!("There is more; only the start is shown.");
             }
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
         Operation::Play { input, from, wide } => {
             ensure!(
@@ -3805,9 +4427,20 @@ fn run(cli: Cli) -> Result<()> {
             );
             let video = describe(&tools, &input)?;
             play::play(&tools, &input, &video, from, wide)?;
-            worker::send("done", &[&input.display()]);
+            worker::send("done", &[&worker::exact(&input)]);
         }
-        Operation::Drivers => unreachable!("handled above"),
+        Operation::Upload {
+            videos,
+            to,
+            privacy,
+        } => upload(&tools, &videos, &to, privacy)?,
+        Operation::Drivers
+        | Operation::Youtube { .. }
+        | Operation::Odysee { .. }
+        | Operation::Vk { .. }
+        | Operation::Rumble { .. } => {
+            unreachable!("handled above")
+        }
         Operation::Estimate { inputs, settings } => estimate(&tools, &inputs, settings, &ctx)?,
         Operation::Benchmark {
             input,
@@ -3816,6 +4449,24 @@ fn run(cli: Cli) -> Result<()> {
         } => benchmark(&tools, input, size, settings, &ctx)?,
     }
     Ok(())
+}
+
+/// Says where somebody uploads the videos that are ready.
+fn explain_upload(site: Site, videos: &[PathBuf]) {
+    let about = site.about();
+    for video in videos {
+        let size = fs::metadata(video).map_or(0, |file| file.len());
+        if size > about.largest {
+            eprintln!(
+                "Warning: {} has {}, and {} accepts {}. Give a smaller size with --split.",
+                video.display(),
+                video::size_text(size),
+                about.name,
+                video::size_text(about.largest)
+            );
+        }
+    }
+    eprintln!("Upload to {}: {}\n{}", about.name, about.page, about.note);
 }
 
 /// How to make the videos of a file.
@@ -3849,28 +4500,63 @@ impl Making<'_> {
         }
     }
 
-    /// The largest part of a file that may go into one video.
-    fn part_size(&self, split: Split) -> Result<u64> {
-        // A little less than YouTube accepts.
-        const SECONDS: u64 = online::LONGEST - 600;
-        match split {
-            Split::Size(size) => Ok(size),
-            Split::YouTube => {
-                ensure!(
-                    self.online,
-                    "--split youtube only works with --online; YouTube destroys the data in other videos"
-                );
-                let config = self.ctx.config;
-                let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
-                header.check()?;
-                let room = header.room(fps, self.settings.any_size(config), SECONDS);
-                ensure!(room > 0, "nothing fits in a video with these settings");
-                Ok(room)
+    /// How much larger a video that is not for websites becomes, at most.
+    fn growth(&self) -> f64 {
+        let (config, settings) = (self.ctx.config, &self.settings);
+        let gpu = self.tools.gpu;
+        let way = match self.layer {
+            None if settings.cells(config, gpu) => sites::Way::Cells,
+            None => sites::Way::Direct,
+            Some(layer) => {
+                let dense = layer.dense || config.stealth_dense == Some(true);
+                let intra = settings.intra.or(config.intra) == Some(true);
+                let block = layer.block.is_some() || config.stealth_block.is_some();
+                if block || dense && intra || !matches!(gpu, video::Gpu::Auto | video::Gpu::Off) {
+                    sites::Way::Pairs
+                } else if dense {
+                    sites::Way::Dense
+                } else {
+                    sites::Way::Robust
+                }
             }
-        }
+        };
+        let h264 = !settings.vp9(config, self.tools);
+        sites::growth(way, h264, settings.ecc_symbols.or(config.ecc_symbols))
     }
 
-    /// Makes all videos of a file. Videos that an earlier job finished stay.
+    /// The largest part of a file that may go into one video.
+    fn part_size(&self, split: Split) -> Result<u64> {
+        let sites = match split {
+            Split::Size(size) => return Ok(size),
+            Split::Sites(sites) => sites,
+        };
+        ensure!(
+            self.online || sites.keeps(),
+            "--split {sites} only works with --online; {} destroys the data in other videos",
+            sites
+                .iter()
+                .find(|site| !site.keeps())
+                .map_or("", Site::name)
+        );
+        let config = self.ctx.config;
+        if !self.online {
+            return Ok((sites.largest() as f64 / self.growth()) as u64);
+        }
+        let (header, fps) = online_header(self.tools, self.layer, &self.settings, config)?;
+        header.check()?;
+        let h264 = match self.layer {
+            Some(_) => !self.settings.vp9(config, self.tools),
+            None => self.settings.h264.or(config.h264) == Some(true),
+        };
+        let encoder = !self.settings.online_without_encoder(config, self.tools.gpu);
+        let growth = online::growth(self.layer.is_none(), h264, encoder);
+        let room = header.room_on(sites, fps, self.settings.largest(config), growth);
+        ensure!(room > 0, "nothing fits in a video with these settings");
+        Ok(room)
+    }
+
+    /// Makes all videos of a file, and tells which ones are here, and how the
+    /// uploads went. Videos that an earlier job finished stay.
     fn all(
         &self,
         source: Source,
@@ -3878,7 +4564,8 @@ impl Making<'_> {
         split: Option<Split>,
         missing: Option<parts::Missing>,
         verify: bool,
-    ) -> Result<()> {
+        (uploads, others): (Option<youtube::Uploads>, &[(Site, Visible)]),
+    ) -> Result<(Vec<PathBuf>, Result<()>)> {
         report::set("input", source.total()?);
         let split = split
             .map(|split| Ok::<_, anyhow::Error>((split, self.part_size(split)?)))
@@ -3900,7 +4587,7 @@ impl Making<'_> {
             worker::check()?;
             let path = plan.path(index);
             if count > 1 {
-                worker::send("item", &[&(index + 1), &count, &path.display()]);
+                worker::send("item", &[&(index + 1), &count, &worker::exact(&path)]);
             }
             let source = plan.source(index);
             let here = path.exists();
@@ -3955,14 +4642,17 @@ impl Making<'_> {
                         show_checked();
                         plan.done(index, true, state)?;
                     }
-                    worker::send("done", &[&path.display()]);
+                    if let Some(uploads) = &uploads {
+                        uploads.catch_up(&path)?;
+                    }
+                    worker::send("done", &[&worker::exact(&path)]);
                     self.tell(source, &path, None, verify)?;
                 } else if fate.is_none() {
                     lost.push(path.display().to_string());
                 } else if verify && !plan.is_checked(index) {
                     gone.push(path.display().to_string());
                 } else {
-                    worker::send("moved", &[&path.display()]);
+                    worker::send("moved", &[&worker::exact(&path)]);
                     let moved = vec![("path", path.as_path().into()), ("moved", true.into())];
                     report::add("videos", moved);
                 }
@@ -3979,20 +4669,74 @@ impl Making<'_> {
                 let seen = parts::Seen::new(&path)?;
                 if self.verify(source, &path).is_ok() {
                     plan.done(index, true, seen.unchanged(&path)?)?;
-                    worker::send("done", &[&path.display()]);
+                    if let Some(uploads) = &uploads {
+                        uploads.catch_up(&path)?;
+                    }
+                    worker::send("done", &[&worker::exact(&path)]);
                     self.tell(source, &path, None, true)?;
                     continue;
                 }
             }
-            let Made { frames, seen } = self.report(source, &path)?;
+            let following = uploads
+                .as_ref()
+                .map(|uploads| uploads.follow(&path))
+                .transpose()?;
+            let made = self.report(source, &path);
+            // The problem at YouTube, and not what stopping led to.
+            let refused = || uploads.as_ref().and_then(youtube::Uploads::refused);
+            let Made { frames, seen } = made.map_err(|error| refused().unwrap_or(error))?;
+            if let Some(following) = &following {
+                following.made();
+            }
             let state = if verify {
                 self.read_back(source, &path, seen)?
             } else {
                 seen.and_then(|seen| seen.state)
             };
             plan.done(index, verify, state)?;
-            worker::send("done", &[&path.display()]);
+            if let Some(following) = following {
+                following.ready()?;
+            }
+            worker::send("done", &[&worker::exact(&path)]);
             self.tell(source, &path, Some(frames), verify)?;
+        }
+        let videos = (0..count).map(|index| plan.path(index));
+        let videos: Vec<PathBuf> = videos.filter(|path| path.exists()).collect();
+        // The other websites wait until all videos are there.
+        let complete = lost.is_empty() && gone.is_empty();
+        let others = if complete { others } else { &[] };
+        if !others.is_empty() {
+            worker::check()?;
+            // The same command again would send them to those websites again.
+            plan.finish()?;
+        }
+        // First, because this can take long, and what is lost is not here.
+        let mut sent = uploads::together(uploads, others, &videos);
+        // They were moved, and nobody knows whether those websites have them.
+        let away = (0..count).map(|index| plan.path(index));
+        let away: Vec<_> = away
+            .filter(|path| !others.is_empty() && !videos.contains(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        if !away.is_empty() {
+            worker::check()?;
+            let names: Sites = others.iter().map(|(site, _)| *site).collect();
+            let to = others.iter().map(|(site, who)| format!("{site}={who}"));
+            let away = format!(
+                "these videos {} {}: {}. The file cannot be restored from there without them. Send them from where they are now with \"file2video upload --to {}\"",
+                uploads::NOT_SENT,
+                names.names(),
+                away.join(", "),
+                to.collect::<Vec<_>>().join(",")
+            );
+            sent = Err(match sent {
+                Ok(()) => anyhow::anyhow!("the other videos are ready, but {away}"),
+                Err(error) => anyhow::anyhow!("{error:#}. Also, {away}"),
+            });
+        }
+        if !complete {
+            sent?;
+            sent = Ok(());
         }
         ensure!(
             lost.is_empty(),
@@ -4004,8 +4748,12 @@ impl Making<'_> {
             "the videos are ready, but these were made earlier and are no longer there, so they could not be checked: {}. Keep the file, or check them with the verify command",
             gone.join(", ")
         );
-        worker::check()?;
-        plan.finish()
+        // After a problem, the same command sends the rest to YouTube.
+        if others.is_empty() && sent.is_ok() {
+            worker::check()?;
+            plan.finish()?;
+        }
+        Ok((videos, sent))
     }
 
     /// Adds a video to the JSON answer.
@@ -4076,6 +4824,7 @@ impl Making<'_> {
 
     /// Reads a video back and compares it with the file.
     fn verify(&self, source: Source, video: &Path) -> Result<()> {
+        worker::phase(worker::Phase::Check);
         let job = Restoring {
             password: self.password,
             options: DecodeOptions::default(),
@@ -4093,6 +4842,7 @@ impl Making<'_> {
     /// Makes one video and tells about it.
     fn report(&self, source: Source, output: &Path) -> Result<Made> {
         let start = Instant::now();
+        worker::phase(worker::Phase::Make);
         let made = self.one(source, output)?;
         let frames = made.frames;
         let video = describe(self.tools, output).ok();
@@ -4239,7 +4989,10 @@ fn restore_all(
     let mut sets: Vec<(format::Part, Option<String>)> = Vec::new();
     for (index, video) in videos.iter().enumerate() {
         if videos.len() > 1 {
-            worker::send("item", &[&(index + 1), &videos.len(), &video.display()]);
+            worker::send(
+                "item",
+                &[&(index + 1), &videos.len(), &worker::exact(video)],
+            );
             eprintln!(
                 "Video {} of {}: {}",
                 index + 1,
@@ -4301,7 +5054,7 @@ fn restore_all(
                 report::add("files", file);
             }
             if stays {
-                worker::send("done", &[&path.display()]);
+                worker::send("done", &[&worker::exact(&path)]);
             }
         }
     }
@@ -4472,6 +5225,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_youtube_makes_restoring_wait() {
+        let is = |inputs: &[&str]| {
+            let inputs: Vec<_> = inputs.iter().map(PathBuf::from).collect();
+            from_youtube(&inputs)
+        };
+        assert!(is(&["a.mp4", "https://youtu.be/abcdefghijk"]));
+        // These may need no FFmpeg at all.
+        assert!(!is(&["a.mp4", "https://rumble.com/v1abcd-notes.html"]));
+        assert!(!is(&["youtube.mp4"]));
+    }
+
+    #[test]
     fn the_window_always_finds_a_safe_name() {
         for (name, safe) in [
             ("notes.txt", "notes.txt"),
@@ -4482,5 +5247,70 @@ mod tests {
             assert_eq!(safe_name(name), safe);
             assert!(restorable_name(&safe_name(name)).is_ok());
         }
+    }
+
+    /// The largest part for a website, with these options.
+    fn part(sites: impl Into<Sites>, online: bool, background: bool, options: &[&str]) -> u64 {
+        #[derive(Parser)]
+        struct Options {
+            #[command(flatten)]
+            password: Password,
+            #[command(flatten)]
+            settings: Encoding,
+        }
+        let Options { password, settings } =
+            Options::parse_from(["test"].iter().chain(options).copied());
+        let config = Config::default();
+        let making = Making {
+            // There is no FFmpeg here, so nothing makes VP9.
+            tools: &video::Tools {
+                ffmpeg: "no-such-ffmpeg".into(),
+                ffprobe: None,
+                threads: 1,
+                gpu: video::Gpu::Off,
+            },
+            layer: background.then_some(StealthLayer {
+                background: Path::new("background.mp4"),
+                block: None,
+                intensity: None,
+                dense: false,
+                gaps: false,
+                no_audio: false,
+            }),
+            online,
+            password: &password,
+            no_password: true,
+            settings,
+            ctx: &Ctx {
+                config: &config,
+                calibration: Path::new("none"),
+                quiet: true,
+            },
+        };
+        making.part_size(Split::Sites(sites.into())).unwrap()
+    }
+
+    #[test]
+    fn parts_fit_on_a_website() {
+        let most = Site::Odysee.about().largest;
+        let usual = part(Site::Odysee, false, false, &[]);
+        assert!(usual > most * 10 / 11 - 1000 && usual < most);
+        // Half of the video is repair data.
+        assert!(part(Site::Odysee, false, false, &["--ecc-symbols", "127"]) < most / 2);
+        assert!(part(Site::Odysee, false, false, &["--crf", "0"]) < most / 3);
+        // Whatever turns VP9 off makes the video far larger.
+        let size = ["--width", "1920", "--height", "1080"];
+        let preset = [&size[..], &["--preset", "medium"]].concat();
+        let h264 = [&size[..], &["--h264"]].concat();
+        let most = Site::Bilibili.about().largest;
+        for options in [&preset, &h264] {
+            assert!(part(Site::Bilibili, true, true, options) < most / 28);
+        }
+        assert!(part(Site::Bilibili, true, false, &preset) < most / 12);
+        // Every website accepts a video for several of them.
+        let all = [Site::YouTube, Site::Odysee, Site::Bilibili, Site::Rutube];
+        let each = all.map(|site| part(site, true, false, &[]));
+        let together: Sites = all.into_iter().collect();
+        assert!(part(together, true, false, &[]) <= *each.iter().min().unwrap());
     }
 }

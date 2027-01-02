@@ -6,10 +6,13 @@
 //! those go one by one.
 
 use super::job::{Job, Outcome, Stage};
-use super::{App, Create, Finished, Style, Task, accent, card, explain, name_of};
+use super::{App, Create, Finished, Style, Task, accent, card, explain, hint, name_of};
+use super::{numbers, stage_text};
+use crate::worker::Phase;
 use crate::{download, same_file, space};
 use eframe::egui::{self, Align, Layout};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// More makes the window hard to follow.
@@ -115,13 +118,22 @@ impl App {
 
     /// Follows the other jobs, and starts more when there is room.
     pub fn follow_sides(&mut self, ctx: &egui::Context) {
+        for mut job in std::mem::take(&mut self.leaving) {
+            // Also wakes up to stop a worker that ignores a cancellation.
+            ctx.request_repaint_after(Duration::from_millis(500));
+            match job.poll() {
+                Some(outcome) => self.heard(&mut job, &outcome),
+                None => self.leaving.push(job),
+            }
+        }
         let mut index = 0;
         while index < self.sides.len() {
             let Some(outcome) = self.sides[index].job.poll() else {
                 index += 1;
                 continue;
             };
-            let side = self.sides.remove(index);
+            let mut side = self.sides.remove(index);
+            self.heard(&mut side.job, &outcome);
             self.settled(
                 &side,
                 match outcome {
@@ -225,41 +237,71 @@ impl App {
         let mut files = Vec::new();
         for mut side in std::mem::take(&mut self.sides) {
             // It can be ready since the last time that somebody looked.
-            let problem = match side.job.poll() {
+            let outcome = side.job.poll();
+            let ended = outcome.is_some();
+            self.heard(
+                &mut side.job,
+                outcome.as_ref().unwrap_or(&Outcome::Cancelled),
+            );
+            if !ended {
+                side.job.cancel();
+            }
+            let problem = match outcome {
                 Some(Outcome::Done { .. }) => None,
                 Some(Outcome::Failed { message, .. }) => Some(explain(&message).1),
                 _ if side.job.is_ready() => None,
                 _ => {
                     files.extend(side.create.input.take());
+                    self.leaving.push(side.job);
                     continue;
                 }
             };
             self.settled(&side, problem);
+            if !ended {
+                self.leaving.push(side.job);
+            }
         }
         self.create.waiting.splice(0..0, files);
     }
 
     pub fn show_sides(&self, ui: &mut egui::Ui) {
+        let on_site = super::uploading(self.uploads_to().names());
         if self.sides.is_empty() {
             return;
         }
         card(ui, "At the same time", |ui| {
             for side in &self.sides {
                 let name = side.create.input.as_deref().unwrap_or(Path::new(""));
+                let (fraction, text) = stage_text(&side.job);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let fraction = match side.job.stage() {
-                        Stage::Working { fraction, .. } => *fraction,
-                        Stage::Finishing => 1.0,
-                        _ => 0.0,
-                    };
                     ui.add(
-                        egui::ProgressBar::new(fraction)
+                        egui::ProgressBar::new(fraction.unwrap_or(0.0))
                             .fill(accent(ui))
                             .desired_width(180.0)
                             .desired_height(10.0),
                     );
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(name_of(name)).truncate());
+                    });
+                });
+                let doing = match side.job.phase() {
+                    Phase::Make => "",
+                    Phase::Check => "Reading it back  -  ",
+                    Phase::Upload => &format!("{on_site}  -  "),
+                };
+                hint(ui, &format!("{doing}{text}"));
+                ui.push_id(name, |ui| {
+                    ui.collapsing("All numbers", |ui| {
+                        let (work, over) = match side.job.phase() {
+                            Phase::Make => (side.job.main(), false),
+                            Phase::Check => (side.job.check(), false),
+                            Phase::Upload => (side.job.main(), true),
+                        };
+                        numbers(ui, work, over);
+                        for (site, tube) in side.job.tubes() {
+                            ui.strong(super::uploading(site.name()));
+                            numbers(ui, &tube.work, false);
+                        }
                     });
                 });
             }

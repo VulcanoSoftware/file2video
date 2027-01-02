@@ -153,9 +153,15 @@
       return { width, height, blocks, waves, pictureBytes: bytes / 8,
         frames: Math.ceil(words * 255 / bytes) * 8 * hold };
     };
+    // Keep in step with src/sites.rs: other websites show nothing larger.
+    const largest = bOwn().every((name) => ["youtube", "odysee"].includes(name)) ? 2160 : 1080;
+    if (!chosen && Math.min(width, height) > largest) {
+      const scale = largest / Math.min(width, height);
+      [width, height] = [width, height].map((side) => Math.round(side * scale / 2) * 2);
+    }
     let best = layout();
     // Long videos get larger pictures.
-    for (const side of [360, 480, 720, 1080, 1440, 2160]) {
+    for (const side of [360, 480, 720, 1080, 1440, 2160].filter((side) => side <= largest)) {
       const short = Math.min(width, height);
       if (chosen || !best || best.frames <= 600 * fps) break;
       if (side <= short || (side > 1080 && best.frames <= 3600 * fps)) continue;
@@ -290,7 +296,7 @@
     const nameBytes = new TextEncoder().encode(name).length;
     const plain = size + 22 + nameBytes;
     const encrypted = plain + 128; // the crypto (or integrity) header precedes the payload
-    const online = bEl("b-online").checked;
+    const online = bOnline();
     const grid = stealth && !online ? latticeGrid(bNum("b-width") ?? (bgMeta ? bgMeta.width : 1920),
       bNum("b-height") ?? (bgMeta ? bgMeta.height : 1080), bNum("b-stealth-intensity") ?? 25, size) : null;
     const direct = !online && !stealth && !usesCells();
@@ -320,7 +326,7 @@
       addRow("Data per picture", fmtBytes(layout.pictureBytes) + " (" + layout.width + "\u00d7" + layout.height + ", " + layout.waves + " bits per 8\u00d78 block)");
       addRow("Estimated MP4 size", "\u2248 " + fmtBytes(est * 0.7) + " \u2026 " + fmtBytes(est * 1.5) + "  (\u2248 " + (est / size).toFixed(0) + "\u00d7 the payload)");
       addWarn(false, "Made for sites that compress videos again. Always try a small file first: upload it, download it, and restore it.");
-      if (frames / fps > 12 * 3600 && !bVal("b-split")) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
+      if (frames / fps > 12 * 3600 && !bVal("b-split") && !bOwn().length) addWarn(true, "Longer than 12 hours, the most that YouTube accepts, unless the file can be compressed. Use --split youtube, or leave out --online when no website has to compress the video.");
     } else if (grid) {
       frames = Math.ceil((8 + 448 + protectedLen - 30) / grid.frameBytes);
       if (!grid.robust) frames = denseFrames(frames);
@@ -437,6 +443,24 @@
     }
   }
 
+  // The other websites that the video is for, such as "vk=public" when
+  // file2video uploads it there and "vk" when somebody does that.
+  const SITES = ["odysee", "rumble", "vk", "rutube", "bilibili", "niconico"];
+  function bSites() {
+    return SITES.map((name) => bVal("b-" + name)).filter(Boolean);
+  }
+
+  // The names of all websites, in the order of src/sites.rs.
+  function bOwn() {
+    return (bVal("b-youtube") ? ["youtube"] : []).concat(bSites().map((site) => site.split("=")[0]));
+  }
+
+  // A video for a website is always one that survives it. Only Odysee does not
+  // compress videos.
+  function bOnline() {
+    return bEl("b-online").checked || bOwn().some((name) => name !== "odysee");
+  }
+
   // ---- Command string -----------------------------------------------------------
   function quoteArg(value) {
     return /\s/.test(value) ? '"' + value.replace(/"/g, '\\"') + '"' : value;
@@ -450,7 +474,15 @@
   }
 
   function renderCommand() {
-    const split = bVal("b-split") === "youtube" && !bEl("b-online").checked ? "" : bVal("b-split");
+    const youtube = bVal("b-youtube");
+    const online = bOnline();
+    const sites = bSites();
+    const sends = sites.filter((site) => site.includes("="));
+    const yourself = sites.filter((site) => !site.includes("="));
+    // A website brings its own --split.
+    const own = bOwn().join(",");
+    const chosen = bVal("b-split") === "youtube" && (!online || sites.length) ? "" : bVal("b-split");
+    const split = chosen || own;
     const parts = ["file2video", "encode"];
     const src = sourceFile ? sourceFile.name : (bVal("b-source-name") || "input.bin");
     let out = bVal("b-output");
@@ -459,8 +491,13 @@
       out = (base || "output") + ".mp4";
     }
     parts.push(quoteArg(src), quoteArg(out));
-    const online = bEl("b-online").checked;
-    if (online) parts.push("--online");
+    if (youtube) parts.push("--youtube" + (youtube === "unlisted" ? "" : "=" + youtube));
+    for (const site of sends) {
+      const [name, who] = site.split("=");
+      parts.push("--" + name + (who === "public" && name !== "rumble" ? "=public" : ""));
+    }
+    if (yourself.length) parts.push("--site " + yourself.join(","));
+    if (bEl("b-online").checked && (!own || own === "odysee")) parts.push("--online");
     if (bEl("b-h264").checked && (online || bStealth())) parts.push("--h264");
     if (bStealth()) {
       parts.push("--stealth", quoteArg(bVal("b-stealth") || "<background.mp4>"));
@@ -483,7 +520,7 @@
     if (bNum("b-crf") !== null) parts.push("--crf " + bNum("b-crf"));
     if (bVal("b-preset")) parts.push("--preset " + bVal("b-preset"));
     if (bNum("b-ecc") !== null) parts.push("--ecc-symbols " + bNum("b-ecc"));
-    if (split) parts.push("--split " + split);
+    if (split && split !== own) parts.push("--split " + split);
     if (split && bVal("b-missing")) parts.push("--missing " + bVal("b-missing"));
     if (bEl("b-photos").checked) parts.push("--photos false");
     if (bEl("b-verify").checked) parts.push("--verify");
@@ -503,16 +540,20 @@
     // The other parts are found when they are next to the first one.
     // A name that somebody typed can be a folder. The list of its files counts
     // too, and only the encoder knows how long that is.
-    const unknown = split && (split === "youtube" || !sourceFile);
+    const unknown = split && (split === "youtube" || split === own || !sourceFile);
     const count = split && !unknown ? partCount(split) : 1;
     const dot = out.lastIndexOf(".");
     const end = dot > Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\")) ? dot : out.length;
     const number = "1".padStart(String(count).length, "0");
     const video = count > 1 ? out.slice(0, end) + ".part" + number + "of" + count + out.slice(end) : out;
     const password = bEl("b-no-password").checked ? "" : "   # asks for the password";
-    // Nobody knows beforehand how many videos YouTube or a folder needs, so
+    // Nobody knows beforehand how many videos a website or a folder needs, so
     // there is no command that works as it is.
-    const decode = unknown
+    const decode = (youtube && youtube !== "private") || sends.length
+      ? "# give the links of all videos when encode prints more than one:\nfile2video decode <the link that encode prints> " + quoteArg(src) + password
+      : yourself.length
+      ? "# give the link to the video, or the links of all videos:\nfile2video decode <the link to the video> " + quoteArg(src) + password
+      : unknown
       ? "# give the name of one of the videos; the others are found next to it:\n# file2video decode "
         + quoteArg(out.slice(0, end) + ".part1of<N>" + out.slice(end)) + " " + quoteArg(src) + password
       : "file2video decode " + quoteArg(video) + " " + quoteArg(src) + password;
@@ -531,7 +572,7 @@
     "b-source-size", "b-source-name", "b-output", "b-width", "b-height", "b-block-size", "b-fps",
     "b-chroma", "b-intra", "b-compress", "b-crf", "b-preset", "b-ecc", "b-pbkdf2",
     "b-no-password", "b-password", "b-password-file", "b-stealth", "b-stealth-block",
-    "b-stealth-no-audio", "b-online", "b-h264", "b-cells",
+    "b-stealth-no-audio", "b-online", "b-youtube", ...SITES.map((name) => "b-" + name), "b-h264", "b-cells",
     "b-stealth-intensity", "b-stealth-dense", "b-stealth-gaps", "b-gpu", "b-threads", "b-optimise", "b-log", "b-gentle",
     "b-split", "b-missing", "b-verify", "b-photos"];
   const CLAMPS = { "b-fps": [1, 60], "b-crf": [0, 51], "b-ecc": [1, 127], "b-pbkdf2": [1, 2147483647],
@@ -611,7 +652,7 @@
   // defaults; the command flags built here always win over it).
   bEl("b-to-config").addEventListener("click", () => {
     // Like the command: --online needs both, or picks a size itself.
-    const sized = !bEl("b-online").checked || (bVal("b-width") && bVal("b-height"));
+    const sized = !bOnline() || (bVal("b-width") && bVal("b-height"));
     const share = {
       width: sized ? bVal("b-width") : "", height: sized ? bVal("b-height") : "", block_size: bVal("b-block-size"),
       fps: bVal("b-fps"), chroma: bEl("b-chroma").checked, intra: bEl("b-intra").checked,
@@ -621,7 +662,7 @@
       stealth_intensity: bVal("b-stealth-intensity"), stealth_block: bVal("b-stealth-block"),
       stealth_dense: bEl("b-stealth-dense").checked,
       stealth_gaps: bEl("b-stealth-gaps").checked,
-      h264: bEl("b-h264").checked, online: bEl("b-online").checked,
+      h264: bEl("b-h264").checked, online: bOnline(),
       cells: bEl("b-cells").checked ? "on" : "",
       photos: bEl("b-photos").checked ? "off" : "",
       stealth_no_audio: bEl("b-stealth-no-audio").checked,

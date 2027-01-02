@@ -11,7 +11,7 @@ struct Step {
     text: &'static str,
 }
 
-const STEPS: [Step; 7] = [
+const STEPS: [Step; 8] = [
     Step {
         tab: Tab::Create,
         card: "",
@@ -26,9 +26,15 @@ const STEPS: [Step; 7] = [
     },
     Step {
         tab: Tab::Create,
+        card: "Websites (optional)",
+        title: "Put it on websites",
+        text: "Tick one or more websites, such as YouTube and Odysee. file2video makes one video that fits on all of them, and can upload it to four of them at the same time. The first time, it helps you to connect your account. Later, the link is enough to get your file back.",
+    },
+    Step {
+        tab: Tab::Create,
         card: "Kind of video",
         title: "Choose how it looks",
-        text: "Compact is the smallest and fastest, and looks like noise. Stealth hides your file in a video that you choose. Is the video for YouTube or another site? Then also turn on that it survives those.",
+        text: "Compact is the smallest and fastest, and looks like noise. Stealth hides your file in a video that you choose.",
     },
     Step {
         tab: Tab::Create,

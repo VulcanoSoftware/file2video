@@ -487,6 +487,64 @@ fps = 30
           <input type="checkbox" id="b-online">
           <span><b>--online</b> &#8212; survives YouTube and other sites that compress videos again; holds much less per second</span>
         </div>
+        <div>
+          <label for="b-youtube"><b>--youtube</b> &#8212; upload the video while it is being made (first run <code>file2video youtube connect</code> once; it shows every step); implies --online</label>
+          <select id="b-youtube">
+            <option value="">do not upload</option>
+            <option value="unlisted">unlisted: people with the link</option>
+            <option value="private">private: only you, cannot be restored from the link</option>
+            <option value="public">public: everybody</option>
+          </select>
+        </div>
+        <p class="hint">A video can go to several websites at the same time: choose all that you want. It then stays below the limits of each. file2video uploads to YouTube, Odysee, Rumble and VK Video (first run <code>file2video odysee connect</code>, <code>rumble connect</code> or <code>vk connect</code> once). All except Odysee imply --online.</p>
+        <div class="row">
+          <div>
+            <label for="b-odysee"><b>--odysee</b></label>
+            <select id="b-odysee">
+              <option value="">no</option>
+              <option value="odysee=unlisted">upload, for people with the link</option>
+              <option value="odysee=public">upload, for everybody</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-rumble"><b>--rumble</b></label>
+            <select id="b-rumble">
+              <option value="">no</option>
+              <option value="rumble=public">upload, always for everybody</option>
+              <option value="rumble">upload it yourself</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-vk"><b>--vk</b></label>
+            <select id="b-vk">
+              <option value="">no</option>
+              <option value="vk=unlisted">upload, for people with the link</option>
+              <option value="vk=public">upload, for everybody</option>
+              <option value="vk">upload it yourself</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-rutube"><b>--site rutube</b></label>
+            <select id="b-rutube">
+              <option value="">no</option>
+              <option value="rutube">upload it yourself</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-bilibili"><b>--site bilibili</b></label>
+            <select id="b-bilibili">
+              <option value="">no</option>
+              <option value="bilibili">upload it yourself</option>
+            </select>
+          </div>
+          <div>
+            <label for="b-niconico"><b>--site niconico</b></label>
+            <select id="b-niconico">
+              <option value="">no</option>
+              <option value="niconico">upload it yourself</option>
+            </select>
+          </div>
+        </div>
         <div class="check">
           <input type="checkbox" id="b-h264">
           <span><b>--h264</b> &#8212; with --online or --stealth: also plays on iPhones and in QuickTime, but about twice as large as the VP9 of the default. --crf, --preset and a GPU imply this</span>

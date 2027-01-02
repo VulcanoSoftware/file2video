@@ -25,16 +25,21 @@ use crate::journal::Journal;
 use crate::lattice::{AREA, BLOCK, Waves, measure_block, middle, modulate_block, round};
 use crate::ldpc::{BLOCK_BITS, Code, DATA_BYTES, LANES, Lanes, Random};
 use crate::overlay::{self, Aim, Economy, Shape};
+use crate::sections::{Ordered, Section, Signals};
+use crate::sites::Sites;
 use crate::stealth::Background;
-use crate::video::{Encoder, Prefetch, Progress, Tools, local_path};
+use crate::video::{Encoder, Prefetch, Process, Progress, Take, Tools, local_path};
 use crate::vp9::{self, Ends, Quality};
 use crate::{ecc, format, mp4};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::NamedTempFile;
 
 /// Pictures that share their code blocks.
@@ -72,7 +77,9 @@ pub const FPS: u8 = 30;
 /// Videos that take more seconds get larger pictures: up to 1080p, and up to
 /// 2160p. The sound and the background then take fewer bytes as well, but
 /// the largest sizes have to be downloaded in one of those.
-const LONG: [u64; 2] = [600, 3600];
+pub const LONG: [u64; 2] = [600, 3600];
+/// The shortest side of the largest pictures.
+pub const LARGEST: usize = 2160;
 /// The longest video that YouTube accepts, in seconds.
 pub const LONGEST: u64 = 12 * 3600;
 /// The quality of the sound, which websites encode again as well.
@@ -105,6 +112,20 @@ pub fn checksum(data: &[u8]) -> u32 {
             sum >> 1 ^ (0xedb8_8320 & (sum & 1).wrapping_neg())
         })
     })
+}
+
+/// About how much larger a video is than what is in it, at most. `h264` is
+/// about what is in the video, and `encoder` about whether a video encoder
+/// makes that over grey, which it does far worse than we do.
+pub fn growth(plain: bool, h264: bool, encoder: bool) -> f64 {
+    match (plain, h264) {
+        (true, _) if encoder => 12.0,
+        (true, false) => 2.4,
+        (true, true) => 4.8,
+        (false, false) => 4.0,
+        // The most that was measured.
+        (false, true) => 28.0,
+    }
 }
 
 impl Header {
@@ -212,10 +233,14 @@ impl Header {
         format::ECC_SIZE as u64 + self.stream_bytes()
     }
 
-    /// Makes the pictures larger until the video is not `LONG`, or they have
-    /// the largest size.
-    pub fn shorten(&mut self, fps: u8) {
-        for side in SIDES {
+    /// Makes the pictures not larger than `largest`, and otherwise larger until the video is not `LONG`, or their
+    /// shortest side is `largest`.
+    pub fn shorten(&mut self, fps: u8, largest: usize) {
+        // More than the website shows is only work.
+        if self.width.min(self.height) > largest {
+            (self.width, self.height) = scaled(self.width, self.height, largest);
+        }
+        for side in SIDES.into_iter().filter(|&side| side <= largest) {
             let long = LONG[usize::from(side > 1080)] * u64::from(fps);
             if self.frames() > long && side > self.width.min(self.height) {
                 (self.width, self.height) = scaled(self.width, self.height, side);
@@ -223,12 +248,24 @@ impl Header {
         }
     }
 
+    /// How many bytes of a file fit in a video that these websites accept, when
+    /// it is `growth` times as large as the file.
+    pub fn room_on(self, sites: Sites, fps: u8, largest: Option<usize>, growth: f64) -> u64 {
+        // A little less than what is allowed.
+        let seconds = sites.longest().min(LONGEST) - 600;
+        let data = |parity: u8| f64::from(255 - parity);
+        let parity = data(PARITY) / data(self.parity.max(PARITY));
+        let grown = growth * parity * 1.25;
+        let bytes = (sites.largest() as f64 / grown) as u64;
+        self.room(fps, largest, seconds).min(bytes)
+    }
+
     /// How many bytes of a file certainly fit in a video of `seconds`.
-    pub fn room(mut self, fps: u8, any_size: bool, seconds: u64) -> u64 {
+    pub fn room(mut self, fps: u8, largest: Option<usize>, seconds: u64) -> u64 {
         // A video this long gets the largest pictures.
         self.words = u32::MAX;
-        if any_size {
-            self.shorten(fps);
+        if let Some(largest) = largest {
+            self.shorten(fps, largest);
         }
         let pictures = seconds * u64::from(fps) / u64::from(self.hold);
         let bytes = pictures / GROUP as u64 * self.group_bytes() as u64;
@@ -250,7 +287,7 @@ impl Header {
             parity: PARITY,
             words: layout.words,
         };
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         Ok(header)
     }
 
@@ -609,7 +646,7 @@ pub fn detect(
     }
     for (width, height) in sizes {
         crate::worker::check()?;
-        let mut process = tools.decode_scaled(input, (width, height), Some(count), 1)?;
+        let mut process = tools.decode_scaled(input, (width, height), Take::First(count))?;
         let mut pipe = process
             .child
             .stdout
@@ -635,6 +672,8 @@ enum Frame {
     New(Option<u32>, Vec<f32>),
     /// Exactly the same as the previous frame.
     Same,
+    /// All frames of a picture together.
+    Several(Shown),
 }
 
 /// Measures frames while the reader is busy with the previous ones.
@@ -647,12 +686,15 @@ struct Measurer {
 }
 
 impl Measurer {
+    /// Gives every frame to `take`, until that says false. It may fill `spare`
+    /// with values that it does not need any more. True at the end of the
+    /// video, and false when `take` stopped it.
     fn run(
         mut self,
-        mut pipe: Prefetch,
-        frames: &SyncSender<io::Result<Frame>>,
+        mut pipe: impl Read,
         spare: &Receiver<Vec<f32>>,
-    ) -> io::Result<()> {
+        mut take: impl FnMut(Frame) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let Header { width, height, .. } = self.header;
         let waves = self.header.waves();
         let mut image = vec![0; width * height];
@@ -660,7 +702,7 @@ impl Measurer {
         loop {
             match pipe.read_exact(&mut image) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
                 Err(error) => return Err(error),
             }
             // In a video that was not compressed again, most frames are
@@ -678,8 +720,8 @@ impl Measurer {
                 std::mem::swap(&mut image, &mut previous);
                 Frame::New(picture, values)
             };
-            if frames.send(Ok(frame)).is_err() {
-                return Ok(());
+            if !take(frame)? {
+                return Ok(false);
             }
         }
     }
@@ -715,9 +757,373 @@ impl Measurer {
     }
 }
 
+/// Where the reader gets its frames from.
+enum Incoming {
+    /// All of them in order, and a way to give the space of the values back.
+    Frames(Receiver<io::Result<Frame>>, Sender<Vec<f32>>),
+    Sections(Box<Sections>),
+}
+
+impl Incoming {
+    /// The next frame, or `None` at the end of the video.
+    fn next(&mut self) -> Option<io::Result<Frame>> {
+        match self {
+            // The other side hangs up at the end.
+            Self::Frames(frames, _) => frames.recv().ok(),
+            Self::Sections(sections) => loop {
+                if let Some(shown) = sections.waiting.pop_front() {
+                    return Some(Ok(Frame::Several(shown)));
+                }
+                match sections.ordered.next()? {
+                    Ok((complete, shown)) => {
+                        sections.complete.push(complete);
+                        sections.waiting.extend(shown);
+                    }
+                    Err(error) => {
+                        sections.failed = true;
+                        return Some(Err(error));
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// How to read a long video.
+pub struct Plan {
+    tools: Tools,
+    input: PathBuf,
+    header: Header,
+    /// The places of the header bits.
+    places: Vec<(u32, u8, bool)>,
+    seconds: f64,
+    sections: Vec<Section>,
+    jobs: usize,
+    /// One of this many frames is enough when the video is not damaged.
+    every: u8,
+    /// For the pictures of all sections in memory.
+    space: Space,
+    /// The FFmpegs that are busy, by their number in the system, so that they
+    /// can be stopped while something waits for their frames.
+    running: Mutex<HashMap<u32, Process>>,
+}
+
+/// Which frames are needed when nothing is damaged: in a video that no
+/// website changed the others only repeat them.
+pub fn every(tools: &Tools, input: &Path, header: &Header) -> u8 {
+    if tools.repeats(input, header.hold) {
+        header.hold
+    } else {
+        1
+    }
+}
+
+/// The frames of one picture in a section.
+struct Shown {
+    picture: u32,
+    values: Vec<f32>,
+    frames: u64,
+    space: Taken,
+}
+
+/// How many pictures may still be added to the memory.
+#[derive(Clone)]
+struct Space(Arc<AtomicUsize>);
+
+/// Room for one picture, until it is dropped.
+struct Taken(Space);
+
+impl Space {
+    fn new(pictures: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(pictures)))
+    }
+
+    fn take(&self) -> io::Result<Taken> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .map(|_| Taken(self.clone()))
+            .map_err(|_| io::Error::other("the sections need too much memory"))
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Plan {
+    /// A website never gives a perfect copy, but this many frames of a picture
+    /// are nearly always enough, and when they are not, the others help.
+    const LOOKS: u8 = 2;
+
+    /// `None` when it is better to read the video from start to end.
+    pub fn new(tools: &Tools, input: &Path, header: &Header) -> Option<Self> {
+        let threads = match tools.threads {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            threads => threads,
+        };
+        // Two threads per FFmpeg need less memory than one, and are as fast.
+        let threads_each = if threads < 4 { 1 } else { 2 };
+        // One more than fits, because they also wait for this program.
+        let spare = usize::from(tools.threads == 0);
+        if threads < 2 {
+            return None;
+        }
+        let seconds = tools.duration(input)?;
+        if seconds < 2.0 * Section::SECONDS {
+            return None;
+        }
+        let sections = tools.sections(input, seconds)?;
+        let every = match every(tools, input, header) {
+            1 => (header.hold / Self::LOOKS).max(1),
+            every => every,
+        };
+        // The values of a section, and what FFmpeg needs for its frames.
+        let picture = header.blocks() * header.waves() * size_of::<f32>();
+        let longest = (0..sections.len())
+            .map(|at| length(&sections, at, seconds))
+            .fold(0.0, f64::max);
+        let shown = longest / seconds * header.pictures() as f64;
+        let frames = header.width * header.height * 3 / 2 * 24;
+        // Half of it, because other programs need some too.
+        let memory = crate::space::memory().unwrap_or(2 << 30) as f64 / 2.0;
+        let fitting = fitting(memory, picture as f64 * shown, frames as f64);
+        let jobs = (threads / threads_each + spare)
+            .min(fitting)
+            .min(sections.len());
+        (jobs > 1).then(|| Self {
+            tools: Tools {
+                threads: threads_each,
+                ..tools.clone()
+            },
+            input: input.to_owned(),
+            header: *header,
+            places: header_places(header.blocks()),
+            seconds,
+            sections,
+            jobs,
+            every,
+            // The pictures may be divided differently than expected.
+            space: Space::new(((memory - (jobs * frames) as f64) / picture as f64) as usize),
+            running: Mutex::default(),
+        })
+    }
+
+    /// Stops every FFmpeg. Their readers would wait for the next frame first.
+    /// Those also clean up: waiting for that here, with the lock, could take
+    /// forever.
+    fn kill(&self) {
+        for process in self.running().values_mut() {
+            let _ = process.child.kill();
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<u32, Process>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The picture that should be visible at a time.
+    fn picture_at(&self, seconds: f64) -> f64 {
+        seconds / self.seconds * self.header.pictures() as f64
+    }
+
+    /// Reads one section and adds up the frames of every picture in it.
+    fn read(&self, at: usize, every: u8, signals: &Signals) -> io::Result<Vec<Shown>> {
+        let section = self.sections[at];
+        let size = (self.header.width, self.header.height);
+        let mut process = self
+            .tools
+            .decode_scaled(&self.input, size, Take::Section(section, every))
+            .map_err(io::Error::other)?;
+        let pipe = process.child.stdout.take();
+        let pipe = pipe.ok_or_else(|| io::Error::other("missing FFmpeg stdout"))?;
+        let id = process.child.id();
+        self.running().insert(id, process);
+        // After the insert: whoever stops the work looks there after that.
+        let result = if signals.stopped() {
+            // Nothing that still writes to it may keep FFmpeg waiting.
+            drop(pipe);
+            Ok((false, Vec::new()))
+        } else {
+            self.measure(at, every, pipe, signals)
+        };
+        // Dropping it stops FFmpeg.
+        let process = self.running().remove(&id);
+        let (ended, shown) = result?;
+        if ended && let Some(process) = process {
+            // An FFmpeg that failed may have left out frames.
+            process.done()?;
+        }
+        Ok(shown)
+    }
+
+    /// Adds up the frames of every picture that FFmpeg gives, and tells whether
+    /// that was until the end.
+    fn measure(
+        &self,
+        at: usize,
+        every: u8,
+        pipe: impl Read,
+        signals: &Signals,
+    ) -> io::Result<(bool, Vec<Shown>)> {
+        let section = self.sections[at];
+        let expected = self.picture_at(section.start.unwrap_or(0.0)) as u32;
+        let measurer = Measurer {
+            header: self.header,
+            places: self.places.clone(),
+            picture: expected.saturating_sub(GROUP as u32 / 2),
+        };
+        let (give, spare) = mpsc::channel();
+        let mut shown: Vec<Shown> = Vec::new();
+        let mut last = (None, Vec::new());
+        let ended = measurer.run(pipe, &spare, |frame| {
+            crate::worker::check()?;
+            signals.step();
+            if let Frame::New(picture, values) = frame {
+                let (_, old) = std::mem::replace(&mut last, (picture, values));
+                let _ = give.send(old);
+            }
+            let (Some(picture), values) = &last else {
+                return Ok(!signals.stopped());
+            };
+            let known = shown
+                .iter_mut()
+                .rev()
+                .find(|shown| shown.picture == *picture);
+            if let Some(shown) = known {
+                add(&mut shown.values, values);
+                shown.frames += u64::from(every);
+            } else {
+                shown.push(Shown {
+                    space: self.space.take()?,
+                    picture: *picture,
+                    values: values.clone(),
+                    frames: u64::from(every),
+                });
+            }
+            Ok(!signals.stopped())
+        })?;
+        Ok((ended, shown))
+    }
+}
+
+/// How many sections fit in the memory at the same time, when each has this
+/// many bytes of values and its FFmpeg needs this many for frames.
+fn fitting(memory: f64, values: f64, frames: f64) -> usize {
+    /// Besides those that are being read: one that is ready, the one that is
+    /// used, and up to three that are read again.
+    const OTHERS: f64 = 5.0;
+    // Below zero becomes zero.
+    ((memory - OTHERS * values) / (values + frames)) as usize
+}
+
+/// How long a section is, in a video of this many seconds.
+fn length(sections: &[Section], at: usize, seconds: f64) -> f64 {
+    let Section { start, length } = sections[at];
+    length.unwrap_or(seconds - start.unwrap_or(0.0)).max(0.0)
+}
+
+/// A video that is read in sections.
+struct Sections {
+    plan: Arc<Plan>,
+    /// Whether sections that did not start yet are read with all frames.
+    full: Arc<AtomicBool>,
+    ordered: Ordered<(bool, Vec<Shown>)>,
+    /// Whether each section so far was read with all frames.
+    complete: Vec<bool>,
+    waiting: VecDeque<Shown>,
+    /// The last sections that were read again with all frames.
+    again: Vec<(usize, Vec<Shown>)>,
+    /// Whether a section could not be read.
+    failed: bool,
+}
+
+impl Drop for Sections {
+    fn drop(&mut self) {
+        self.ordered.stop();
+        self.plan.kill();
+    }
+}
+
+impl Sections {
+    /// Adds up all frames of the pictures from `first` in `group`. False when
+    /// that cannot help.
+    fn read_again(&mut self, first: u32, group: &mut [f32], size: usize) -> io::Result<bool> {
+        /// The times of a website may be a little different.
+        const MARGIN: f64 = 1.0;
+        let plan = Arc::clone(&self.plan);
+        let time = |picture: u32| f64::from(picture) / plan.header.pictures() as f64 * plan.seconds;
+        let pictures = first..first + GROUP as u32;
+        let from = time(pictures.start) - MARGIN;
+        let to = time(pictures.end) + MARGIN;
+        let starts = |at: usize| plan.sections[at].start.unwrap_or(0.0);
+        let needed: Vec<usize> = (0..plan.sections.len())
+            .filter(|&at| {
+                starts(at) < to && (at + 1 == plan.sections.len() || starts(at + 1) > from)
+            })
+            .collect();
+        // The pictures of this group do not come from later sections.
+        if needed
+            .iter()
+            .all(|&at| *self.complete.get(at).unwrap_or(&true))
+        {
+            return Ok(false);
+        }
+        if !self.full.swap(true, Ordering::Relaxed) {
+            crate::log::note(format_args!(
+                "Damage at picture {first}: from here on all frames are read"
+            ));
+        }
+        self.again.retain(|(at, _)| needed.contains(at));
+        let missing: Vec<usize> = needed
+            .into_iter()
+            .filter(|at| !self.again.iter().any(|(known, _)| known == at))
+            .collect();
+        let reader = Arc::clone(&plan);
+        let count = missing.len();
+        let mut reading = Ordered::new(count, 1, move |piece, signals: &Signals| {
+            let at = missing[piece];
+            Ok((at, reader.read(at, 1, signals)?))
+        });
+        while let Some(shown) = reading.next() {
+            if shown.is_err() {
+                self.failed = true;
+                reading.stop();
+                plan.kill();
+            }
+            self.again.push(shown?);
+        }
+        group
+            .par_chunks_mut(1 << 16)
+            .for_each(|part| part.fill(0.0));
+        for shown in self.again.iter().flat_map(|(_, shown)| shown) {
+            if pictures.contains(&shown.picture) {
+                let start = (shown.picture - first) as usize * size;
+                add(&mut group[start..start + size], &shown.values);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn add(sums: &mut [f32], values: &[f32]) {
+    const PART: usize = 1 << 14;
+    sums.par_chunks_mut(PART)
+        .zip(values.par_chunks(PART))
+        .for_each(|(sums, values)| {
+            for (sum, value) in sums.iter_mut().zip(values) {
+                *sum += value;
+            }
+        });
+}
+
 pub struct Reader {
-    incoming: Receiver<io::Result<Frame>>,
-    spare: Sender<Vec<f32>>,
+    incoming: Incoming,
     header: Header,
     map: Map,
     code: Code,
@@ -728,6 +1134,8 @@ pub struct Reader {
     /// The weighted certainties of the last frame, the picture that it shows,
     /// and whether that belongs to the next group.
     values: Vec<f32>,
+    /// The room in memory for `values`, when those are from a section.
+    space: Option<Taken>,
     picture: Option<u32>,
     ahead: bool,
     first: u32,
@@ -837,9 +1245,7 @@ impl std::fmt::Display for Damage {
 impl Reader {
     /// Every frame stands for `every` frames of the video.
     pub fn new(pipe: Prefetch, header: Header, every: u8) -> Self {
-        let places = header.blocks() * header.waves();
         let map = Map::new(&header);
-        let flips = flips(0x9e37_79b9).take(map.order.len()).collect();
         let (outgoing, incoming) = mpsc::sync_channel(3);
         let (spare, spares) = mpsc::channel();
         let measurer = Measurer {
@@ -848,18 +1254,59 @@ impl Reader {
             picture: 0,
         };
         std::thread::spawn(move || {
-            if let Err(error) = measurer.run(pipe, &outgoing, &spares) {
+            let send = |frame| Ok(outgoing.send(Ok(frame)).is_ok());
+            if let Err(error) = measurer.run(pipe, &spares, send) {
                 let _ = outgoing.send(Err(error));
             }
         });
+        Self::with(header, map, every, Incoming::Frames(incoming, spare))
+    }
+
+    /// Reads a video in sections.
+    pub fn sections(plan: Plan, header: Header) -> Self {
+        let map = Map::new(&header);
+        crate::details::show(
+            "Reading",
+            &format!("{} sections of the video at the same time", plan.jobs),
+        );
+        let every = plan.every;
+        let (count, jobs) = (plan.sections.len(), plan.jobs);
+        let plan = Arc::new(plan);
+        let full = Arc::new(AtomicBool::new(every == 1));
+        let work = {
+            let (plan, full) = (Arc::clone(&plan), Arc::clone(&full));
+            move |at: usize, signals: &Signals| {
+                let every = if full.load(Ordering::Relaxed) {
+                    1
+                } else {
+                    plan.every
+                };
+                Ok((every == 1, plan.read(at, every, signals)?))
+            }
+        };
+        let sections = Sections {
+            plan,
+            full,
+            ordered: Ordered::new(count, jobs, work),
+            complete: Vec::new(),
+            waiting: VecDeque::new(),
+            again: Vec::new(),
+            failed: false,
+        };
+        Self::with(header, map, every, Incoming::Sections(Box::new(sections)))
+    }
+
+    fn with(header: Header, map: Map, every: u8, incoming: Incoming) -> Self {
+        let places = header.blocks() * header.waves();
+        let flips = flips(0x9e37_79b9).take(map.order.len()).collect();
         Self {
             incoming,
-            spare,
             map,
             code: Code::new(),
             group: vec![0.0; places * GROUP],
             flips,
             values: Vec::new(),
+            space: None,
             picture: None,
             ahead: false,
             first: 0,
@@ -882,6 +1329,13 @@ impl Reader {
         self.broken
     }
 
+    /// Whether something was wrong that reading the video from start to end may
+    /// not have.
+    pub fn may_differ(&self) -> bool {
+        let failed = matches!(&self.incoming, Incoming::Sections(sections) if sections.failed);
+        failed || self.broken > 0
+    }
+
     fn next_group(&mut self) -> io::Result<()> {
         self.group
             .par_chunks_mut(1 << 16)
@@ -897,47 +1351,73 @@ impl Reader {
                 if let Some(at) = picture.checked_sub(self.first) {
                     let start = at as usize * self.map.size;
                     let sums = &mut self.group[start..start + self.map.size];
-                    let sums = sums.par_chunks_mut(1 << 14);
-                    sums.zip(self.values.par_chunks(1 << 14))
-                        .for_each(|(sums, values)| {
-                            for (sum, value) in sums.iter_mut().zip(values) {
-                                *sum += value;
-                            }
-                        });
+                    add(sums, &self.values);
                 }
             }
-            // The other side hangs up at the end of the video.
-            let incoming = &self.incoming;
-            let frame = (!self.ended).then(|| self.waiting.time(|| incoming.recv()).ok());
+            let incoming = &mut self.incoming;
+            let frame = (!self.ended).then(|| self.waiting.time(|| incoming.next()));
             let Some(frame) = frame.flatten() else {
                 self.ended = true;
                 break;
             };
             waiting = true;
-            if let Frame::New(picture, values) = frame? {
-                self.picture = picture;
-                let _ = self.spare.send(std::mem::replace(&mut self.values, values));
+            let mut frames = u64::from(self.every);
+            match frame? {
+                Frame::New(picture, values) => {
+                    self.picture = picture;
+                    let old = std::mem::replace(&mut self.values, values);
+                    if let Incoming::Frames(_, spare) = &self.incoming {
+                        let _ = spare.send(old);
+                    }
+                }
+                Frame::Same => {}
+                Frame::Several(shown) => {
+                    self.picture = Some(shown.picture);
+                    self.values = shown.values;
+                    // After the old values are gone.
+                    self.space = Some(shown.space);
+                    frames = shown.frames;
+                }
             }
-            self.frames += u64::from(self.every);
+            self.frames += frames;
             // A website may have added frames.
             let frame = self.frames.min(self.progress.total());
             self.progress.update(frame, self.bytes)?;
         }
-        let mut repairing = std::mem::take(&mut self.repairing);
-        repairing.time(|| self.decode_group());
-        self.repairing = repairing;
+        let mut damage = self.repair();
+        if damage.broken > 0
+            && let Incoming::Sections(sections) = &mut self.incoming
+        {
+            let (group, size) = (&mut self.group, self.map.size);
+            let first = self.first;
+            if self
+                .waiting
+                .time(|| sections.read_again(first, group, size))?
+            {
+                damage = self.repair();
+            }
+        }
+        self.broken += damage.broken;
+        self.damage = std::mem::take(&mut self.damage).plus(damage);
+        crate::details::damage(self.damage.short());
         self.first = end;
         self.bytes += self.buffer.len() as u64;
         self.pos = 0;
         Ok(())
     }
 
-    fn decode_group(&mut self) {
+    fn repair(&mut self) -> Damage {
+        let mut repairing = std::mem::take(&mut self.repairing);
+        let damage = repairing.time(|| self.decode_group());
+        self.repairing = repairing;
+        damage
+    }
+
+    fn decode_group(&mut self) -> Damage {
         self.buffer.resize(self.header.group_bytes(), 0);
         let (order, flips) = (&self.map.order, &self.flips);
         let (group, code) = (&self.group, &self.code);
-        let damage = self
-            .buffer
+        self.buffer
             .par_chunks_mut(LANES * DATA_BYTES)
             .enumerate()
             .map(|(index, out)| {
@@ -968,10 +1448,7 @@ impl Reader {
                 }
                 damage
             })
-            .reduce(Damage::default, Damage::plus);
-        self.broken += damage.broken;
-        self.damage = std::mem::take(&mut self.damage).plus(damage);
-        crate::details::damage(self.damage.short());
+            .reduce(Damage::default, Damage::plus)
     }
 
     /// Writes to the log how well the video survived.
@@ -1161,6 +1638,15 @@ pub fn encode_waves<R: Read + Send>(
 
     let tmp = temporary(dir)?;
     crate::details::writes(tmp.path());
+    let mut live = match crate::youtube::follows(tmp.path())? {
+        true => Some(mp4::Stream::new(
+            tmp.as_file(),
+            &video,
+            codec,
+            u64::from(frames),
+        )?),
+        false => None,
+    };
     let mut end = mp4::first_offset(&video, codec, frames as usize, keys as usize);
     let mut samples = Vec::with_capacity(frames as usize);
     let mut key_frames = Vec::with_capacity(keys as usize);
@@ -1189,6 +1675,7 @@ pub fn encode_waves<R: Read + Send>(
             })
             .collect();
         let mut out = Vec::new();
+        let ready = samples.len();
         for (coded, old) in &coded {
             if let Some(journal) = journal {
                 journal.put(picture as usize, coded, 0, *old);
@@ -1234,13 +1721,24 @@ pub fn encode_waves<R: Read + Send>(
             }
             picture += 1;
         }
-        mp4::write_at(tmp.as_file(), &out, end)
-            .context("could not write the video (check free disk space)")?;
+        if let Some(live) = &mut live {
+            for (sample, number) in samples[ready..].iter().zip(ready as u32 + 1..) {
+                let from = (sample.offset - end) as usize;
+                let key = key_frames.binary_search(&number).is_ok();
+                live.push(&out[from..from + sample.size as usize], key)?;
+            }
+        } else {
+            mp4::write_at(tmp.as_file(), &out, end)
+                .context("could not write the video (check free disk space)")?;
+        }
         end += out.len() as u64;
         progress.update(samples.len() as u64, bytes)?;
         Ok(())
     })?;
-    mp4::finish(tmp.as_file(), &video, codec, &samples, &key_frames, end)?;
+    match live {
+        Some(live) => live.finish()?,
+        None => mp4::finish(tmp.as_file(), &video, codec, &samples, &key_frames, end)?,
+    }
     Ok((tmp, u64::from(frames)))
 }
 
@@ -1381,6 +1879,7 @@ pub fn encode<R: Read + Send>(
     let (width, height) = (header.width, header.height);
     let tmp = temporary(dir)?;
     crate::details::writes(tmp.path());
+    let index = mp4::index_flags(crate::youtube::follows(tmp.path())?);
     let mut background = settings
         .background
         .map(|path| {
@@ -1396,7 +1895,7 @@ pub fn encode<R: Read + Send>(
         Encoder::Gpu(_) => u32::from(header.hold),
     };
     let finish = |cmd: &mut Command| {
-        cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+        cmd.args(["-movflags", index, "-f", "mp4"])
             .arg(local_path(tmp.path()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null());
@@ -1431,7 +1930,7 @@ pub fn encode<R: Read + Send>(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             let mut mux = tools.command();
-            mux.args(["-y", "-f", "h264", "-framerate", &fps, "-i", "pipe:0"]);
+            mux.args(["-y", "-f", "ivf", "-i", "pipe:0"]);
             add_audio(&mut mux);
             mux.args(["-c:v", "copy"]);
             finish(&mut mux);
@@ -1476,7 +1975,9 @@ pub fn encode<R: Read + Send>(
         let repeater = coded.zip(muxed).map(|(mut coded, muxed)| {
             scope.spawn(move || -> Result<()> {
                 let times = u32::from(header.hold);
-                let mut repeater = Repeater::new(BufWriter::new(muxed), width, height, times);
+                let mut muxed = BufWriter::new(muxed);
+                muxed.write_all(&overlay::ivf_head(b"H264", (width, height), settings.fps)?)?;
+                let mut repeater = Repeater::new(muxed, width, height, times);
                 let mut buffer = vec![0; 1 << 16];
                 loop {
                     match coded.read(&mut buffer)? {
@@ -1528,6 +2029,100 @@ pub fn encode<R: Read + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_in_memory_have_a_limit() {
+        let space = Space::new(2);
+        let first = space.take().unwrap();
+        let _second = space.take().unwrap();
+        assert!(space.take().is_err());
+        drop(first);
+        let _third = space.take().unwrap();
+        assert!(space.take().is_err());
+    }
+
+    #[test]
+    fn pictures_are_not_larger_than_a_website_shows() {
+        let mut header = Header::usual(1000, false).unwrap();
+        (header.width, header.height) = (3840, 2160);
+        header.shorten(FPS, LARGEST);
+        assert_eq!((header.width, header.height), (3840, 2160));
+        header.shorten(FPS, 1080);
+        assert_eq!((header.width, header.height), (1920, 1080));
+        (header.width, header.height) = (2160, 3840);
+        header.shorten(FPS, 1080);
+        assert_eq!((header.width, header.height), (1080, 1920));
+        // More repair data leaves less room.
+        let room =
+            |header: Header| header.room_on(crate::sites::Site::Bilibili.into(), FPS, None, 28.0);
+        let usual = room(header);
+        header.parity = 127;
+        assert!(room(header) < usual * 6 / 10);
+    }
+
+    #[test]
+    fn the_picture_in_use_counts_too() {
+        let header = header(false);
+        let map = Map::new(&header);
+        let section = Section {
+            start: None,
+            length: None,
+        };
+        let plan = Arc::new(Plan {
+            tools: Tools {
+                ffmpeg: PathBuf::new(),
+                ffprobe: None,
+                threads: 1,
+                gpu: crate::video::Gpu::Off,
+            },
+            input: PathBuf::new(),
+            header,
+            places: Vec::new(),
+            seconds: 1.0,
+            sections: vec![section],
+            jobs: 1,
+            every: 1,
+            space: Space::new(1),
+            running: Mutex::default(),
+        });
+        let work = {
+            let (plan, size) = (Arc::clone(&plan), map.size);
+            move |_, _: &Signals| {
+                let shown = Shown {
+                    picture: 0,
+                    values: vec![0.0; size],
+                    frames: 1,
+                    space: plan.space.take()?,
+                };
+                Ok((true, vec![shown]))
+            }
+        };
+        let sections = Sections {
+            plan: Arc::clone(&plan),
+            full: Arc::default(),
+            ordered: Ordered::new(1, 1, work),
+            complete: Vec::new(),
+            waiting: VecDeque::new(),
+            again: Vec::new(),
+            failed: false,
+        };
+        let incoming = Incoming::Sections(Box::new(sections));
+        let mut reader = Reader::with(header, map, 1, incoming);
+        reader.next_group().unwrap();
+        // The reader still has the values of the picture.
+        assert!(!reader.values.is_empty());
+        assert!(plan.space.take().is_err());
+        drop(reader);
+        assert!(plan.space.take().is_ok());
+    }
+
+    #[test]
+    fn all_sections_in_memory_count() {
+        // Three with their frames, and five without.
+        assert_eq!(fitting(3.0 * 30.0 + 5.0 * 10.0, 10.0, 20.0), 3);
+        assert_eq!(fitting(139.0, 10.0, 20.0), 2);
+        assert_eq!(fitting(20.0, 10.0, 20.0), 0);
+    }
 
     fn header(plain: bool) -> Header {
         Header {
@@ -1603,10 +2198,10 @@ mod tests {
         assert_eq!(size(1_000_000).0, 1080);
         let mut header = Header::usual(4_000_000, false).unwrap();
         (header.width, header.height) = (1280, 720);
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!(header.height, 720);
         header.words *= 2;
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!(header.height, 1080);
         assert_eq!(size(120_000_000).0, 1440);
         let (height, hours) = size(1 << 30);
@@ -1615,7 +2210,7 @@ mod tests {
         // Upright videos keep their shape.
         let mut header = Header::usual(1 << 30, false).unwrap();
         (header.width, header.height) = (720, 1280);
-        header.shorten(FPS);
+        header.shorten(FPS, LARGEST);
         assert_eq!((header.width, header.height), (2160, 3840));
     }
 

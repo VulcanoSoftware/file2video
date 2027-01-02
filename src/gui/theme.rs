@@ -271,6 +271,8 @@ pub struct Settings {
     pub look: Look,
     /// Somebody finished or skipped the tour.
     pub toured: bool,
+    /// The user said that YouTube knows their phone number.
+    pub phone: bool,
 }
 
 fn hex(color: Color32) -> String {
@@ -302,6 +304,7 @@ impl Settings {
                 "accent" => look.accent = from_hex(value).unwrap_or(look.accent),
                 "background" => look.background = from_hex(value).unwrap_or(look.background),
                 "tour" => settings.toured = value == "seen",
+                "phone" => settings.phone = value == "confirmed",
                 _ => {}
             }
         }
@@ -313,11 +316,12 @@ impl Settings {
         let look = &self.look;
         let theme = Base::ALL.iter().find(|(base, _)| *base == look.base);
         let text = format!(
-            "theme {}\naccent {}\nbackground {}\ntour {}\n",
+            "theme {}\naccent {}\nbackground {}\ntour {}\nphone {}\n",
             theme.map_or("", |(_, name)| name),
             hex(look.accent),
             hex(look.background),
             if self.toured { "seen" } else { "new" },
+            if self.phone { "confirmed" } else { "unknown" },
         );
         let _ = crate::download::make_folder(folder);
         let _ = fs::write(Self::file(folder), text);
@@ -341,6 +345,7 @@ mod tests {
                     background: Color32::from_rgb(250, 0, 16),
                 },
                 toured: base == Base::Own,
+                phone: base != Base::Own,
             };
             settings.save(&folder);
             assert_eq!(Settings::load(&folder), settings);

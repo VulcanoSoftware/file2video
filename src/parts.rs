@@ -8,6 +8,7 @@
 use crate::crypto::{self, Kdf};
 use crate::format::{MAX_PARTS, Part};
 use crate::payload::Source;
+use crate::sites::Sites;
 use crate::video::size_text;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -23,9 +24,19 @@ use tempfile::NamedTempFile;
 /// How much of the file goes into every video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Split {
-    /// As much as YouTube accepts in one video.
-    YouTube,
+    /// As much as all these websites accept in one video.
+    Sites(Sites),
     Size(u64),
+}
+
+impl Split {
+    /// Also for these websites. A size stays what the user chose.
+    pub fn with(self, more: Sites) -> Self {
+        match self {
+            Self::Sites(sites) => Self::Sites(sites.iter().chain(more.iter()).collect()),
+            size => size,
+        }
+    }
 }
 
 /// What happened to videos that an earlier job made and that are gone.
@@ -151,10 +162,10 @@ impl FromStr for Split {
     type Err = String;
 
     fn from_str(text: &str) -> std::result::Result<Self, String> {
-        let text = text.trim().to_ascii_uppercase();
-        if text == "YOUTUBE" {
-            return Ok(Self::YouTube);
+        if let Ok(sites) = text.parse() {
+            return Ok(Self::Sites(sites));
         }
+        let text = text.trim().to_ascii_uppercase();
         let digits = text.trim_end_matches(|letter: char| letter.is_ascii_alphabetic());
         let unit = text[digits.len()..].trim_end_matches('B');
         let factor = match unit {
@@ -169,14 +180,18 @@ impl FromStr for Split {
             .and_then(|(factor, number)| number.checked_mul(factor))
             .filter(|&size| size >= 1024)
             .map(Self::Size)
-            .ok_or_else(|| "give a size such as 500MB or 4GB (at least 1KB), or youtube".to_owned())
+            .ok_or_else(|| {
+                "give a size such as 500MB or 4GB (at least 1KB), or a website such as youtube"
+                    .to_owned()
+            })
     }
 }
 
 impl Display for Split {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let Self::Size(size) = self else {
-            return f.write_str("youtube");
+        let size = match self {
+            Self::Sites(sites) => return sites.fmt(f),
+            Self::Size(size) => size,
         };
         match UNITS.iter().find(|(_, unit)| size.is_multiple_of(*unit)) {
             Some((name, unit)) => write!(f, "{}{name}", size / unit),
@@ -940,6 +955,7 @@ pub fn videos(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::Site;
 
     #[test]
     fn an_answer_is_only_about_the_parts_that_were_asked() {
@@ -1004,9 +1020,24 @@ mod tests {
     use std::fs::OpenOptions;
 
     #[test]
+    fn every_website_counts_for_the_size() {
+        let split = |text: &str| text.parse::<Split>().unwrap();
+        let more = Site::Rumble.into();
+        assert_eq!(split("youtube").with(more), split("youtube,rumble"));
+        assert_eq!(split("rumble").with(more), split("rumble"));
+        assert_eq!(split("2GB").with(more), split("2GB"));
+    }
+
+    #[test]
     fn sizes_are_read_and_written() {
         for (text, split, again) in [
-            ("youtube", Split::YouTube, "youtube"),
+            ("youtube", Split::Sites(Site::YouTube.into()), "youtube"),
+            (" Rumble", Split::Sites(Site::Rumble.into()), "rumble"),
+            (
+                "rumble, youtube",
+                Split::Sites([Site::YouTube, Site::Rumble].into_iter().collect()),
+                "youtube,rumble",
+            ),
             ("2GB", Split::Size(2 << 30), "2GB"),
             ("1500 mb", Split::Size(1500 << 20), "1500MB"),
             ("4g", Split::Size(4 << 30), "4GB"),

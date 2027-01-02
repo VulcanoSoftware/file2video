@@ -2,6 +2,7 @@ use crate::format::{
     BLOCK_SIZES, Grid, TRANSPORT_SIZE, filler, parse_transport, resembles_transport,
     validate_resolution,
 };
+use crate::sections::Section;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use std::ffi::OsStr;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // A higher CRF erases whole single-pixel luma levels per frame; crf 8 keeps
 // the residual cell noise far below the Reed-Solomon correction budget of
@@ -307,6 +308,17 @@ pub struct Tools {
     pub gpu: Gpu,
 }
 
+/// Which frames of a video FFmpeg should give.
+#[derive(Clone, Copy)]
+pub enum Take {
+    /// So many from the start.
+    First(usize),
+    /// One of this many.
+    Every(u8),
+    /// One of this many in a section.
+    Section(Section, u8),
+}
+
 impl Tools {
     fn probe_path(&self) -> PathBuf {
         self.ffprobe.clone().unwrap_or_else(|| {
@@ -349,6 +361,43 @@ impl Tools {
                 .all(|(at, size)| (size == "1") == (at % usize::from(hold) != 0))
     }
 
+    /// Divides a video of `seconds` in sections that can be read apart from
+    /// each other. `None` when that is not possible, or takes too long.
+    pub fn sections(&self, input: &Path, seconds: f64) -> Option<Vec<Section>> {
+        // Windows allows about 32,000 characters.
+        const TOGETHER: usize = 1000;
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let started = Instant::now();
+        let count = (seconds / Section::SECONDS).ceil() as usize;
+        let mut keyframes = Vec::new();
+        for first in (0..count).step_by(TOGETHER) {
+            // One packet at every place: FFmpeg goes to the keyframe before it.
+            let places: Vec<String> = (first..count.min(first + TOGETHER))
+                .map(|at| format!("{}%+#1", at as f64 * Section::SECONDS))
+                .collect();
+            let mut command = Command::new(self.probe_path());
+            command
+                .args(["-v", "error", "-protocol_whitelist", "file"])
+                .args(["-format_whitelist", FORMATS, "-select_streams", "v:0"])
+                .args(["-show_entries", "packet=pts_time,flags"])
+                .args(["-read_intervals", &places.join(",")])
+                .args(["-of", "csv=print_section=0"])
+                .arg(local_path(input));
+            crate::log::command(&command);
+            // Without an index in the video this reads all of it every time.
+            let left = PATIENCE.saturating_sub(started.elapsed());
+            let text = answer(&mut command, left)?;
+            for line in text.lines() {
+                let (time, flags) = line.split_once(',')?;
+                if !flags.starts_with('K') {
+                    return None;
+                }
+                keyframes.push(time.parse().ok()?);
+            }
+        }
+        Section::divide(keyframes, seconds)
+    }
+
     /// Whether a video has sound.
     pub fn has_sound(&self, input: &Path) -> bool {
         Command::new(self.probe_path())
@@ -365,17 +414,15 @@ impl Tools {
 
     /// How long a video takes in seconds, when that is known.
     pub fn duration(&self, input: &Path) -> Option<f64> {
-        let out = Command::new(self.probe_path())
+        let mut command = Command::new(self.probe_path());
+        command
             .args(["-v", "error", "-protocol_whitelist", "file"])
             .args(["-format_whitelist", FORMATS])
             .args(["-show_entries", "format=duration"])
             .args(["-of", "default=noprint_wrappers=1:nokey=1"])
-            .arg(local_path(input))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let seconds: f64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+            .arg(local_path(input));
+        let text = answer(&mut command, Duration::from_secs(30))?;
+        let seconds: f64 = text.trim().parse().ok()?;
         (seconds.is_finite() && seconds > 0.0).then_some(seconds)
     }
 
@@ -694,18 +741,20 @@ impl Tools {
     }
 
     pub fn decode(&self, input: &Path) -> Result<Process> {
-        self.decode_with(input, None, None)
+        self.decode_with(input, None, Take::Every(1))
     }
 
-    /// Gives the brightness of a video, or only of its first `frames` frames,
-    /// at another size. Only gives one of `every` frames.
+    /// Gives the brightness of the frames of a video at another size.
     pub fn decode_scaled(
         &self,
         input: &Path,
         (width, height): (usize, usize),
-        frames: Option<usize>,
-        every: u8,
+        take: Take,
     ) -> Result<Process> {
+        let every = match take {
+            Take::First(_) => 1,
+            Take::Every(every) | Take::Section(_, every) => every,
+        };
         let skip = match every {
             0 | 1 => String::new(),
             _ => format!("select=not(mod(n\\,{every})),"),
@@ -718,17 +767,25 @@ impl Tools {
         if every > 1 && tools.threads == 0 {
             tools.threads = 32;
         }
-        tools.decode_with(input, Some(&filter), frames)
+        tools.decode_with(input, Some(&filter), take)
     }
 
-    fn decode_with(
-        &self,
-        input: &Path,
-        filter: Option<&str>,
-        frames: Option<usize>,
-    ) -> Result<Process> {
+    fn decode_with(&self, input: &Path, filter: Option<&str>, take: Take) -> Result<Process> {
+        // Times are written with less precision than they have. This is less
+        // than half a frame, also at 60 frames per second.
+        const MARGIN: f64 = 0.004;
         let frame_sync = self.frame_sync_args()?;
         let mut cmd = self.command();
+        if let Take::Section(section, _) = take {
+            if let Some(start) = section.start {
+                // Starts with the last keyframe that is not later.
+                cmd.args(["-seek_timestamp", "1", "-noaccurate_seek", "-ss"]);
+                cmd.arg(format!("{:.6}", start + MARGIN));
+            }
+            if let Some(length) = section.length {
+                cmd.args(["-t", &format!("{:.6}", length - 2.0 * MARGIN)]);
+            }
+        }
         cmd.args([
             "-protocol_whitelist",
             "file",
@@ -759,7 +816,7 @@ impl Tools {
             Some(filter) => cmd.args(["-vf", filter]),
             None => cmd.args(["-pix_fmt", "yuv420p"]),
         };
-        if let Some(frames) = frames {
+        if let Take::First(frames) = take {
             cmd.args(["-frames:v", &frames.to_string()]);
         }
         cmd.arg("pipe:1")
@@ -851,10 +908,59 @@ pub(crate) enum Encoder {
     Gpu(Gpu),
 }
 
+/// What a program writes, when it is ready in time and all went well.
+fn answer(command: &mut Command, patience: Duration) -> Option<String> {
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take();
+    // Stops it whatever happens next.
+    let process = Process {
+        child,
+        waited: false,
+        tail: None,
+    };
+    let mut pipe = pipe?;
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut text = String::new();
+            pipe.read_to_string(&mut text).map(|_| text)
+        })
+        .ok()?;
+    while !reader.is_finished() {
+        if started.elapsed() >= patience || crate::worker::cancelled() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let text = reader.join().ok()?.ok()?;
+    let left = patience.saturating_sub(started.elapsed());
+    process.done_within(left.min(Process::END)).ok()?;
+    Some(text)
+}
+
+/// Waits until everything that a program reported was read. Something that it
+/// started may still be running and could report more, but nobody waits long
+/// for that.
+fn join_tail(reader: JoinHandle<()>) {
+    let started = Instant::now();
+    while !reader.is_finished() {
+        if started.elapsed() >= Duration::from_secs(2) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = reader.join();
+}
+
 impl Process {
     fn stderr_tail(&mut self) -> String {
         if let Some((shared, reader)) = self.tail.take() {
-            let _ = reader.join();
+            join_tail(reader);
             let tail = shared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1014,6 +1120,36 @@ pub struct Process {
     tail: Option<Tail>,
 }
 
+impl Process {
+    /// More than a program needs to end when it has nothing more to say.
+    const END: Duration = Duration::from_secs(5);
+
+    /// Waits for the end of a program that has nothing more to say, and tells
+    /// whether all went well. It is stopped when it does not end by itself.
+    pub fn done(self) -> io::Result<()> {
+        self.done_within(Self::END)
+    }
+
+    fn done_within(mut self, patience: Duration) -> io::Result<()> {
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= patience || crate::worker::cancelled() {
+                return Err(io::Error::other("FFmpeg does not stop"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        self.waited = true;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("FFmpeg failed ({status})")))
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if !self.waited {
@@ -1021,7 +1157,7 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
         if let Some((_, reader)) = self.tail.take() {
-            let _ = reader.join();
+            join_tail(reader);
         }
     }
 }
@@ -1628,6 +1764,28 @@ mod tests {
     };
     use crate::format::{self, Grid};
     use std::io::{Cursor, Read};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_does_not_wait_for_a_program_that_stays() {
+        use super::{Command, Duration, Instant, answer};
+        let ask = |script: &str, seconds| {
+            let started = Instant::now();
+            let mut command = Command::new("sh");
+            let text = answer(command.args(["-c", script]), Duration::from_secs(seconds));
+            (text, started.elapsed().as_secs())
+        };
+        assert_eq!(ask("echo yes", 60).0.as_deref(), Some("yes\n"));
+        assert_eq!(ask("echo no; exit 1", 60).0, None);
+        // It said everything, but does not end.
+        let (text, took) = ask("echo no; exec >&-; exec sleep 100", 60);
+        assert_eq!(text, None);
+        assert!(took < 40, "{took} s");
+        // It says nothing.
+        let (text, took) = ask("exec sleep 100", 1);
+        assert_eq!(text, None);
+        assert!(took < 40, "{took} s");
+    }
 
     #[test]
     fn fast_nibble_conversion_matches_the_reference_for_every_pixel() {

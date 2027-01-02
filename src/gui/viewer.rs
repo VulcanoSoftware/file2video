@@ -600,15 +600,13 @@ mod tests {
     /// A program that writes these bytes, whatever it is asked.
     #[cfg(unix)]
     fn program(folder: &Path, output: &[u8], report: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::write(folder.join("output"), output).unwrap();
         let script = format!(
             "#!/bin/sh\nread password\ncat '{}'\nprintf '{report}' >&2\n",
             folder.join("output").display()
         );
         let path = folder.join("program");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::make_script(&path, script);
         path
     }
 

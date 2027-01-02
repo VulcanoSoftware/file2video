@@ -16,6 +16,8 @@ pub struct Graph {
     /// Bytes of the videos before this one.
     before: f64,
     last: f64,
+    /// The time in which this did not run.
+    skipped: f64,
 }
 
 impl Default for Graph {
@@ -25,18 +27,36 @@ impl Default for Graph {
             step: 0.5,
             before: 0.0,
             last: 0.0,
+            skipped: 0.0,
         }
     }
 }
 
 impl Graph {
-    /// `bytes` starts again for every video of a job.
+    /// Goes on where it was, after something else was busy until now.
+    pub fn resume(&mut self, seconds: f64) {
+        let last = self.points.last().map_or(0.0, |(at, _)| *at);
+        self.skipped = seconds - last;
+        self.next();
+    }
+
+    /// The next bytes are of another video.
+    pub fn next(&mut self) {
+        self.before += std::mem::take(&mut self.last);
+    }
+
+    /// `bytes` starts again for every video of a job, and when a job has to
+    /// start again.
     pub fn add(&mut self, seconds: f64, bytes: u64) {
-        let bytes = bytes as f64;
-        if bytes < self.last {
-            self.before += self.last;
+        let mut bytes = bytes as f64;
+        if bytes < self.last / 2.0 {
+            self.next();
+        } else {
+            // A little less is the same video, of which the size became clear.
+            bytes = bytes.max(self.last);
         }
         self.last = bytes;
+        let seconds = seconds - self.skipped;
         let next = self.points.last().map(|(at, _)| at + self.step);
         if next.is_some_and(|next| seconds < next) {
             return;
@@ -63,6 +83,16 @@ impl Graph {
             .collect()
     }
 
+    /// The speed over the whole time.
+    fn average(&self) -> f64 {
+        match (self.points.first(), self.points.last()) {
+            (Some(first), Some(last)) if last.0 > first.0 => {
+                (last.1 - first.1) / (last.0 - first.0)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Whether there is enough to look at.
     pub fn is_ready(&self) -> bool {
         self.points.len() > 3
@@ -74,12 +104,18 @@ impl Graph {
             return;
         };
         let text = |rate: f64| format!("{}/s", size_text(rate.max(0.0) as u64));
+        let average = self.average();
         let most = speeds.iter().map(|(_, rate)| *rate).fold(1.0, f64::max);
         let top = most * 1.15;
         let size = Vec2::new(ui.available_width(), 120.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
         response.widget_info(|| {
-            let now = format!("Speed: {} now, {} at most", text(last.1), text(most));
+            let now = format!(
+                "Speed: {} now, {} on average, {} at most",
+                text(last.1),
+                text(average),
+                text(most)
+            );
             egui::WidgetInfo::labeled(egui::Role::Image, true, now)
         });
         let painter = ui.painter_at(rect);
@@ -109,7 +145,11 @@ impl Graph {
         label(
             rect.min,
             Align2::LEFT_TOP,
-            format!("Speed, at most {}", text(most)),
+            format!(
+                "Speed: {} on average, {} at most",
+                text(average),
+                text(most)
+            ),
         );
         label(rect.left_bottom(), Align2::LEFT_BOTTOM, "start".to_owned());
         label(
@@ -143,6 +183,53 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_for_something_else_is_left_out() {
+        let mut graph = Graph::default();
+        graph.resume(10.0);
+        for tick in 0..10u64 {
+            graph.add(10.0 + tick as f64, tick * 100);
+        }
+        // The next video, a minute later.
+        graph.resume(79.0);
+        for tick in 1..10u64 {
+            graph.add(79.0 + tick as f64, tick * 100);
+        }
+        let speeds = graph.speeds();
+        assert_eq!(speeds.last().unwrap().0, 18.0);
+        assert!(speeds.iter().all(|(_, rate)| *rate == 100.0), "{speeds:?}");
+    }
+
+    #[test]
+    fn a_short_video_after_another_counts() {
+        let mut graph = Graph::default();
+        graph.add(0.0, 0);
+        graph.add(1.0, 400);
+        graph.next();
+        // A short video only tells that it is ready.
+        graph.add(2.0, 300);
+        assert_eq!(graph.speeds(), [(1.0, 400.0), (2.0, 300.0)]);
+    }
+
+    #[test]
+    fn a_long_silence_counts_for_the_average() {
+        let mut graph = Graph::default();
+        for (seconds, bytes) in [(0.0, 0), (1.0, 100), (2.0, 200), (3.0, 300), (12.0, 300)] {
+            graph.add(seconds, bytes);
+        }
+        assert_eq!(graph.average(), 25.0);
+    }
+
+    #[test]
+    fn a_better_estimate_is_not_another_video() {
+        let mut graph = Graph::default();
+        for (tick, bytes) in [0, 1000, 2000, 1990, 3000, 4000].into_iter().enumerate() {
+            graph.add(tick as f64, bytes);
+        }
+        let speeds = graph.speeds();
+        assert!(speeds.iter().all(|(_, rate)| *rate <= 1000.0), "{speeds:?}");
+    }
 
     #[test]
     fn a_long_job_keeps_a_true_graph() {

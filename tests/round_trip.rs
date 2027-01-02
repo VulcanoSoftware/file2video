@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1330,6 +1333,145 @@ fn online_videos_survive_websites() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("too small for --online"));
+}
+
+/// Long videos for websites are read in sections, several at the same time, and
+/// first with only some of the frames.
+#[test]
+fn long_online_videos_are_read_in_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data = noise(110_000);
+    fs::write(dir.join("payload.bin"), &data).unwrap();
+    background(dir, "bg.mp4", "testsrc2");
+    let encode = ["encode", "payload.bin", "video.mp4", "--no-password"];
+    let options = ["--online", "--stealth", "bg.mp4", "--verify"];
+    success(cli(dir, &[&encode[..], &options].concat()));
+    let sections = "sections of the video at the same time";
+    let mostly_black = "drawbox=c=black:t=fill:enable='between(t,20,24)*lt(mod(n,14),12)'";
+    let copies: [(&str, &[&str], bool, bool); 4] = [
+        ("good.mp4", &["-crf", "26", "-g", "150"], true, false),
+        (
+            "good.mkv",
+            &["-crf", "26", "-g", "150", "-bf", "0"],
+            true,
+            false,
+        ),
+        // For four seconds, only the last two frames of a picture show it.
+        (
+            "hurt.mp4",
+            &["-crf", "18", "-g", "150", "-vf", mostly_black],
+            true,
+            true,
+        ),
+        // This one can only be read from the start.
+        (
+            "single.mp4",
+            &["-crf", "26", "-g", "99999", "-sc_threshold", "0"],
+            false,
+            false,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, options, parts, damaged) in copies {
+            let data = &data;
+            scope.spawn(move || {
+                let mut command = Command::new("ffmpeg");
+                command.current_dir(dir).args(["-loglevel", "error"]);
+                command.args(["-i", "video.mp4", "-c:v", "libx264"]);
+                command.args(["-preset", "veryfast", "-threads", "1"]);
+                success(command.args(options).arg(name).output().unwrap());
+                let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
+                let option = format!("--log={log}");
+                success(cli(dir, &["decode", name, &restored, &option]));
+                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
+                let log = fs::read_to_string(dir.join(&log)).unwrap();
+                assert_eq!(log.contains(sections), parts, "{log}");
+                let all = log.contains("from here on all frames are read");
+                assert_eq!(all, damaged, "{log}");
+                assert!(!log.contains("Trying again"), "{log}");
+            });
+        }
+    });
+
+    // When the sections cannot be read, reading from start to end still works.
+    #[cfg(unix)]
+    std::thread::scope(|scope| {
+        use std::process::Stdio;
+        // For which arguments a program does something else, what that is, and
+        // whether it was tried to read sections.
+        let ffmpeg = ("ffmpeg", "-seek_timestamp", true);
+        let ffprobe = ("ffprobe", ",15%+", false);
+        let scripts = [
+            // Not enough processes, for example.
+            ("fails", ffmpeg, "exit 1"),
+            // Stops halfway.
+            ("stops", ffmpeg, r#"ffmpeg "$@" | head -c 9000000; exit 1"#),
+            // Nobody may wait for the sections after the one that fails.
+            (
+                "hangs",
+                ffmpeg,
+                r#"case "$*" in *"-ss 1"*) sleep 1; exit 1;; esac; exec sleep 600"#,
+            ),
+            // Stopping the script does not stop what it started.
+            (
+                "wrapped",
+                ffmpeg,
+                r#"case "$*" in *"-ss 1"*) sleep 1; exit 1;; esac; sleep 200 2>/dev/null; exit 1"#,
+            ),
+            // Gives all frames, but never ends.
+            ("stays", ffmpeg, r#"ffmpeg "$@"; exec >&-; exec sleep 600"#),
+            // The same, and something else may still report an error.
+            (
+                "leaves",
+                ffmpeg,
+                r#"sleep 200 >/dev/null & ffmpeg "$@"; exec >&-; exec sleep 600"#,
+            ),
+            // Gives nothing at all, also for the sections that are needed.
+            ("sleeps", ffmpeg, "exec sleep 600"),
+            ("silent", ffprobe, "exec >&-; exec sleep 600"),
+        ];
+        for (name, (real, option, sectioned), script) in scripts {
+            let data = &data;
+            scope.spawn(move || {
+                let path = dir.join(name);
+                let script = format!(
+                    "#!/bin/sh\ncase \"$*\" in *{option}*) ;; *) exec {real} \"$@\";; esac\n{script}\n"
+                );
+                common::make_script(&path, script);
+                let program = |program: &str| {
+                    let chosen = if program == real {
+                        path.to_str().unwrap()
+                    } else {
+                        program
+                    };
+                    format!("--{program}={chosen}")
+                };
+                let (restored, log) = (format!("{name}.bin"), format!("{name}.txt"));
+                let started = std::time::Instant::now();
+                // Without pipes: on macOS a program that starts at the same
+                // moment can inherit one, and then this would wait until the
+                // `sleep` of another script ends.
+                let status = Command::new(env!("CARGO_BIN_EXE_file2video"))
+                    .current_dir(dir)
+                    .args(["--threads", "2", &program("ffmpeg"), &program("ffprobe")])
+                    .args(["decode", "good.mp4", &restored])
+                    .arg(format!("--log={log}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                let took = started.elapsed();
+                let log = fs::read_to_string(dir.join(&log)).unwrap();
+                assert!(status.success(), "{name}: {log}");
+                assert!(took.as_secs() < 150, "{name} took {took:?}: {log}");
+                assert!(fs::read(dir.join(&restored)).unwrap() == *data, "{name}");
+                assert_eq!(log.contains(sections), sectioned, "{log}");
+                assert_eq!(log.contains("Trying again"), sectioned, "{log}");
+            });
+        }
+    });
 }
 
 fn noise(length: usize) -> Vec<u8> {

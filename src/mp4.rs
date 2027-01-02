@@ -106,19 +106,22 @@ fn h264_settings(headers: &Headers) -> Vec<u8> {
     settings
 }
 
-/// The start of the file up to the first frame. Its length only depends on the
-/// number of frames and key frames. `keys` counts from one; empty means that
-/// every frame is a key frame.
-fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64) -> Vec<u8> {
-    let frames = samples.len() as u32;
+/// Units per second, and how many of them a frame takes.
+fn times(video: &Video) -> (u32, u32) {
     let step = CLOCK / u32::from(video.fps);
     // Rates like 7 per second do not divide the clock.
-    let (clock, step) = if step * u32::from(video.fps) == CLOCK {
+    if step * u32::from(video.fps) == CLOCK {
         (CLOCK, step)
     } else {
         (u32::from(video.fps) * 1000, 1000)
-    };
-    let long = (u64::from(frames) * u64::from(step)).to_be_bytes();
+    }
+}
+
+/// Tells about the video. `table` says where the frames are, and `more` comes
+/// after the video.
+fn about(video: &Video, codec: Codec, frames: u64, table: &[u8], more: &[u8]) -> Vec<u8> {
+    let (clock, step) = times(video);
+    let long = (frames * u64::from(step)).to_be_bytes();
     let size = [(video.width as u32) << 16, (video.height as u32) << 16];
 
     let mut entry = vec![0; 78];
@@ -142,26 +145,6 @@ fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64
         }
     };
 
-    let sizes: Vec<u8> = samples
-        .iter()
-        .flat_map(|sample| sample.size.to_be_bytes())
-        .collect();
-    let offsets: Vec<u8> = samples
-        .iter()
-        .flat_map(|sample| sample.offset.to_be_bytes())
-        .collect();
-    let mut table = [
-        wrap(b"stsd", &[&words(&[0, 1]), &entry]),
-        wrap(b"stts", &[&words(&[0, 1, frames, step])]),
-        wrap(b"stsc", &[&words(&[0, 1, 1, 1, 1])]),
-        wrap(b"stsz", &[&words(&[0, 0, frames]), &sizes]),
-        wrap(b"co64", &[&words(&[0, frames]), &offsets]),
-    ]
-    .concat();
-    if !keys.is_empty() {
-        let count = [0, keys.len() as u32];
-        table.extend(wrap(b"stss", &[&words(&count), &words(keys)]));
-    }
     let data = wrap(
         b"dref",
         &[&words(&[0, 1]), &wrap(b"url ", &[&[0, 0, 0, 1]])],
@@ -171,7 +154,10 @@ fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64
         &[
             &wrap(b"vmhd", &[&words(&[1, 0, 0])]),
             &wrap(b"dinf", &[&data]),
-            &wrap(b"stbl", &[&table]),
+            &wrap(
+                b"stbl",
+                &[&wrap(b"stsd", &[&words(&[0, 1]), &entry]), table],
+            ),
         ],
     );
     let media = wrap(
@@ -223,6 +209,7 @@ fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64
                 ],
             ),
             &track,
+            more,
         ],
     );
     let brands: &[u8] = match codec {
@@ -231,11 +218,179 @@ fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64
     };
     let mut out = wrap(b"ftyp", &[b"isom", &words(&[0x200]), brands]);
     out.extend(index);
+    out
+}
+
+/// The start of the file up to the first frame. Its length only depends on the
+/// number of frames and key frames. `keys` counts from one; empty means that
+/// every frame is a key frame.
+fn start(video: &Video, codec: Codec, samples: &[Sample], keys: &[u32], end: u64) -> Vec<u8> {
+    let frames = samples.len() as u32;
+    let sizes: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.size.to_be_bytes())
+        .collect();
+    let offsets: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.offset.to_be_bytes())
+        .collect();
+    let mut table = [
+        wrap(b"stts", &[&words(&[0, 1, frames, times(video).1])]),
+        wrap(b"stsc", &[&words(&[0, 1, 1, 1, 1])]),
+        wrap(b"stsz", &[&words(&[0, 0, frames]), &sizes]),
+        wrap(b"co64", &[&words(&[0, frames]), &offsets]),
+    ]
+    .concat();
+    if !keys.is_empty() {
+        let count = [0, keys.len() as u32];
+        table.extend(wrap(b"stss", &[&words(&count), &words(keys)]));
+    }
+    let mut out = about(video, codec, u64::from(frames), &table, &[]);
     let length = end.saturating_sub(out.len() as u64);
     out.extend_from_slice(&words(&[1]));
     out.extend_from_slice(b"mdat");
     out.extend_from_slice(&length.to_be_bytes());
     out
+}
+
+/// What makes FFmpeg write the index in the right way. A video that is
+/// uploaded while it is made may not change any more once it is written, so it
+/// gets a small index for every few seconds, and other videos one in front.
+/// The start waits for the first sound (`delay_moov`), which it describes.
+pub fn index_flags(uploading: bool) -> &'static str {
+    if uploading {
+        "+frag_keyframe+empty_moov+default_base_moof+delay_moov"
+    } else {
+        "+faststart"
+    }
+}
+
+/// Writes a video from start to end, with a small index for every group of
+/// frames that starts with a key frame.
+pub struct Stream<'a> {
+    file: &'a File,
+    /// How long a frame is.
+    step: u64,
+    end: u64,
+    /// The time of the group that is being collected.
+    time: u64,
+    data: Vec<u8>,
+    sizes: Vec<u32>,
+    /// The time and the place of every group.
+    groups: Vec<(u64, u64)>,
+}
+
+impl<'a> Stream<'a> {
+    pub fn new(file: &'a File, video: &Video, codec: Codec, frames: u64) -> Result<Self> {
+        let step = u64::from(times(video).1);
+        let table = [
+            wrap(b"stts", &[&[0; 8]]),
+            wrap(b"stsc", &[&[0; 8]]),
+            wrap(b"stsz", &[&[0; 12]]),
+            wrap(b"stco", &[&[0; 8]]),
+        ]
+        .concat();
+        let length = (frames * step).to_be_bytes();
+        // What holds for every frame: how long it is, and that others are
+        // needed to show it.
+        let usual = words(&[0, 1, 1, step as u32, 0, 0x0101_0000]);
+        let more = wrap(
+            b"mvex",
+            &[
+                &wrap(b"mehd", &[&words(&[1 << 24]), &length]),
+                &wrap(b"trex", &[&usual]),
+            ],
+        );
+        let start = about(video, codec, 0, &table, &more);
+        let mut stream = Self {
+            file,
+            step,
+            end: 0,
+            time: 0,
+            data: Vec::new(),
+            sizes: Vec::new(),
+            groups: Vec::new(),
+        };
+        stream.write(&start)?;
+        Ok(stream)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        write_at(self.file, data, self.end)
+            .context("could not write the video (check free disk space)")?;
+        self.end += data.len() as u64;
+        Ok(())
+    }
+
+    /// Adds the next frame.
+    pub fn push(&mut self, frame: &[u8], key: bool) -> Result<()> {
+        if key {
+            self.write_group()?;
+        }
+        self.sizes.push(frame.len() as u32);
+        self.data.extend_from_slice(frame);
+        Ok(())
+    }
+
+    fn write_group(&mut self) -> Result<()> {
+        if self.sizes.is_empty() {
+            return Ok(());
+        }
+        let number = self.groups.len() as u32 + 1;
+        let index = |data: u32| {
+            wrap(
+                b"moof",
+                &[
+                    &wrap(b"mfhd", &[&words(&[0, number])]),
+                    &wrap(
+                        b"traf",
+                        &[
+                            // Places count from the start of this index.
+                            &wrap(b"tfhd", &[&words(&[0x02_0000, 1])]),
+                            &wrap(b"tfdt", &[&words(&[1 << 24]), &self.time.to_be_bytes()]),
+                            &wrap(
+                                b"trun",
+                                &[
+                                    // The place of the data, the first frame
+                                    // is a key frame, and all sizes.
+                                    &words(&[0x205, self.sizes.len() as u32, data, 0x0200_0000]),
+                                    &words(&self.sizes),
+                                ],
+                            ),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let length = index(0).len() as u32 + 8;
+        let mut out = index(length);
+        let size =
+            u32::try_from(self.data.len() + 8).context("a part of the video is too large")?;
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.append(&mut self.data);
+        self.groups.push((self.time, self.end));
+        self.time += self.sizes.len() as u64 * self.step;
+        self.sizes.clear();
+        self.write(&out)
+    }
+
+    /// Ends the video with a list of all groups. Without it, FFmpeg has to
+    /// read everything before the place where it wants to start.
+    pub fn finish(mut self) -> Result<()> {
+        self.write_group()?;
+        let mut list = words(&[1 << 24, 1, 0, self.groups.len() as u32]);
+        for (time, place) in &self.groups {
+            list.extend_from_slice(&time.to_be_bytes());
+            list.extend_from_slice(&place.to_be_bytes());
+            list.extend_from_slice(&[1; 3]);
+        }
+        let list = wrap(b"tfra", &[&list]);
+        // The last number is the length of this whole list.
+        let length = (8 + list.len() + 16) as u32;
+        let last = wrap(b"mfro", &[&words(&[0, length])]);
+        self.write(&wrap(b"mfra", &[&list, &last]))
+    }
 }
 
 /// Where the first frame of a new file can go.
@@ -446,6 +601,49 @@ mod tests {
             file.set_len(end - 10)?;
             assert!(Index::read(&file).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stream_never_changes_what_it_wrote() -> Result<()> {
+        let video = Video {
+            width: 640,
+            height: 360,
+            fps: 30,
+        };
+        let file = tempfile::tempfile()?;
+        let read = || -> Result<Vec<u8>> {
+            let mut data = vec![0; file.metadata()?.len() as usize];
+            read_at(&file, &mut data, 0)?;
+            Ok(data)
+        };
+        let mut stream = Stream::new(&file, &video, Codec::Vp9, 10)?;
+        let mut before = read()?;
+        let mut places = Vec::new();
+        for number in 0..10u8 {
+            stream.push(&[number; 5], number % 4 == 0)?;
+            let now = read()?;
+            assert!(now.starts_with(&before), "frame {number}");
+            if now.len() > before.len() {
+                places.push(before.len() as u64);
+            }
+            before = now;
+        }
+        places.push(before.len() as u64);
+        stream.finish()?;
+        let whole = read()?;
+        assert!(whole.starts_with(&before));
+        // The first number of every group is the length of its index.
+        for (index, &place) in places.iter().enumerate() {
+            let group = &whole[place as usize..];
+            assert_eq!(&group[4..8], b"moof");
+            let length = number(group, 0).context("no length")? as usize;
+            assert_eq!(&group[length + 4..length + 8], b"mdat");
+            assert_eq!(group[length + 8], index as u8 * 4);
+        }
+        assert_eq!(places.len(), 3);
+        let end = number(&whole, whole.len() - 4).context("no end")? as usize;
+        assert_eq!(&whole[whole.len() - end + 4..][..4], b"mfra");
         Ok(())
     }
 

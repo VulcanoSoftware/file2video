@@ -3,9 +3,12 @@
 
 use super::graph::Graph;
 use crate::look::Match;
+use crate::sites::Site;
 use crate::worker;
-use crate::worker::unescape;
+use crate::worker::{Phase, Sent, unescape};
+use clap::ValueEnum;
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -39,15 +42,35 @@ struct Frames {
     total: u64,
 }
 
+/// Names and values.
+pub type Rows = Vec<(String, String)>;
+
+/// What one part of a job did so far.
+#[derive(Default)]
+pub struct Work {
+    /// Numbers that change all the time.
+    pub rows: Rows,
+    pub graph: Graph,
+}
+
+/// An upload, which can run next to the rest.
+#[derive(Default)]
+pub struct Tube {
+    pub work: Work,
+    /// How much of the video is sent, as soon as that is clear.
+    pub fraction: Option<f32>,
+}
+
 #[derive(Debug, PartialEq)]
 enum Event {
     Frames(Frames),
     Detail(Detail),
     /// The numbers of the running job.
-    Live(Vec<(String, String)>),
+    Live(Rows),
     /// How many bytes are ready.
     Bytes(u64),
     Step(String),
+    Waiting(Wait),
     Measuring {
         step: u32,
         steps: u32,
@@ -62,6 +85,20 @@ enum Event {
     Done(PathBuf),
     /// A video of an earlier job is ready, but not here any more.
     Moved,
+    /// A video is on YouTube, with this link.
+    Link(Site, PathBuf, String),
+    /// A video is on a website, which gave no link.
+    There(Site, PathBuf),
+    /// From now on, this website may have this video.
+    Maybe(Site, PathBuf),
+    /// It certainly does not have it after all.
+    Absent(Site, PathBuf),
+    /// Something else starts.
+    Phase(Phase),
+    /// How far the upload is, with its numbers.
+    Tube(Site, Sent, Rows),
+    /// A page that somebody has to visit.
+    Page(String),
     /// Where the files of a video are for now.
     Open(PathBuf),
     /// A file in a video, and its size.
@@ -74,7 +111,20 @@ enum Event {
     Closed,
 }
 
+/// Understands a line as it was read. Its last field can be empty, so only the
+/// end of the line goes away.
+fn understand(line: &[u8]) -> Event {
+    parse(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']))
+}
+
 fn parse(line: &str) -> Event {
+    fn rows<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<Rows> {
+        let mut rows = Vec::new();
+        while let Some(name) = fields.next() {
+            rows.push((unescape(name), unescape(fields.next()?)));
+        }
+        Some(rows)
+    }
     let known = || {
         let mut fields = line.strip_prefix('@')?.split('\t');
         Some(match fields.next()? {
@@ -87,12 +137,25 @@ fn parse(line: &str) -> Event {
                 name: unescape(fields.next()?),
                 value: unescape(fields.next()?),
             }),
-            "live" => {
-                let mut rows = Vec::new();
-                while let Some(name) = fields.next() {
-                    rows.push((unescape(name), unescape(fields.next()?)));
-                }
-                Event::Live(rows)
+            "live" => Event::Live(rows(fields)?),
+            "wait" => {
+                let mut number = || fields.next()?.parse().ok().map(Duration::from_secs);
+                let (passed, usual) = (number()?, number()?);
+                Event::Waiting(Wait {
+                    passed,
+                    usual: Some(usual).filter(|usual| !usual.is_zero()),
+                    rows: rows(fields)?,
+                })
+            }
+            "phase" => Event::Phase(Phase::named(fields.next()?)?),
+            "tube" => {
+                let site = site(fields.next()?)?;
+                let sent = Sent {
+                    traffic: fields.next()?.parse().ok()?,
+                    sent: fields.next()?.parse().ok()?,
+                    size: fields.next()?.parse().ok()?,
+                };
+                Event::Tube(site, sent, rows(fields)?)
             }
             "bytes" => Event::Bytes(fields.next()?.parse().ok()?),
             "step" => Event::Step(unescape(fields.next()?)),
@@ -112,7 +175,7 @@ fn parse(line: &str) -> Event {
             "item" => Event::Item(Item {
                 number: fields.next()?.parse().ok()?,
                 count: fields.next()?.parse().ok()?,
-                path: PathBuf::from(unescape(fields.next()?)),
+                path: worker::path(&unescape(fields.next()?)),
             }),
             "file" => Event::File(unescape(fields.next()?), fields.next()?.parse().ok()?),
             "single" => Event::Single(unescape(fields.next()?), fields.next()?.parse().ok()?),
@@ -121,13 +184,35 @@ fn parse(line: &str) -> Event {
                 line: fields.next()?.parse().ok()?,
                 text: unescape(fields.next()?),
             }),
-            "open" => Event::Open(PathBuf::from(unescape(fields.next()?))),
+            "open" => Event::Open(worker::path(&unescape(fields.next()?))),
+            "link" => Event::Link(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+                unescape(fields.next()?),
+            ),
+            "there" => Event::There(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
+            "maybe" => Event::Maybe(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
+            "absent" => Event::Absent(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
+            "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
-            "done" => Event::Done(PathBuf::from(unescape(fields.next()?))),
+            "done" => Event::Done(worker::path(&unescape(fields.next()?))),
             _ => return None,
         })
     };
     known().unwrap_or_else(|| Event::Log(line.to_owned()))
+}
+
+fn site(text: &str) -> Option<Site> {
+    Site::from_str(text, false).ok()
 }
 
 pub enum Stage {
@@ -144,9 +229,21 @@ pub enum Stage {
         fraction: f32,
         left: Option<Duration>,
     },
+    /// For a website.
+    Waiting(Wait),
     Installing,
     Finishing,
     Cancelling,
+}
+
+/// How long a website is busy with a video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    /// Since the upload.
+    pub passed: Duration,
+    /// How long it takes in all, if somebody can say that.
+    pub usual: Option<Duration>,
+    pub rows: Vec<(String, String)>,
 }
 
 /// A property of the job, such as the hardware it runs on.
@@ -196,10 +293,19 @@ pub struct Job {
     /// Somebody saw it.
     shown: bool,
     done: Vec<PathBuf>,
+    links: Vec<(Site, PathBuf, String)>,
+    /// Videos that are on a website without a link.
+    there: Vec<(Site, PathBuf)>,
+    maybe: Vec<(Site, PathBuf)>,
+    page: Option<String>,
     moved: bool,
     details: Details,
-    live: Vec<(String, String)>,
-    graph: Graph,
+    phase: Phase,
+    /// What the job is for, such as making a video.
+    main: Work,
+    /// Reading the new video back.
+    check: Work,
+    tubes: BTreeMap<Site, Tube>,
     files: Vec<(String, u64)>,
     single: Option<(String, u64)>,
     found: Vec<Match>,
@@ -276,7 +382,7 @@ impl Job {
                 line.clear();
                 let event = match reader.read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => Event::Closed,
-                    Ok(_) => parse(String::from_utf8_lossy(&line).trim_end()),
+                    Ok(_) => understand(&line),
                 };
                 let closed = event == Event::Closed;
                 if sender.send(event).is_err() || closed {
@@ -299,10 +405,16 @@ impl Job {
             open: None,
             shown: false,
             done: Vec::new(),
+            links: Vec::new(),
+            there: Vec::new(),
+            maybe: Vec::new(),
+            page: None,
             moved: false,
             details: Vec::new(),
-            live: Vec::new(),
-            graph: Graph::default(),
+            phase: Phase::Make,
+            main: Work::default(),
+            check: Work::default(),
+            tubes: BTreeMap::new(),
             files: Vec::new(),
             single: None,
             found: Vec::new(),
@@ -331,9 +443,32 @@ impl Job {
         &self.details
     }
 
-    /// Numbers that change all the time.
-    pub fn live(&self) -> &[(String, String)] {
-        &self.live
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// What the job is for, such as making a video.
+    pub fn main(&self) -> &Work {
+        &self.main
+    }
+
+    /// Reading the new video back.
+    pub fn check(&self) -> &Work {
+        &self.check
+    }
+
+    /// The uploads that are busy or ready.
+    pub fn tubes(&self) -> &BTreeMap<Site, Tube> {
+        &self.tubes
+    }
+
+    /// The numbers of what is busy now; the upload has its own.
+    fn current(&mut self) -> Option<&mut Work> {
+        match self.phase {
+            Phase::Make => Some(&mut self.main),
+            Phase::Check => Some(&mut self.check),
+            Phase::Upload => None,
+        }
     }
 
     /// The name and the size, when there is one file in the video.
@@ -345,8 +480,22 @@ impl Job {
         std::mem::take(&mut self.found)
     }
 
-    pub fn graph(&self) -> &Graph {
-        &self.graph
+    /// The videos that are on a website.
+    pub fn take_there(&mut self) -> Vec<(Site, PathBuf)> {
+        std::mem::take(&mut self.there)
+    }
+
+    pub fn take_maybe(&mut self) -> Vec<(Site, PathBuf)> {
+        std::mem::take(&mut self.maybe)
+    }
+
+    pub fn take_links(&mut self) -> Vec<(Site, PathBuf, String)> {
+        std::mem::take(&mut self.links)
+    }
+
+    /// The page that should be open in the browser now.
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
     }
 
     /// Where the files of a video can be seen until this job is cancelled.
@@ -361,8 +510,25 @@ impl Job {
         self.open().filter(|_| new).map(Path::to_owned)
     }
 
-    pub fn take_graph(&mut self) -> Graph {
-        std::mem::take(&mut self.graph)
+    /// The speed graphs of everything that this job did, with a title.
+    pub fn take_graphs(&mut self) -> Vec<(String, Graph)> {
+        let tubes = std::mem::take(&mut self.tubes).into_iter();
+        let tubes = tubes.map(|(site, tube)| {
+            let title = format!("Speed of the upload to {}", site.name());
+            (title, tube.work.graph)
+        });
+        let all = [
+            ("Speed".to_owned(), std::mem::take(&mut self.main.graph)),
+            (
+                "Speed of reading it back".to_owned(),
+                std::mem::take(&mut self.check.graph),
+            ),
+        ];
+        let ready = all
+            .into_iter()
+            .chain(tubes)
+            .filter(|(_, graph)| graph.is_ready());
+        ready.collect()
     }
 
     /// Without the pauses.
@@ -397,6 +563,11 @@ impl Job {
                 .write_all(line.as_bytes())
                 .and_then(|()| stdin.flush());
         }
+    }
+
+    /// Goes on without waiting for a website.
+    pub fn hurry(&mut self) {
+        self.tell("now\n");
     }
 
     pub fn question(&self) -> Option<&Question> {
@@ -438,6 +609,27 @@ impl Job {
                 Event::Closed => return Some(self.finish()),
                 Event::Done(path) => self.done.push(path),
                 Event::Moved => self.moved = true,
+                Event::Link(site, path, link) => self.links.push((site, path, link)),
+                Event::There(site, path) => self.there.push((site, path)),
+                Event::Maybe(site, path) => self.maybe.push((site, path)),
+                Event::Absent(site, path) => {
+                    let video = (site, path);
+                    self.maybe.retain(|maybe| *maybe != video);
+                }
+                Event::Tube(site, sent, rows) => {
+                    let at = self.running().as_secs_f64();
+                    let tube = self.tubes.entry(site).or_insert_with(|| {
+                        let mut tube = Tube::default();
+                        tube.work.graph.resume(at);
+                        tube
+                    });
+                    tube.work.graph.add(at, sent.traffic);
+                    tube.work.rows = rows;
+                    tube.fraction =
+                        (sent.size > 0).then(|| (sent.sent as f32 / sent.size as f32).min(1.0));
+                }
+                // An empty one: that is done.
+                Event::Page(page) => self.page = (!page.is_empty()).then_some(page),
                 Event::Open(path) => {
                     // Nothing stays afterwards.
                     self.done.clear();
@@ -461,6 +653,11 @@ impl Job {
                 }
                 _ if self.cancelled.is_some() => {}
                 Event::Item(item) => {
+                    // What is known is about the video before this one.
+                    for work in [&mut self.main, &mut self.check] {
+                        work.rows.clear();
+                        work.graph.next();
+                    }
                     // The next video takes its own time.
                     self.first_frame = None;
                     self.stage = Stage::Preparing("Preparing".to_owned());
@@ -478,6 +675,10 @@ impl Job {
                     self.slowed = true;
                     self.stage = Stage::Measuring { step, steps };
                 }
+                Event::Waiting(wait) => {
+                    self.slowed = true;
+                    self.stage = Stage::Waiting(wait);
+                }
                 Event::Detail(detail) => {
                     let same = |known: &&mut Detail| {
                         known.group == detail.group && known.name == detail.name
@@ -489,9 +690,30 @@ impl Job {
                 }
                 Event::Bytes(bytes) => {
                     let at = self.running().as_secs_f64();
-                    self.graph.add(at, bytes);
+                    if let Some(work) = self.current() {
+                        work.graph.add(at, bytes);
+                    }
                 }
-                Event::Live(rows) => self.live = rows,
+                Event::Live(rows) => {
+                    if let Some(work) = self.current() {
+                        work.rows = rows;
+                    }
+                }
+                Event::Phase(phase) => {
+                    self.phase = phase;
+                    self.first_frame = None;
+                    let step = match phase {
+                        Phase::Make => "Preparing",
+                        Phase::Check => "Opening the video",
+                        Phase::Upload => "Uploading",
+                    };
+                    self.stage = Stage::Preparing(step.to_owned());
+                    let at = self.running().as_secs_f64();
+                    if let Some(work) = self.current() {
+                        work.rows.clear();
+                        work.graph.resume(at);
+                    }
+                }
                 Event::Step(text) => {
                     self.first_frame = None;
                     self.stage = Stage::Preparing(text);
@@ -577,8 +799,17 @@ impl Drop for Job {
 
 #[cfg(test)]
 mod tests {
-    use super::{Detail, Event, Frames, Item, Question, parse};
+    use super::{Detail, Event, Frames, Item, Phase, Question, Sent, parse, understand};
+    use crate::sites::Site;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_line_can_end_with_an_empty_field() {
+        for end in ["\n", "\r\n", ""] {
+            let line = format!("@page\t{end}");
+            assert_eq!(understand(line.as_bytes()), Event::Page(String::new()));
+        }
+    }
 
     #[test]
     fn worker_lines_are_understood() {
@@ -634,8 +865,35 @@ mod tests {
             Event::Done(PathBuf::from("/tmp/my video.mp4"))
         );
         assert_eq!(parse("@moved\t/tmp/my video.mp4"), Event::Moved);
+        assert_eq!(
+            parse("@link\todysee\t/tmp/a.mp4\thttps://youtu.be/x"),
+            Event::Link(
+                Site::Odysee,
+                "/tmp/a.mp4".into(),
+                "https://youtu.be/x".into()
+            )
+        );
+        assert_eq!(parse("@phase\tcheck"), Event::Phase(Phase::Check));
+        assert_eq!(
+            parse("@tube\tvk\t9\t7\t0\tSent\t7 bytes"),
+            Event::Tube(
+                Site::Vk,
+                Sent {
+                    traffic: 9,
+                    sent: 7,
+                    size: 0
+                },
+                vec![("Sent".into(), "7 bytes".into())]
+            )
+        );
         assert_eq!(parse("@file\ta/b.txt\t5"), Event::File("a/b.txt".into(), 5));
-        for other in ["GPU: unknown", "@progress\tx", "@future\t1", ""] {
+        for other in [
+            "GPU: unknown",
+            "@progress\tx",
+            "@future\t1",
+            "@phase\tx",
+            "",
+        ] {
             assert_eq!(parse(other), Event::Log(other.to_owned()));
         }
     }
