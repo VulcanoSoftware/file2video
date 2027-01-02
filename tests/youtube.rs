@@ -173,6 +173,9 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     if path.starts_with("/thumbnail?uploadType=media&videoId=") {
         assert_eq!((method, field("content-type")), ("POST", "image/png"));
         tube.checks += 1;
+        if let Some(hold) = tube.hold.take() {
+            let _ = hold.recv();
+        }
         let (status, reason) = tube.refuses.unwrap_or(("404 No", "videoNotFound"));
         answer(to, status, "", &problem(reason));
         return true;
@@ -827,14 +830,13 @@ fn an_account_is_connected_and_forgotten() {
     assert!(server.tube().forms.last().unwrap().contains("token=stays"));
 }
 
-#[test]
-fn connecting_says_what_is_missing() {
-    let server = Server::start();
-    server.tube().refuses = Some(("403 No", "accessNotConfigured"));
+/// Connects an account; gives whether that worked, and what it said.
+fn connect(server: &Server, options: &[&str]) -> (bool, String) {
     let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
     fs::write(server.path("client.json"), client).unwrap();
+    let start = ["youtube", "connect", "--client", "client.json"];
     let mut child = server
-        .command(&["youtube", "connect", "--client", "client.json"])
+        .command(&[&start[..], options].concat())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -853,10 +855,35 @@ fn connecting_says_what_is_missing() {
     write!(browser, "{line}\r\nHost: a\r\n\r\n").unwrap();
     browser.read_to_string(&mut String::new()).unwrap();
     let said: Vec<String> = lines.map(Result::unwrap).collect();
-    let said = said.join("\n");
-    assert!(!child.wait().unwrap().success(), "{said}");
+    (child.wait().unwrap().success(), said.join("\n"))
+}
+
+#[test]
+fn connecting_says_what_is_missing() {
+    let server = Server::start();
+    server.tube().refuses = Some(("403 No", "accessNotConfigured"));
+    let (good, said) = connect(&server, &[]);
+    assert!(!good, "{said}");
     assert!(said.contains("googleapis.com?project=mine"), "{said}");
     assert!(server.tube().videos.is_empty());
+}
+
+#[test]
+fn connecting_ends_when_youtube_has_no_useful_answer() {
+    let server = Server::start();
+    server.tube().refuses = Some(("503 No", "backendError"));
+    let started = Instant::now();
+    let (good, said) = connect(&server, &["--no-browser"]);
+    assert!(good && said.contains("Connected to YouTube"), "{said}");
+    assert!(said.contains("backendError"), "{said}");
+    // And when it says nothing at all.
+    let (release, hold) = channel();
+    server.tube().hold = Some(hold);
+    let (good, said) = connect(&server, &[]);
+    assert!(good && said.contains("Connected to YouTube"), "{said}");
+    assert!(said.contains("the first upload checks it again"), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    drop(release);
 }
 
 #[test]

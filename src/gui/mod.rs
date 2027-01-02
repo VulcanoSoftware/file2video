@@ -1415,6 +1415,9 @@ struct App {
     dialog: Option<(Field, Receiver<Option<Vec<PathBuf>>>)>,
     /// A problem with the last chosen file.
     notice: Option<String>,
+    /// The link that was copied last, when somebody wants that instead of a
+    /// browser that opens.
+    copied: Option<String>,
     job: Option<Job>,
     /// More videos of the queue that are made at the same time.
     sides: Vec<Side>,
@@ -1511,6 +1514,7 @@ impl App {
             },
             dialog: None,
             notice: None,
+            copied: None,
             job: None,
             sides: Vec::new(),
             leaving: Vec::new(),
@@ -1881,6 +1885,8 @@ impl App {
         self.contents = Contents::default();
         self.size = self.facts.size(&self.create, ctx);
         let account = self.tube.arguments(task);
+        // Another button that connects opens the browser again.
+        self.copied = std::mem::take(&mut self.tube.copy).then(String::new);
         let nothing = Zeroizing::default();
         let (arguments, password) = match self.tab {
             _ if account.is_some() => match task {
@@ -2476,10 +2482,28 @@ impl App {
             let running = crate::video::human_duration(job.running().as_secs());
             ui.label(format!("{text}  -  running for {running}"));
             if let Some(page) = job.page() {
-                ui.horizontal(|ui| {
-                    hint(ui, "No page in your browser?");
-                    if ui.button("Copy the link to it").clicked() {
+                if let Some(copied) = &mut self.copied {
+                    if copied != page {
+                        page.clone_into(copied);
                         ui.ctx().copy_text(page.to_owned());
+                    }
+                    ui.label(RichText::new("The link is copied. Paste it in the browser where you want to log in, on this computer.").color(SUCCESS));
+                }
+                ui.horizontal(|ui| {
+                    let again = self.copied.is_some();
+                    if !again {
+                        hint(ui, "No page, or another browser?");
+                    }
+                    let text = if again {
+                        "Copy it again"
+                    } else {
+                        "Copy the link"
+                    };
+                    if ui.button(text).clicked() {
+                        ui.ctx().copy_text(page.to_owned());
+                    }
+                    if again && ui.button("Open it in my browser").clicked() {
+                        crate::web::show_page(page);
                     }
                 });
             }
@@ -4082,6 +4106,44 @@ mod tests {
             assert!(shows(&mut app, "Upload to Rumble"));
             assert_eq!(app.tube.left(Site::Rumble), left);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_login_link_can_be_copied_instead() {
+        let temp = tempfile::tempdir().unwrap();
+        // Without the option, this shows no page.
+        let script = "case \"$*\" in *--no-browser*)
+            printf '@page\\thttps://example.com/login\\n' >&2;; esac
+            printf '@progress\\t1\\t9\\n' >&2; read -r wait; exit 1";
+        let mut app = with_worker(temp.path(), script, &[10]);
+        app.tube.registered = true;
+        app.create.choose_sites(Site::YouTube.into());
+        let ctx = egui::Context::default();
+        let working = |app: &App| {
+            let stage = app.job.as_ref().map(Job::stage);
+            matches!(stage, Some(Stage::Working { .. }))
+        };
+        let stop = |app: &mut App| {
+            app.job.as_mut().unwrap().cancel();
+            frames_until(app, &ctx, |app| app.job.is_none());
+        };
+        app.tube.copy = true;
+        app.start(Task::Connect, &ctx);
+        frames_until(&mut app, &ctx, working);
+        // It is copied once, and not in every frame.
+        frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.copied.as_deref(), Some("https://example.com/login"));
+        let shapes = frame(&mut app, &ctx, Vec::new());
+        find(&shapes, "Copy it again");
+        find(&shapes, "Open it in my browser");
+        stop(&mut app);
+        // The next time, the browser opens again.
+        app.start(Task::Connect, &ctx);
+        frames_until(&mut app, &ctx, working);
+        assert!(app.copied.is_none());
+        assert!(app.job.as_ref().unwrap().page().is_none());
+        stop(&mut app);
     }
 
     #[cfg(unix)]

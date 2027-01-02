@@ -337,9 +337,9 @@ A video that would take more than ten minutes gets pictures of up to 1920×1080,
 2. [Confirm your phone number](https://www.youtube.com/verify). Without that, YouTube refuses every video of more than 15 minutes, and most videos of file2video are longer. You choose a text message or a call, and type the code that you get. The window helps with this, and keeps asking until you say that it is done.
 3. [Register file2video](https://console.cloud.google.com/auth/overview/personal?clientType=desktop): choose *Desktop app*, press *Continue*, and then *Download JSON*. Google only shows that file once.
 4. [Turn on YouTube](https://console.cloud.google.com/apis/library/youtube.googleapis.com): press *Enable*, for the project of step 3.
-5. Press *Connect YouTube* in the window, or run `youtube connect`, and log in with the same account. file2video finds the file in your Downloads folder by itself; otherwise drop it on the window, or use `--client <FILE>`.
+5. Press *Connect YouTube* in the window, or run `youtube connect`, and log in with the same account. To use another browser than the one that opens, press *Copy the login link instead* (or add `--no-browser`) and paste the link there, on the same computer. file2video finds the file in your Downloads folder by itself; otherwise drop it on the window, or use `--client <FILE>`.
 
-file2video then checks at once whether your account is ready, and says what is missing. What it does not notice then, the first upload tells before the video is made. The check puts no video on your channel. Step 3 uses the "Personal mode" of Google: only you can use the registration, and nobody has to review it. You can also make a normal *Desktop app* client in the [Google Cloud Console](https://console.cloud.google.com/auth/clients), for example in a project that you already have. Then press *Publish app* under *Audience*, because Google otherwise ends the login after 7 days, and go on with *Advanced* when Google says that it has not verified the app.
+file2video then checks at once whether your account is ready, and says what is missing. When YouTube gives no useful answer within about 15 seconds, it goes on without. What it does not notice then, the first upload tells before the video is made. The check puts no video on your channel. Step 3 uses the "Personal mode" of Google: only you can use the registration, and nobody has to review it. You can also make a normal *Desktop app* client in the [Google Cloud Console](https://console.cloud.google.com/auth/clients), for example in a project that you already have. Then press *Publish app* under *Audience*, because Google otherwise ends the login after 7 days, and go on with *Advanced* when Google says that it has not verified the app.
 
 Google allows about 100 uploads per day for your registration, and YouTube has its own daily limit for a channel. A video counts as one upload, however large it is. When a limit is reached, the video is still made and stays on your computer: send it later with the button *Upload to YouTube*, or with [`upload`](#upload-video).
 
@@ -595,7 +595,7 @@ Remembers the [key that Rumble gave you](#rumble), forgets it, or says whether t
 
 ### `youtube connect`, `youtube disconnect` and `youtube status`
 
-Connects file2video to your YouTube account, takes that permission back, or says whether there is one. The first time, `connect` shows [how to register at Google](#straight-to-and-from-youtube), and takes the file that comes out of that from your Downloads folder or from `--client <FILE>`.
+Connects file2video to your YouTube account, takes that permission back, or says whether there is one. The first time, `connect` shows [how to register at Google](#straight-to-and-from-youtube), and takes the file that comes out of that from your Downloads folder or from `--client <FILE>`. `--no-browser` only shows the link to log in, for the browser that you choose.
 
 ### `open <INPUT>...`
 

@@ -321,8 +321,10 @@ fn a_link_that_came_just_in_time_is_not_lost() {
         let output = child.wait_with_output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
-        let linked = said.contains(&format!("@link\t{site}\tmy secret.mp4\t{link}\n"));
-        assert_eq!(linked, !silent, "{said}");
+        let linked = format!("@link\t{site}\tmy secret.mp4\t");
+        let right = format!("{linked}{link}\n");
+        assert_eq!(said.contains(&linked), !silent, "{said}");
+        assert!(silent || said.contains(&right), "{said}");
         assert!(said.contains(&format!("@maybe\t{site}\tmy secret.mp4\n")));
         assert!(!said.contains("@absent"), "{said}");
         assert!(said.contains("cancelled"), "{said}");

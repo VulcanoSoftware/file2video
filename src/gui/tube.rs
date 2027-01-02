@@ -37,6 +37,9 @@ pub struct Tube {
     pub client: Option<PathBuf>,
     /// The one that is in the folder with downloads.
     found: Option<PathBuf>,
+    /// Whether the next `Task::Connect` copies the link to log in, instead of
+    /// opening it.
+    pub copy: bool,
     /// What to do next, instead of showing the result.
     pub next: Option<Task>,
     /// When the window last looked for that file.
@@ -166,8 +169,23 @@ impl Tube {
         {
             arguments.extend(["--client".into(), client.into()]);
         }
+        if task == Task::Connect && self.copy {
+            arguments.push("--no-browser".into());
+        }
         Some(arguments)
     }
+}
+
+/// The buttons to connect: with the browser that opens, or with a link for
+/// another one.
+fn connect(ui: &mut egui::Ui, copy: &mut bool) -> Option<Task> {
+    let opens = ui.add(primary(ui, "Connect YouTube")).clicked();
+    let copies = ui
+        .button("Copy the login link instead")
+        .on_hover_text("Opens no browser. Paste the link in the browser where you want to log in, on this computer.")
+        .clicked();
+    *copy = copies;
+    (opens || copies).then_some(Task::Connect)
 }
 
 /// Where restored files go when nobody chose a folder.
@@ -357,7 +375,7 @@ impl App {
     /// Everything about uploading the video to YouTube.
     pub fn youtube_choices(&mut self, ui: &mut egui::Ui) -> Option<Task> {
         let (mut setup, mut task) = (false, None);
-        let (create, tube) = (&mut self.create, &self.tube);
+        let (create, tube) = (&mut self.create, &mut self.tube);
         let privacy = create.upload.as_mut()?;
         hint(
             ui,
@@ -391,10 +409,8 @@ impl App {
                 ui,
                 "You log in at Google, in your own browser. file2video only gets permission to upload videos.",
             );
-            ui.horizontal(|ui| {
-                if ui.add(primary(ui, "Connect YouTube")).clicked() {
-                    task = Some(Task::Connect);
-                }
+            ui.horizontal_wrapped(|ui| {
+                task = connect(ui, &mut tube.copy);
                 setup |= ui.button("Show the steps at Google again").clicked();
             });
         } else {
@@ -496,6 +512,7 @@ impl App {
             card(ui, "The file from Google", |ui| {
                 self.look_for_client(ui.ctx());
                 let file = self.tube.file();
+                let found = file.is_some();
                 match file {
                     Some(file) => {
                         ui.label(RichText::new(format!("Found: {}", name_of(file))).color(SUCCESS));
@@ -505,9 +522,9 @@ impl App {
                         "It appears here by itself when it is in your Downloads folder. You can also drop it on this window.",
                     ),
                 }
-                ui.horizontal(|ui| {
-                    if last && file.is_some() && ui.add(primary(ui, "Connect YouTube")).clicked() {
-                        task = Some(Task::Connect);
+                ui.horizontal_wrapped(|ui| {
+                    if last && found {
+                        task = connect(ui, &mut self.tube.copy);
                     }
                     if ui.button("Choose the file...").clicked() {
                         open = Some(Field::Client);

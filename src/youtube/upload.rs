@@ -32,6 +32,8 @@ const UNIT: usize = 256 << 10;
 const PIECE: usize = 64 * UNIT;
 /// How long the internet may be gone.
 const PATIENCE: Duration = Duration::from_secs(3600);
+/// How long checking an account may take. It works without an answer too.
+const CHECK: Duration = Duration::from_secs(15);
 /// How often YouTube may lose what it had, before this gives up.
 const TRIES: u32 = 3;
 
@@ -308,6 +310,7 @@ impl Uploads {
         });
         let reporter = Reporter::start(counts.meter.clone())?;
         let sender = Uploader {
+            patience: PATIENCE,
             account,
             privacy,
             counts: counts.clone(),
@@ -464,6 +467,8 @@ fn tell(path: &Path, link: &str, privacy: Privacy) {
 
 /// The thread that uploads.
 struct Uploader {
+    /// How long this tries again when YouTube gives no useful answer.
+    patience: Duration,
     account: Account,
     privacy: Privacy,
     counts: Arc<Counts>,
@@ -646,7 +651,7 @@ impl Uploader {
                 Err(error) => error,
             };
             self.check()?;
-            if started.elapsed() > PATIENCE {
+            if started.elapsed() > self.patience {
                 return Err(problem.context("the connection with YouTube does not come back"));
             }
             crate::log::note(format_args!("Upload: {problem:#}; trying again"));
@@ -677,9 +682,11 @@ impl Uploader {
         self.helped = true;
         self.counts.tell(Answer::Helping);
         self.counts.meter.doing(Doing::Channel);
-        details::step(
-            "Press \"Create channel\" in the browser that opens; file2video then goes on by itself",
-        );
+        details::step(if crate::web::is_by_hand() {
+            "Open the link in the same browser, and press \"Create channel\"; file2video then goes on by itself"
+        } else {
+            "Press \"Create channel\" in the browser that opens; file2video then goes on by itself"
+        });
         worker::send("page", &[&setup::CHANNEL]);
         crate::web::show_page(setup::CHANNEL);
         eprintln!(
@@ -710,10 +717,14 @@ impl Uploader {
     /// Studio, as a video that waits forever.
     fn probe(&mut self) -> Result<()> {
         let address = format!("{}?uploadType=media&videoId={NO_VIDEO}", web::thumbnail());
+        let patience = self.patience;
         let answer = self.ask(
             |login| {
                 let answer = web::api()
                     .post(&address)
+                    .config()
+                    .timeout_global(Some(patience))
+                    .build()
                     .header("Authorization", format!("Bearer {login}"))
                     .content_type("image/png")
                     .send(&b"\x89PNG\r\n\x1a\n"[..])
@@ -925,6 +936,7 @@ fn forget(session: &str) {
 /// before the video is made.
 pub fn check(account: Account) -> Result<()> {
     let mut sender = Uploader {
+        patience: if web::is_test() { CHECK / 3 } else { CHECK },
         account,
         privacy: Privacy::Private,
         counts: Arc::default(),
@@ -937,6 +949,9 @@ pub fn check(account: Account) -> Result<()> {
         Err(error) => {
             worker::check()?;
             crate::log::note(format_args!("The check of the account: {error:#}"));
+            eprintln!(
+                "YouTube did not say whether your account is ready ({error:#}). That is no problem: the first upload checks it again."
+            );
         }
     }
     Ok(())

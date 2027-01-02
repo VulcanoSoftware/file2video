@@ -475,6 +475,10 @@ enum Account {
         /// folder, or shows the steps to get it.
         #[arg(long, value_name = "FILE")]
         client: Option<PathBuf>,
+        /// Only show the link to log in, and open no browser. Use the link on
+        /// this computer, in any browser.
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Forget the account, here and at Google.
     Disconnect,
@@ -3634,7 +3638,7 @@ fn files(cli: &Cli) -> Vec<&Path> {
         Operation::Benchmark { input, .. } => (input.as_slice(), None, None, None),
         Operation::Upload { videos, .. } => (videos, None, None, None),
         Operation::Youtube { action } => match action {
-            Account::Connect { client } => (client.as_slice(), None, None, None),
+            Account::Connect { client, .. } => (client.as_slice(), None, None, None),
             _ => (&[], None, None, None),
         },
         Operation::Odysee { .. }
@@ -3847,7 +3851,12 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         Operation::Youtube { action } => {
             return match action {
-                Account::Connect { client } => youtube::account::connect(client.as_deref()),
+                Account::Connect { client, no_browser } => {
+                    if *no_browser {
+                        web::open_by_hand();
+                    }
+                    youtube::account::connect(client.as_deref())
+                }
                 Account::Disconnect => youtube::account::disconnect(),
                 Account::Status => youtube::account::status(),
             };

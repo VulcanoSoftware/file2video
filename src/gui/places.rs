@@ -308,12 +308,16 @@ fn vk_steps(ui: &mut egui::Ui, tube: &mut Tube) {
         ui.label("2. The number (ID) of that app");
         ui.add(egui::TextEdit::singleline(&mut tube.app).desired_width(130.0));
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("3. Log in, and allow it");
         let ready = vk::is_app(&tube.app);
         let button = egui::Button::new("Log in at VK");
         if ui.add_enabled(ready, button).clicked() {
             show_page(&vk::login_page(&tube.app));
+        }
+        let copy = egui::Button::new("Copy the link instead");
+        if ui.add_enabled(ready, copy).clicked() {
+            ui.ctx().copy_text(vk::login_page(&tube.app));
         }
     });
     ui.label("4. An empty page comes. Copy its whole address, and paste it here");

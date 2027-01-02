@@ -269,7 +269,11 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
             ("prompt", "consent"),
         ])
     );
-    crate::details::step("Log in with Google, in the browser that opens");
+    crate::details::step(if crate::web::is_by_hand() {
+        "Open the link in the browser where you want to log in with Google"
+    } else {
+        "Log in with Google, in the browser that opens"
+    });
     worker::send("page", &[&address]);
     let shown = crate::web::show_page(&address);
     eprintln!(
@@ -281,6 +285,8 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
         }
     );
     let (mut browser, code) = wait(&listener, &state)?;
+    // That page is done.
+    worker::send("page", &[&""]);
     let finish = || -> Result<Account> {
         let answer = web::post(
             &web::tokens(),

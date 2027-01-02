@@ -3,6 +3,7 @@
 pub use crate::web::{Answer, api, escape, form, is_test, unescape};
 
 use anyhow::{Context, Result};
+use std::time::Duration;
 
 /// Where somebody logs in.
 pub const LOGIN: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -78,10 +79,16 @@ impl Answer {
     }
 }
 
+/// How long Google may take for a form, which is small.
+const FORM_TIME: Duration = Duration::from_secs(30);
+
 /// Sends a form. The fields can be secret, so errors never show them.
 pub fn post(address: &str, fields: &[(&str, &str)]) -> Result<Answer> {
     let answer = api()
         .post(address)
+        .config()
+        .timeout_global(Some(FORM_TIME))
+        .build()
         .content_type("application/x-www-form-urlencoded")
         .send(form(fields))
         .context("could not reach Google; is there internet?")?;

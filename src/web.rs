@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -166,9 +167,21 @@ pub fn form(fields: &[(&str, &str)]) -> String {
     fields.collect::<Vec<_>>().join("&")
 }
 
+/// Whether somebody wants to open pages without our help.
+static BY_HAND: AtomicBool = AtomicBool::new(false);
+
+/// From now on, `show_page` opens nothing.
+pub fn open_by_hand() {
+    BY_HAND.store(true, Ordering::Relaxed);
+}
+
+pub fn is_by_hand() -> bool {
+    BY_HAND.load(Ordering::Relaxed)
+}
+
 /// Shows a page in the browser of the user.
 pub fn show_page(address: &str) -> bool {
-    if is_test() {
+    if is_test() || is_by_hand() {
         return false;
     }
     let mut command = if cfg!(windows) {
