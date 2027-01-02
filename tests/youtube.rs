@@ -59,6 +59,8 @@ struct Tube {
     privacy: Option<&'static str>,
     /// What the file with the account becomes when a video is whole.
     changes: Option<(PathBuf, &'static str)>,
+    /// How often it was asked whether the account is ready.
+    checks: usize,
     forms: Vec<String>,
 }
 
@@ -168,6 +170,13 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     // The address of an upload is secret, and enough to stop it.
     let allowed = field("authorization") == "Bearer now" || method == "DELETE";
     assert!(allowed, "{}", request.line);
+    if path.starts_with("/thumbnail?uploadType=media&videoId=") {
+        assert_eq!((method, field("content-type")), ("POST", "image/png"));
+        tube.checks += 1;
+        let (status, reason) = tube.refuses.unwrap_or(("404 No", "videoNotFound"));
+        answer(to, status, "", &problem(reason));
+        return true;
+    }
     if method == "POST" && path.starts_with("/upload?uploadType=resumable") {
         if let Some((status, reason)) = tube.refuses {
             std::thread::sleep(tube.slow);
@@ -286,6 +295,8 @@ fn a_video_is_uploaded_while_it_is_made() {
     ]);
     let link = "https://www.youtube.com/watch?v=video-00000";
     assert!(said.contains(link), "{said}");
+    // Ready here is not ready there.
+    assert!(said.contains("YouTube is still working on"), "{said}");
     {
         let tube = server.tube();
         let [video] = &tube.videos[..] else {
@@ -796,8 +807,10 @@ fn an_account_is_connected_and_forgotten() {
         assert_eq!(file.permissions().mode() & 0o777, 0o600);
     }
     server.succeed(&["youtube", "status"]);
-    // Connecting checked at once whether a video is welcome, but sent none.
-    assert!(server.tube().videos[0].dropped && server.tube().videos[0].data.is_empty());
+    // Connecting checked the account at once. That may not begin a video:
+    // YouTube Studio keeps showing one that was taken back.
+    assert_eq!(server.tube().checks, 1);
+    assert!(server.tube().videos.is_empty());
     // The advice leads to the right project.
     server.tube().refuses = Some(("403 No", "accessNotConfigured"));
     let said = server.fail(&["encode", "data.bin", "a.mp4", "--no-password", "--youtube"]);
@@ -812,6 +825,38 @@ fn an_account_is_connected_and_forgotten() {
     let said = server.fail(&["youtube", "status"]);
     assert!(said.contains("not connected"), "{said}");
     assert!(server.tube().forms.last().unwrap().contains("token=stays"));
+}
+
+#[test]
+fn connecting_says_what_is_missing() {
+    let server = Server::start();
+    server.tube().refuses = Some(("403 No", "accessNotConfigured"));
+    let client = r#"{"installed":{"client_id":"me.apps","client_secret":"s","project_id":"mine"}}"#;
+    fs::write(server.path("client.json"), client).unwrap();
+    let mut child = server
+        .command(&["youtube", "connect", "--client", "client.json"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let page = lines
+        .find_map(|line| line.ok().filter(|line| line.starts_with("http://")))
+        .unwrap();
+    let after = |start: &str| {
+        let (_, rest) = page.split_once(start).unwrap();
+        rest.split('&').next().unwrap().to_owned()
+    };
+    let (state, here) = (after("&state="), after("redirect_uri="));
+    let (_, port) = here.rsplit_once("%3A").unwrap();
+    let mut browser = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let line = format!("GET /?state={state}&code=the%2Fcode HTTP/1.1");
+    write!(browser, "{line}\r\nHost: a\r\n\r\n").unwrap();
+    browser.read_to_string(&mut String::new()).unwrap();
+    let said: Vec<String> = lines.map(Result::unwrap).collect();
+    let said = said.join("\n");
+    assert!(!child.wait().unwrap().success(), "{said}");
+    assert!(said.contains("googleapis.com?project=mine"), "{said}");
+    assert!(server.tube().videos.is_empty());
 }
 
 #[test]

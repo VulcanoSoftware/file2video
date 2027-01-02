@@ -272,7 +272,7 @@ fn upload(site: Site, videos: &[PathBuf], visible: Visible, alone: bool) -> Resu
             ""
         }
     );
-    eprintln!("It can take some time before a new video on {name} can be downloaded.");
+    eprintln!("{}", afterwards(site));
     Ok(())
 }
 
@@ -294,6 +294,17 @@ fn one(
         size_text(most)
     );
     place.send(path, &file, visible, rows)
+}
+
+/// What a website still does after an upload, and when the file can come back.
+pub fn afterwards(site: Site) -> String {
+    let name = site.name();
+    if site.keeps() {
+        return format!("It can take some time before a new video on {name} can be downloaded.");
+    }
+    format!(
+        "The upload is ready, but {name} is still working on the video. That can take hours for a long video, and happens at {name}: you can close file2video and turn off your computer. The file can be restored from the link when the quality of the original can be chosen on {name}."
+    )
 }
 
 fn tell(site: Site, path: &Path, link: &str, visible: Visible) {

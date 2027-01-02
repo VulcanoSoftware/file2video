@@ -329,7 +329,7 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
     );
     let account = result?;
     drop(browser);
-    crate::details::step("Checking that YouTube accepts videos");
+    crate::details::step("Checking your YouTube account");
     super::upload::check(account)?;
     worker::send("done", &[&worker::exact(&file())]);
     eprintln!(

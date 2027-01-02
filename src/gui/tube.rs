@@ -630,9 +630,10 @@ impl App {
                     let links: Vec<_> = links.iter().map(|(_, link)| *link).collect();
                     ui.ctx().copy_text(links.join("\n"));
                 }
+                ui.label(uploads::afterwards(site));
                 hint(
                     ui,
-                    "Restore your file from the link once before you delete it: a website can refuse or remove a video. It first needs some time to process it.",
+                    "Restore your file from the link once before you delete it: a website can refuse or remove a video.",
                 );
             });
         }

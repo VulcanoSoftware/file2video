@@ -9,6 +9,7 @@ pub const LOGIN: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKENS: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 const UPLOAD: &str = "https://youtube.googleapis.com/upload/youtube/v3/videos";
+const THUMBNAIL: &str = "https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set";
 
 fn test_server() -> Option<String> {
     crate::web::test_server("YOUTUBE")
@@ -32,6 +33,11 @@ pub fn revoke() -> String {
 
 pub fn upload() -> String {
     address(UPLOAD, "/upload")
+}
+
+/// For the small picture of a video.
+pub fn thumbnail() -> String {
+    address(THUMBNAIL, "/thumbnail")
 }
 
 /// Whether the login may be sent to this address, which came from the network.

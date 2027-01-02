@@ -3,8 +3,9 @@
 //! YouTube accepts a video in pieces, without knowing how long it will be. A
 //! thread reads the file behind the one that writes it. YouTube only makes a
 //! video of it after the last piece, and that one waits until the video is
-//! ready (and was read back, with `--verify`): a job that fails leaves nothing
-//! on YouTube. A connection that breaks continues where it was.
+//! ready (and was read back, with `--verify`): a job that fails leaves no video
+//! on YouTube. YouTube Studio can show the name of one that never came, because
+//! it keeps that when an upload is taken back. A connection that breaks continues where it was.
 
 use super::account::{self, Account};
 use super::meter::{Doing, Meter, Reporter};
@@ -43,6 +44,9 @@ const FIRST: Duration = Duration::from_secs(20);
 /// whether it is there. Every look can count for the limit of the day.
 const CHANNEL_TIME: Duration = Duration::from_secs(600);
 const CHANNEL_PAUSE: Duration = Duration::from_secs(20);
+
+/// Looks like a video on YouTube, but is not one.
+const NO_VIDEO: &str = "-----------";
 
 /// The window looks for these. The first two are for the user to solve.
 pub const NO_CHANNEL: &str = "this Google account has no YouTube channel yet";
@@ -409,6 +413,9 @@ impl Uploads {
         let problems = thread.join().expect("the upload does not panic");
         self.reporter = None;
         worker::check()?;
+        if self.counts.sent.load(Ordering::Relaxed) > 0 {
+            eprintln!("{}", crate::uploads::afterwards(Site::YouTube));
+        }
         if problems.is_empty() {
             self.counts.meter.finish();
             return Ok(());
@@ -526,7 +533,7 @@ impl Uploader {
     fn video(&mut self, feed: &Feed) -> Result<Option<(String, Privacy)>> {
         let before = self.counts.sent.load(Ordering::Relaxed);
         // First, because the user may have to do something before this works.
-        let first = self.begin_with_channel(&feed.path);
+        let first = self.with_channel(|sender| sender.begin(&feed.path));
         let problem = first.as_ref().err().map(|error| format!("{error:#}"));
         let refused = problem.filter(|text| needs_user(text));
         self.counts
@@ -652,14 +659,15 @@ impl Uploader {
         }
     }
 
-    /// Like `begin`, but helps somebody without a channel. No program can make
-    /// one for them, so this opens the page, and goes on when it is there.
-    fn begin_with_channel(&mut self, path: &Path) -> Result<String> {
-        let missing = |begun: &Result<String>| {
+    /// Does something that needs a channel, and helps somebody without one. No
+    /// program can make it for them, so this opens the page, and goes on when
+    /// it is there.
+    fn with_channel<T>(&mut self, begin: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
+        let missing = |begun: &Result<T>| {
             let error = begun.as_ref().err();
             error.is_some_and(|error| format!("{error:#}").contains(NO_CHANNEL))
         };
-        let mut begun = self.begin(path);
+        let mut begun = begin(self);
         // A script has nobody who can do it, and nobody wants to be asked again
         // for every video.
         let somebody = worker::active() || io::stderr().is_terminal();
@@ -686,7 +694,7 @@ impl Uploader {
         let started = Instant::now();
         while missing(&begun) && started.elapsed() < time {
             self.rest(pause)?;
-            begun = self.begin(path);
+            begun = begin(self);
         }
         worker::send("page", &[&""]);
         if begun.is_ok() {
@@ -694,6 +702,30 @@ impl Uploader {
             details::step("The channel is there");
         }
         begun
+    }
+
+    /// Asks for something that YouTube only does for an account that can upload,
+    /// but that never makes a video: a picture for a video that is not there.
+    /// Beginning an upload and taking it back would leave its name in YouTube
+    /// Studio, as a video that waits forever.
+    fn probe(&mut self) -> Result<()> {
+        let address = format!("{}?uploadType=media&videoId={NO_VIDEO}", web::thumbnail());
+        let answer = self.ask(
+            |login| {
+                let answer = web::api()
+                    .post(&address)
+                    .header("Authorization", format!("Bearer {login}"))
+                    .content_type("image/png")
+                    .send(&b"\x89PNG\r\n\x1a\n"[..])
+                    .context("could not reach YouTube")?;
+                web::Answer::read(answer)
+            },
+            || true,
+        )?;
+        let answer = answer.context("no answer")?;
+        // That the video is not there is the good answer.
+        ensure!(answer.status == 404, "{}", refusal(&answer));
+        Ok(())
     }
 
     /// Tells YouTube about the video; gives the address for the pieces.
@@ -888,8 +920,9 @@ fn forget(session: &str) {
     let _ = web::api().delete(session).call();
 }
 
-/// Checks right after connecting that this account can upload, instead of when
-/// somebody made a video. Sends no video.
+/// Checks right after connecting what the user still has to do, instead of when
+/// somebody made a video. What this does not notice, the first upload does,
+/// before the video is made.
 pub fn check(account: Account) -> Result<()> {
     let mut sender = Uploader {
         account,
@@ -897,13 +930,13 @@ pub fn check(account: Account) -> Result<()> {
         counts: Arc::default(),
         helped: false,
     };
-    match sender.begin_with_channel(Path::new("file2video.mp4")) {
-        Ok(session) => forget(&session),
+    match sender.with_channel(Uploader::probe) {
+        Ok(()) => {}
         Err(error) if needs_user(&format!("{error:#}")) => return Err(error),
-        // The limit of today, for example, says nothing about tomorrow.
+        // Nothing that somebody can solve, such as the limit of today.
         Err(error) => {
             worker::check()?;
-            eprintln!("Warning: YouTube did not accept a video now: {error:#}");
+            crate::log::note(format_args!("The check of the account: {error:#}"));
         }
     }
     Ok(())

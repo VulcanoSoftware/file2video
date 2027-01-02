@@ -3728,6 +3728,7 @@ mod tests {
             "Not on Odysee yet",
             "Not on VK Video yet",
             "Make a channel",
+            &uploads::afterwards(Site::YouTube),
         ] {
             find(&shapes, text);
         }
