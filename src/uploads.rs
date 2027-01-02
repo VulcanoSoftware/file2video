@@ -670,6 +670,7 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::ValueEnum;
 
     #[test]
     fn only_a_public_video_has_the_name_of_the_file() {
@@ -677,6 +678,17 @@ mod tests {
         assert_eq!(title(path, Visible::Unlisted), "Video");
         assert_eq!(title(path, Visible::Public), "My tax.part1");
         assert_eq!(title(Path::new("\n.mp4"), Visible::Public), "Video");
+    }
+
+    #[test]
+    fn nobody_is_told_to_stop_while_another_upload_runs() {
+        for &site in Site::value_variants() {
+            let text = afterwards(site);
+            assert!(text.contains(site.name()), "{text}");
+            for advice in ["close", "turn off", "shut down"] {
+                assert!(!text.contains(advice), "{text}");
+            }
+        }
     }
 
     #[test]
