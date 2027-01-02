@@ -209,6 +209,23 @@ fn known(folder: &Path, name: &str) -> Option<PathBuf> {
     places.into_iter().find(|place| works(place))
 }
 
+/// The program that was just looked up when it starts, or else one that does.
+fn or_known(got: Result<PathBuf>, folder: &Path, name: &str) -> Result<PathBuf> {
+    let got = got.and_then(|path| {
+        ensure!(works(&path), "{} does not start", path.display());
+        Ok(path)
+    });
+    got.or_else(|error| {
+        worker::check()?;
+        // An older one is better than nothing.
+        let Some(old) = known(folder, name) else {
+            return Err(error);
+        };
+        eprintln!("Warning: could not get the newest {name}: {error:#}");
+        Ok(old)
+    })
+}
+
 /// The programs that get videos.
 pub struct Programs {
     yt_dlp: PathBuf,
@@ -250,17 +267,7 @@ impl Programs {
         details::step("Getting yt-dlp, which downloads videos");
         make_folder(&folder)?;
         ensure_safe_cache()?;
-        let yt_dlp = match update_yt_dlp(&folder, now) {
-            Ok(path) => path,
-            Err(error) => {
-                worker::check()?;
-                // An older one is better than nothing.
-                let old = known("yt-dlp");
-                let Some(old) = old else { return Err(error) };
-                eprintln!("Warning: could not look for a new yt-dlp: {error:#}");
-                old
-            }
-        };
+        let yt_dlp = or_known(update_yt_dlp(&folder, now), &folder, "yt-dlp")?;
         if !youtube {
             return Ok(Self {
                 yt_dlp,
@@ -715,6 +722,20 @@ mod tests {
         crate::common::make_script(&temp.path().join("bash"), "#!/bin/sh\n");
         assert_eq!(known(temp.path(), "bash"), Some(temp.path().join("bash")));
         assert_eq!(known(temp.path(), "file2video-no-such-program"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_does_not_start_is_not_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let ours = temp.path().join("bash");
+        fs::write(&ours, "broken").unwrap();
+        let get = |name: &str| or_known(Ok(ours.clone()), temp.path(), name);
+        assert_eq!(get("bash").unwrap(), PathBuf::from("bash"));
+        let none = get("file2video-no-such-program").unwrap_err();
+        assert!(none.to_string().contains("does not start"), "{none}");
+        crate::common::make_script(&ours, "#!/bin/sh\n");
+        assert_eq!(get("bash").unwrap(), ours);
     }
 
     #[test]
