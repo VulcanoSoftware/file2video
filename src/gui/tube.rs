@@ -43,7 +43,7 @@ pub struct Tube {
     looked: Option<Instant>,
     /// Videos that are ready, but could not be uploaded to this website.
     pub left: Vec<(Site, PathBuf)>,
-    /// Those that may be there after all, until somebody looked. Sending one
+    /// Videos that a website may have, until somebody looked. Sending one
     /// again could make a second one that everybody sees.
     maybe: Vec<(Site, PathBuf)>,
     /// The videos to upload now, and where, for whom.
@@ -119,11 +119,16 @@ impl Tube {
         }
     }
 
-    /// The result was seen.
+    /// The result was seen. A video that may be on a website still may.
     pub fn forget(&mut self) {
         self.links.clear();
         self.left.clear();
-        self.maybe.clear();
+    }
+
+    /// A video that one of these websites may have already.
+    pub fn doubt(&self, sites: Sites, videos: &[PathBuf]) -> Option<&(Site, PathBuf)> {
+        let mut maybe = self.maybe.iter();
+        maybe.find(|(site, path)| sites.contains(*site) && videos.contains(path))
     }
 
     /// The command for accounts, and for videos that are ready.
@@ -306,7 +311,16 @@ impl App {
         // Nobody should send those again, also after another try.
         let there = job.take_there();
         self.tube.left.retain(|left| !there.contains(left));
-        self.tube.maybe.extend(job.take_maybe());
+        for video in job.take_maybe() {
+            if !self.tube.maybe.contains(&video) {
+                self.tube.maybe.push(video);
+            }
+        }
+        let links = &self.tube.links;
+        self.tube.maybe.retain(|(site, path)| {
+            let linked = links.iter().any(|(on, sent, _)| on == site && sent == path);
+            !linked && !there.contains(&(*site, path.clone()))
+        });
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
@@ -556,15 +570,18 @@ impl App {
     /// Offers to send videos that are ready.
     pub fn left_cards(&mut self, ui: &mut egui::Ui) {
         for &site in Site::value_variants() {
-            let videos = self.tube.left(site).into_iter();
-            let (maybe, videos): (Vec<_>, Vec<_>) =
-                videos.partition(|path| self.tube.maybe.contains(&(site, path.clone())));
-            for path in &maybe {
-                ui.push_id((site.name(), path), |ui| self.maybe_card(ui, site, path));
-            }
+            let mut videos = self.tube.left(site);
+            videos.retain(|path| !self.tube.maybe.contains(&(site, path.clone())));
             if !videos.is_empty() {
                 ui.push_id(site.name(), |ui| self.left_card(ui, site, videos));
             }
+        }
+    }
+
+    /// Asks whether videos are on a website, also after somebody stopped it.
+    pub fn maybe_cards(&mut self, ui: &mut egui::Ui) {
+        for (site, path) in self.tube.maybe.clone() {
+            ui.push_id((site.name(), &path), |ui| self.maybe_card(ui, site, &path));
         }
     }
 

@@ -6,10 +6,12 @@ mod server;
 
 use server::{Request, answer};
 use std::fs;
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// What goes wrong with a piece of a video.
 #[derive(Clone, Copy, PartialEq)]
@@ -413,6 +415,34 @@ fn nobody_knows_whether_a_silent_website_published() {
     assert!(said.contains("is on Odysee, but"), "{said}");
     assert!(said.contains("press \"Share\""), "{said}");
     assert!(!said.contains("Upload it later"), "{said}");
+}
+
+#[test]
+fn odysee_goes_on_when_somebody_stops() {
+    let server = Server::connected();
+    server.file("data.bin", 5_000);
+    server.succeed(&["encode", "data.bin", "a.mp4", "--no-password"]);
+    server.site().busy = usize::MAX;
+    let mut child = server
+        .command(&["upload", "--to", "odysee", "a.mp4"])
+        .env("FILE2VIDEO_WORKER", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    while server.site().published.is_empty() {
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Most of the time it waits before it asks again.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("@maybe\todysee\ta.mp4\n"), "{said}");
+    assert!(!said.contains("@absent"), "{said}");
 }
 
 #[test]

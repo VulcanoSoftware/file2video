@@ -217,6 +217,9 @@ fn upload(site: Site, videos: &[PathBuf], visible: Visible, alone: bool) -> Resu
         details::step(&format!("Uploading to {name}"));
         eprintln!("Uploading {} to {name}...", path.display());
         rows.next(path);
+        // The window stops a worker that waits too long for an answer, and then
+        // nobody else says that the video may be there.
+        worker::send("maybe", &[&site, &worker::exact(path)]);
         let sent = one(place.as_ref(), site, path, visible, &mut rows);
         rows.end(sent.is_ok());
         match sent {
@@ -233,8 +236,8 @@ fn upload(site: Site, videos: &[PathBuf], visible: Visible, alone: bool) -> Resu
                     None => {}
                 }
                 let fate = Fate::of(&error);
-                if fate == Fate::Unknown {
-                    worker::send("maybe", &[&site, &worker::exact(path)]);
+                if fate == Fate::NotThere {
+                    worker::send("absent", &[&site, &worker::exact(path)]);
                 }
                 worker::check()?;
                 let last = is_final(&error);
@@ -450,9 +453,9 @@ pub fn post_file(
     let answer = answer
         .context("the connection broke")
         .and_then(Answer::read);
-    // An answer counts, also when somebody just stopped it: the video can be
-    // there.
-    if answer.is_err() {
+    // Also when somebody just stopped it, the video can be there once the
+    // website has everything.
+    if answer.is_err() && !whole {
         worker::check()?;
     }
     Ok(match answer {

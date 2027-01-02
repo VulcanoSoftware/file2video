@@ -157,11 +157,12 @@ fn names(path: &Path, visible: Visible) -> Result<(String, String)> {
 /// Waits until the video is published.
 fn wait(account: &Account, work: &str) -> Result<Result<Value>> {
     let started = Instant::now();
+    let doubt = || {
+        MayBeThere("Odysee has the video, but did not say whether it published it; look at your uploads there before you try again".into())
+    };
     loop {
-        // Odysee goes on without us.
-        let state = again(|| api::published(account.login(), work)).context(MayBeThere(
-            "Odysee has the video, but did not say whether it published it; look at your uploads there before you try again".into(),
-        ))?;
+        // Odysee goes on without us, also when somebody stops this.
+        let state = again(|| api::published(account.login(), work)).context(doubt())?;
         if let Some(result) = state {
             return Ok(result);
         }
@@ -171,7 +172,7 @@ fn wait(account: &Account, work: &str) -> Result<Result<Value>> {
                 "Odysee is still busy with the video; look at your uploads there before you try again, or at {CHANNEL}"
             ))
         );
-        rest(Duration::from_secs(3))?;
+        rest(Duration::from_secs(3)).context(doubt())?;
     }
 }
 

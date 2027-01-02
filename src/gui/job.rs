@@ -89,8 +89,10 @@ enum Event {
     Link(Site, PathBuf, String),
     /// A video is on a website, which gave no link.
     There(Site, PathBuf),
-    /// Nobody knows whether this website has this video.
+    /// From now on, this website may have this video.
     Maybe(Site, PathBuf),
+    /// It certainly does not have it after all.
+    Absent(Site, PathBuf),
     /// Something else starts.
     Phase(Phase),
     /// How far the upload is, with its numbers.
@@ -193,6 +195,10 @@ fn parse(line: &str) -> Event {
                 worker::path(&unescape(fields.next()?)),
             ),
             "maybe" => Event::Maybe(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
+            "absent" => Event::Absent(
                 site(fields.next()?)?,
                 worker::path(&unescape(fields.next()?)),
             ),
@@ -606,6 +612,10 @@ impl Job {
                 Event::Link(site, path, link) => self.links.push((site, path, link)),
                 Event::There(site, path) => self.there.push((site, path)),
                 Event::Maybe(site, path) => self.maybe.push((site, path)),
+                Event::Absent(site, path) => {
+                    let video = (site, path);
+                    self.maybe.retain(|maybe| *maybe != video);
+                }
                 Event::Tube(site, sent, rows) => {
                     let at = self.running().as_secs_f64();
                     let tube = self.tubes.entry(site).or_insert_with(|| {

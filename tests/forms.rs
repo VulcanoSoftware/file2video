@@ -252,12 +252,14 @@ fn vk_can_refuse_a_video() {
     let said = server.run_as(true, false, &upload, "\n");
     assert!(said.contains("it is not certain whether"), "{said}");
     assert!(said.contains("@maybe\tvk\tmy secret.mp4\n"), "{said}");
+    assert!(!said.contains("@absent"), "{said}");
     assert_eq!(count(&server, "video.delete"), 1);
 
     // Without a place there is no second try, and nothing stays behind.
     let saved = count(&server, "video.save");
     server.site().nowhere = true;
-    let said = server.run(false, &upload, "");
+    let said = server.run_as(true, false, &upload, "\n");
+    assert!(said.contains("@absent\tvk\tmy secret.mp4\n"), "{said}");
     assert!(said.contains("is ready, but is not on VK Video"), "{said}");
     assert_eq!(count(&server, "video.save"), saved + 1);
     assert_eq!(count(&server, "video.delete"), 2);
@@ -284,9 +286,12 @@ fn vk_can_refuse_a_video() {
 
 #[test]
 fn a_link_that_came_just_in_time_is_not_lost() {
-    for (site, link) in [
-        ("rumble", "https://rumble.com/v1abc-my-secret.html"),
-        ("vk", "https://vkvideo.ru/video-5_77"),
+    for (site, link, silent) in [
+        ("rumble", "https://rumble.com/v1abc-my-secret.html", false),
+        ("vk", "https://vkvideo.ru/video-5_77", false),
+        // Without an answer, the video may be there as well.
+        ("rumble", "", true),
+        ("vk", "", true),
     ] {
         let server = Server::start();
         server.encode(true, &["--online"]);
@@ -294,6 +299,9 @@ fn a_link_that_came_just_in_time_is_not_lost() {
         let privacy = if site == "vk" { "unlisted" } else { "public" };
         // The server waits until it knows how to stop the program.
         let mut shared = server.site();
+        if silent {
+            shared.answers = vec![Reply::Silence];
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
             .args(["upload", "--to", site, "--privacy", privacy])
             .args(["my secret.mp4", "b.mp4"])
@@ -313,10 +321,10 @@ fn a_link_that_came_just_in_time_is_not_lost() {
         let output = child.wait_with_output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
-        assert!(
-            said.contains(&format!("@link\t{site}\tmy secret.mp4\t{link}\n")),
-            "{said}"
-        );
+        let linked = said.contains(&format!("@link\t{site}\tmy secret.mp4\t{link}\n"));
+        assert_eq!(linked, !silent, "{said}");
+        assert!(said.contains(&format!("@maybe\t{site}\tmy secret.mp4\n")));
+        assert!(!said.contains("@absent"), "{said}");
         assert!(said.contains("cancelled"), "{said}");
         // The other one stays here.
         assert_eq!(server.site().videos.len(), 1);

@@ -1962,6 +1962,7 @@ impl App {
     fn create_form(&mut self, ui: &mut egui::Ui) -> (Option<Field>, Option<Task>) {
         // A job that was cancelled has no result to show them with.
         self.uploaded_cards(ui);
+        self.maybe_cards(ui);
         let create = &mut self.create;
         let mut open = None;
         card(ui, "Files to store", |ui| {
@@ -2702,6 +2703,7 @@ impl App {
             _ => {}
         }
         self.uploaded_cards(ui);
+        self.maybe_cards(ui);
         self.left_cards(ui);
         if matches!(self.task, Task::Create | Task::Upload) && self.create.upload.is_some() {
             self.phone_card(ui);
@@ -3049,8 +3051,17 @@ impl eframe::App for App {
             let field = *field;
             self.dialog = None;
             if let Some(paths) = chosen {
-                if field == Field::Upload {
-                    self.send_ready(self.create.targets(), paths);
+                let to = self.create.targets();
+                if field == Field::Upload
+                    && let Some((site, path)) = self.tube.doubt(to, &paths)
+                {
+                    self.notice = Some(format!(
+                        "\"{}\" may already be on {}. Look there, and say here whether it is there.",
+                        name_of(path),
+                        site.name()
+                    ));
+                } else if field == Field::Upload {
+                    self.send_ready(to, paths);
                     self.start(Task::Upload, &ctx);
                 } else {
                     self.choose_all(field, paths);
@@ -4071,6 +4082,60 @@ mod tests {
             assert!(shows(&mut app, "Upload to Rumble"));
             assert_eq!(app.tube.left(Site::Rumble), left);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_may_be_there_is_known_after_a_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.mp4", "b.mp4"].map(|name| temp.path().join(name));
+        // The first one got no answer, and the second one did not arrive.
+        let script = format!(
+            "printf '@maybe\\trumble\\t%s\\n' '{0}' '{1}' >&2
+            printf '@absent\\trumble\\t%s\\n@progress\\t1\\t9\\n' '{1}' >&2
+            read -r wait; exit 1",
+            a.display(),
+            b.display()
+        );
+        let mut app = with_worker(temp.path(), &script, &[]);
+        app.tube.accounts.insert(Site::Rumble);
+        app.create.choose_sites(Site::Rumble.into());
+        app.create.public = Site::Rumble.into();
+        app.create.sends = Site::Rumble.into();
+        let ctx = egui::Context::default();
+        let choose = |app: &mut App, videos: &[&PathBuf]| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let videos = videos.iter().map(|path| path.to_path_buf()).collect();
+            sender.send(Some(videos)).unwrap();
+            app.dialog = Some((Field::Upload, receiver));
+            frame(app, &ctx, Vec::new());
+        };
+        let stop = |app: &mut App| {
+            frames_until(app, &ctx, |app| {
+                matches!(app.job.as_ref().unwrap().stage(), Stage::Working { .. })
+            });
+            app.job.as_mut().unwrap().cancel();
+            frames_until(app, &ctx, |app| app.job.is_none());
+        };
+        choose(&mut app, &[&a, &b]);
+        stop(&mut app);
+        let to = Sites::from(Site::Rumble);
+        assert!(app.tube.doubt(to, std::slice::from_ref(&a)).is_some());
+        assert!(app.tube.doubt(to, std::slice::from_ref(&b)).is_none());
+        // Nothing starts before somebody looked.
+        choose(&mut app, &[&b, &a]);
+        assert!(app.job.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .contains("may already be on Rumble")
+        );
+        click(&mut app, &ctx, "It is not there");
+        assert!(app.tube.doubt(to, std::slice::from_ref(&a)).is_none());
+        choose(&mut app, &[&b, &a]);
+        assert!(app.job.is_some());
+        stop(&mut app);
     }
 
     #[test]
