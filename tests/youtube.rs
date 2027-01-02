@@ -173,6 +173,7 @@ fn handle(request: &Request, port: u16, tube: &Mutex<Tube>, to: &mut TcpStream) 
     if path.starts_with("/thumbnail?uploadType=media&videoId=") {
         assert_eq!((method, field("content-type")), ("POST", "image/png"));
         tube.checks += 1;
+        std::thread::sleep(tube.slow);
         if let Some(hold) = tube.hold.take() {
             let _ = hold.recv();
         }
@@ -876,6 +877,13 @@ fn connecting_ends_when_youtube_has_no_useful_answer() {
     let (good, said) = connect(&server, &["--no-browser"]);
     assert!(good && said.contains("Connected to YouTube"), "{said}");
     assert!(said.contains("backendError"), "{said}");
+    // There is one limit for all attempts together.
+    server.tube().slow = Duration::from_millis(4500);
+    let before = server.tube().checks;
+    let (good, said) = connect(&server, &[]);
+    assert!(good, "{said}");
+    assert_eq!(server.tube().checks, before + 1);
+    server.tube().slow = Duration::ZERO;
     // And when it says nothing at all.
     let (release, hold) = channel();
     server.tube().hold = Some(hold);

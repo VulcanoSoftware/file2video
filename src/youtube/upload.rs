@@ -310,7 +310,6 @@ impl Uploads {
         });
         let reporter = Reporter::start(counts.meter.clone())?;
         let sender = Uploader {
-            patience: PATIENCE,
             account,
             privacy,
             counts: counts.clone(),
@@ -467,8 +466,6 @@ fn tell(path: &Path, link: &str, privacy: Privacy) {
 
 /// The thread that uploads.
 struct Uploader {
-    /// How long this tries again when YouTube gives no useful answer.
-    patience: Duration,
     account: Account,
     privacy: Privacy,
     counts: Arc<Counts>,
@@ -651,7 +648,8 @@ impl Uploader {
                 Err(error) => error,
             };
             self.check()?;
-            if started.elapsed() > self.patience {
+            let late = |end: Instant| Instant::now() + pause >= end;
+            if started.elapsed() > PATIENCE || self.account.deadline.is_some_and(late) {
                 return Err(problem.context("the connection with YouTube does not come back"));
             }
             crate::log::note(format_args!("Upload: {problem:#}; trying again"));
@@ -717,13 +715,17 @@ impl Uploader {
     /// Studio, as a video that waits forever.
     fn probe(&mut self) -> Result<()> {
         let address = format!("{}?uploadType=media&videoId={NO_VIDEO}", web::thumbnail());
-        let patience = self.patience;
+        // For the login, every attempt and the pauses together.
+        let time = if web::is_test() { CHECK / 3 } else { CHECK };
+        let end = Instant::now() + time;
+        self.account.deadline = Some(end);
         let answer = self.ask(
             |login| {
+                let left = end.saturating_duration_since(Instant::now());
                 let answer = web::api()
                     .post(&address)
                     .config()
-                    .timeout_global(Some(patience))
+                    .timeout_global(Some(left.max(Duration::from_millis(1))))
                     .build()
                     .header("Authorization", format!("Bearer {login}"))
                     .content_type("image/png")
@@ -936,7 +938,6 @@ fn forget(session: &str) {
 /// before the video is made.
 pub fn check(account: Account) -> Result<()> {
     let mut sender = Uploader {
-        patience: if web::is_test() { CHECK / 3 } else { CHECK },
         account,
         privacy: Privacy::Private,
         counts: Arc::default(),

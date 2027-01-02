@@ -80,14 +80,18 @@ impl Answer {
 }
 
 /// How long Google may take for a form, which is small.
-const FORM_TIME: Duration = Duration::from_secs(30);
+pub const FORM_TIME: Duration = Duration::from_secs(30);
 
 /// Sends a form. The fields can be secret, so errors never show them.
 pub fn post(address: &str, fields: &[(&str, &str)]) -> Result<Answer> {
+    post_within(FORM_TIME, address, fields)
+}
+
+pub fn post_within(time: Duration, address: &str, fields: &[(&str, &str)]) -> Result<Answer> {
     let answer = api()
         .post(address)
         .config()
-        .timeout_global(Some(FORM_TIME))
+        .timeout_global(Some(time))
         .build()
         .content_type("application/x-www-form-urlencoded")
         .send(form(fields))

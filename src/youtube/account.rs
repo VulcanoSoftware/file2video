@@ -135,6 +135,8 @@ pub struct Account {
     pub connection: Option<String>,
     /// What to send along, and since when.
     login: Option<(Zeroizing<String>, Instant)>,
+    /// When small requests have to be done, if somebody waits for them.
+    pub deadline: Option<Instant>,
 }
 
 impl Account {
@@ -146,6 +148,7 @@ impl Account {
             refresh: Zeroizing::new(json["refresh_token"].as_str()?.to_owned()),
             connection: json["connection"].as_str().map(str::to_owned),
             login: None,
+            deadline: None,
         })
     }
 
@@ -158,6 +161,17 @@ impl Account {
         Ok(account)
     }
 
+    /// How long a small request may take now.
+    pub fn time(&self) -> Duration {
+        let left = self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        // Nothing at all could mean that there is no limit.
+        left.map_or(web::FORM_TIME, |left| {
+            left.clamp(Duration::from_millis(1), web::FORM_TIME)
+        })
+    }
+
     /// What to send along to show who is asking.
     pub fn login(&mut self) -> Result<Zeroizing<String>> {
         if let Some((login, since)) = &self.login
@@ -165,7 +179,8 @@ impl Account {
         {
             return Ok(login.clone());
         }
-        let answer = web::post(
+        let answer = web::post_within(
+            self.time(),
             &web::tokens(),
             &[
                 ("client_id", &self.client.id),
@@ -313,6 +328,7 @@ pub fn connect(client: Option<&Path>) -> Result<()> {
             refresh,
             connection: Some(random()?),
             login: None,
+            deadline: None,
         })
     };
     let result = finish().and_then(|account| {
