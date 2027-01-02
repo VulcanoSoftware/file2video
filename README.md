@@ -425,7 +425,7 @@ Rumble has an official way to upload, but gives the key for it by hand, and may 
 - **Everybody can see a video that a program uploads to Rumble.** So use a password. For a video that is only for people with the link, use `--site rumble` and upload it yourself: the website has the choice "Unlisted".
 - file2video chooses the license "not for sale".
 
-Both websites want the whole video at once. When the connection breaks halfway, the upload starts again. When it breaks at the very end, file2video stops, because the video may already be there: look at your videos on the website first.
+Both websites want the whole video at once. When the connection breaks halfway, the upload starts again. When it breaks at the very end, file2video stops, because the video may already be there: look at your videos on the website first. The window asks whether it is there, and only then lets you upload it again.
 
 **The other websites** have no way to upload for a program like this one: Bilibili only gives access to Chinese companies, and Rutube and Niconico to nobody. So file2video makes the right video and shows the page where you upload it. Give the link of the video to `decode` later.
 

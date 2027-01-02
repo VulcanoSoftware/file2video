@@ -73,6 +73,11 @@ impl Server {
 
     /// Runs the program, and gives what it said when it ends as it should.
     fn run(&self, good: bool, arguments: &[&str], typed: &str) -> String {
+        self.run_as(false, good, arguments, typed)
+    }
+
+    /// As the window does it, or as somebody in a terminal.
+    fn run_as(&self, window: bool, good: bool, arguments: &[&str], typed: &str) -> String {
         let mut child = Command::new(env!("CARGO_BIN_EXE_file2video"))
             .args(arguments)
             .current_dir(self.folder.path())
@@ -80,6 +85,7 @@ impl Server {
             .env("FILE2VIDEO_TEST_RUMBLE", self.port.to_string())
             .env("FILE2VIDEO_SETTINGS", self.folder.path())
             .env_remove("FILE2VIDEO_WORKER")
+            .envs(window.then_some(("FILE2VIDEO_WORKER", "1")))
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -87,7 +93,8 @@ impl Server {
         let mut stdin = child.stdin.take().unwrap();
         // It may not read this.
         let _ = stdin.write_all(typed.as_bytes());
-        drop(stdin);
+        // The window keeps it open, because closing it stops the work.
+        let _open = window.then_some(stdin);
         let output = child.wait_with_output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(output.status.success(), good, "{arguments:?}: {said}");
@@ -242,8 +249,9 @@ fn vk_can_refuse_a_video() {
     assert_eq!(server.site().videos.len(), 3);
 
     server.site().answers = vec![Reply::Text("200 OK", "")];
-    let said = server.run(false, &upload, "");
+    let said = server.run_as(true, false, &upload, "\n");
     assert!(said.contains("it is not certain whether"), "{said}");
+    assert!(said.contains("@maybe\tvk\tmy secret.mp4\n"), "{said}");
     assert_eq!(count(&server, "video.delete"), 1);
 
     // Without a place there is no second try, and nothing stays behind.

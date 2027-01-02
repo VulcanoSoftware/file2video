@@ -89,6 +89,8 @@ enum Event {
     Link(Site, PathBuf, String),
     /// A video is on a website, which gave no link.
     There(Site, PathBuf),
+    /// Nobody knows whether this website has this video.
+    Maybe(Site, PathBuf),
     /// Something else starts.
     Phase(Phase),
     /// How far the upload is, with its numbers.
@@ -190,6 +192,10 @@ fn parse(line: &str) -> Event {
                 site(fields.next()?)?,
                 worker::path(&unescape(fields.next()?)),
             ),
+            "maybe" => Event::Maybe(
+                site(fields.next()?)?,
+                worker::path(&unescape(fields.next()?)),
+            ),
             "page" => Event::Page(unescape(fields.next()?)),
             "moved" => Event::Moved,
             "done" => Event::Done(worker::path(&unescape(fields.next()?))),
@@ -284,6 +290,7 @@ pub struct Job {
     links: Vec<(Site, PathBuf, String)>,
     /// Videos that are on a website without a link.
     there: Vec<(Site, PathBuf)>,
+    maybe: Vec<(Site, PathBuf)>,
     page: Option<String>,
     moved: bool,
     details: Details,
@@ -394,6 +401,7 @@ impl Job {
             done: Vec::new(),
             links: Vec::new(),
             there: Vec::new(),
+            maybe: Vec::new(),
             page: None,
             moved: false,
             details: Vec::new(),
@@ -469,6 +477,10 @@ impl Job {
     /// The videos that are on a website.
     pub fn take_there(&mut self) -> Vec<(Site, PathBuf)> {
         std::mem::take(&mut self.there)
+    }
+
+    pub fn take_maybe(&mut self) -> Vec<(Site, PathBuf)> {
+        std::mem::take(&mut self.maybe)
     }
 
     pub fn take_links(&mut self) -> Vec<(Site, PathBuf, String)> {
@@ -593,6 +605,7 @@ impl Job {
                 Event::Moved => self.moved = true,
                 Event::Link(site, path, link) => self.links.push((site, path, link)),
                 Event::There(site, path) => self.there.push((site, path)),
+                Event::Maybe(site, path) => self.maybe.push((site, path)),
                 Event::Tube(site, sent, rows) => {
                     let at = self.running().as_secs_f64();
                     let tube = self.tubes.entry(site).or_insert_with(|| {

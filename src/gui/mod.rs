@@ -4031,6 +4031,48 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_video_that_may_be_there_needs_a_look_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = [temp.path().join("a.mp4"), temp.path().join("b.mp4")];
+        let [a, b] = videos.each_ref().map(|path| path.display());
+        let text = |fate: Fate| fate.text(Site::Rumble);
+        let script = format!(
+            "printf '@maybe\\trumble\\t%s\\n' '{a}' >&2
+            echo 'Error: {a} {}: no answer; {b} {}: too short' >&2; exit 1",
+            text(Fate::Unknown),
+            text(Fate::NotThere)
+        );
+        let ctx = egui::Context::default();
+        for (answer, left) in [("It is there", &videos[1..]), ("It is not there", &videos)] {
+            let mut app = with_worker(temp.path(), &script, &[]);
+            app.tube.accounts.insert(Site::Rumble);
+            app.create.choose_sites(Site::Rumble.into());
+            app.create.public = Site::Rumble.into();
+            app.send_ready(Site::Rumble.into(), videos.to_vec());
+            app.start(Task::Upload, &ctx);
+            frames_until(&mut app, &ctx, |app| app.job.is_none());
+            let shows = |app: &mut App, text: &str| {
+                frame_of(app, &ctx, 3000.0, Vec::new());
+                let shapes = frame_of(app, &ctx, 3000.0, Vec::new());
+                shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+                })
+            };
+            // The button for the other one does not send this one.
+            assert!(shows(&mut app, "May already be on Rumble"));
+            assert!(shows(&mut app, "Not on Rumble yet"));
+            app.tube.left.retain(|(_, path)| *path == videos[0]);
+            assert!(!shows(&mut app, "Upload to Rumble"));
+            app.tube.left.push((Site::Rumble, videos[1].clone()));
+            click(&mut app, &ctx, answer);
+            assert!(!shows(&mut app, "May already be on Rumble"));
+            assert!(shows(&mut app, "Upload to Rumble"));
+            assert_eq!(app.tube.left(Site::Rumble), left);
+        }
+    }
+
     #[test]
     fn a_ready_video_waits_while_somebody_connects_again() {
         let temp = tempfile::tempdir().unwrap();

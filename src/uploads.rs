@@ -232,9 +232,12 @@ fn upload(site: Site, videos: &[PathBuf], visible: Visible, alone: bool) -> Resu
                     }
                     None => {}
                 }
+                let fate = Fate::of(&error);
+                if fate == Fate::Unknown {
+                    worker::send("maybe", &[&site, &worker::exact(path)]);
+                }
                 worker::check()?;
                 let last = is_final(&error);
-                let fate = Fate::of(&error);
                 let state = fate.text(site);
                 problems.push(format!("{} {state}: {error:#}", path.display()));
                 fates.push(fate);

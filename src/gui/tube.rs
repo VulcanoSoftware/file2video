@@ -12,7 +12,7 @@ use clap::ValueEnum;
 use eframe::egui::{self, Align, Layout, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -43,6 +43,9 @@ pub struct Tube {
     looked: Option<Instant>,
     /// Videos that are ready, but could not be uploaded to this website.
     pub left: Vec<(Site, PathBuf)>,
+    /// Those that may be there after all, until somebody looked. Sending one
+    /// again could make a second one that everybody sees.
+    maybe: Vec<(Site, PathBuf)>,
     /// The videos to upload now, and where, for whom.
     sending: (Vec<PathBuf>, Vec<(Site, Privacy)>),
     /// The videos that were uploaded, and their links.
@@ -120,6 +123,7 @@ impl Tube {
     pub fn forget(&mut self) {
         self.links.clear();
         self.left.clear();
+        self.maybe.clear();
     }
 
     /// The command for accounts, and for videos that are ready.
@@ -302,6 +306,7 @@ impl App {
         // Nobody should send those again, also after another try.
         let there = job.take_there();
         self.tube.left.retain(|left| !there.contains(left));
+        self.tube.maybe.extend(job.take_maybe());
         let Outcome::Failed { message, paths, .. } = outcome else {
             return;
         };
@@ -551,11 +556,39 @@ impl App {
     /// Offers to send videos that are ready.
     pub fn left_cards(&mut self, ui: &mut egui::Ui) {
         for &site in Site::value_variants() {
-            let videos = self.tube.left(site);
+            let videos = self.tube.left(site).into_iter();
+            let (maybe, videos): (Vec<_>, Vec<_>) =
+                videos.partition(|path| self.tube.maybe.contains(&(site, path.clone())));
+            for path in &maybe {
+                ui.push_id((site.name(), path), |ui| self.maybe_card(ui, site, path));
+            }
             if !videos.is_empty() {
                 ui.push_id(site.name(), |ui| self.left_card(ui, site, videos));
             }
         }
+    }
+
+    fn maybe_card(&mut self, ui: &mut egui::Ui, site: Site, path: &Path) {
+        let name = site.name();
+        card(ui, &format!("May already be on {name}"), |ui| {
+            ui.strong(name_of(path));
+            ui.label(format!(
+                "Look at your videos on {name} first. Uploading it again could put it there twice."
+            ));
+            let video = (site, path.to_owned());
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary(ui, &format!("Open {name}"))).clicked() {
+                    crate::web::show_page(site.about().page);
+                }
+                let there = ui.button("It is there").clicked();
+                if there {
+                    self.tube.left.retain(|left| *left != video);
+                }
+                if ui.button("It is not there").clicked() || there {
+                    self.tube.maybe.retain(|maybe| *maybe != video);
+                }
+            });
+        });
     }
 
     fn left_card(&mut self, ui: &mut egui::Ui, site: Site, videos: Vec<PathBuf>) {
