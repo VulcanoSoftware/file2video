@@ -1055,6 +1055,27 @@ fn restoring_waits_until_youtube_is_ready() {
 
 #[cfg(unix)]
 #[test]
+fn an_unknown_size_is_not_guessed() {
+    // With a wide picture, 1080p has somewhat fewer rows.
+    for height in [1078, 1080] {
+        let server = Server::start();
+        let look = LARGE.replace("1080", &height.to_string());
+        // There is no small.mp4, so reading the start fails every time.
+        let program = slow_imitation(&server, &[&look]);
+        let output = server
+            .command(&["decode", "https://youtu.be/abcdefghijk", "b.bin"])
+            .arg("--no-download")
+            .env("FILE2VIDEO_YT_DLP", &program)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let asked = fs::read_to_string(server.path("asked")).unwrap();
+        assert_eq!(asked, "look 0\nstart\nstart\nstart\n", "{height}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn somebody_can_stop_waiting() {
     let server = Server::start();
     server.file("data.bin", 50_000);

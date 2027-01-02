@@ -113,11 +113,16 @@ enum Next {
     GiveUp,
 }
 
-/// `needed` is the shortest side of the original, if that is known.
-fn next(side: usize, needed: Option<usize>, age: Duration, most: Duration) -> Next {
+/// Whether a version with this shortest side can be restored. `needed` is that
+/// of the original, if that is known.
+fn enough(side: usize, needed: Option<usize>) -> bool {
     // Without a size in it, the video is none for websites, or too small to
     // read.
-    if side + ROUNDING >= needed.unwrap_or(USEFUL) {
+    side + ROUNDING >= needed.unwrap_or(USEFUL)
+}
+
+fn next(side: usize, needed: Option<usize>, age: Duration, most: Duration) -> Next {
+    if enough(side, needed) {
         Next::Download
     } else if age > most {
         Next::GiveUp
@@ -241,7 +246,7 @@ impl Waiter<'_> {
                     Ok(side_of_original) => (needed, read) = (side_of_original, side),
                     // A larger version comes, and otherwise the next look
                     // tries it again.
-                    Err(Failure::Other(error)) if side < USEFUL => {
+                    Err(Failure::Other(error)) if !enough(side, None) => {
                         crate::log::note(format_args!("Could not read the start: {error:#}"));
                     }
                     // Without it, nobody knows whether this version is enough.
